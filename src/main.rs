@@ -9,7 +9,8 @@ mod web;
 
 use clap::Parser;
 use cli::{
-    ChatMode, Cli, Commands, DriverArg, OutputFormat, QuotaArgs, RunArgs, ServeArgs, StatusArgs,
+    ChatMode, Cli, Commands, DriverArg, OutputFormat, PiInstallArgs, QuotaArgs, RunArgs, ServeArgs,
+    StatusArgs,
 };
 use driver::uia::UiaDriver;
 use driver::{Driver, SessionTarget, TurnState};
@@ -90,7 +91,39 @@ async fn dispatch(cli: Cli) -> Result<(), BridgeError> {
         Commands::Run(args) => run_command(args).await,
         Commands::Status(args) => status_command(args).await,
         Commands::Quota(args) => quota_command(args).await,
+        Commands::PiInstall(args) => pi_install_command(args),
     }
+}
+
+fn pi_install_command(args: PiInstallArgs) -> Result<(), BridgeError> {
+    let path = args
+        .models_json
+        .unwrap_or_else(web::pi_config::resolve_pi_models_json_path);
+    let status = web::pi_config::install_pi_provider_at(
+        &path,
+        &args.host,
+        args.port,
+        args.api_key.as_deref(),
+    )
+    .map_err(|e| BridgeError::Other(anyhow::anyhow!(e)))?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status)
+                .map_err(|e| BridgeError::Other(e.into()))?
+        );
+    } else {
+        println!(
+            "Installed Pi provider '{}' -> {}",
+            status.provider_name, status.models_json_path
+        );
+        println!(
+            "Models ({}): {}",
+            status.model_ids.len(),
+            status.model_ids.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn parse_authuser_list(raw: Option<&str>) -> Vec<u32> {
@@ -383,11 +416,13 @@ async fn run_web_cdp_command(
         let magpie_writer = MagpieUsageWriter::new(true, None);
         magpie_writer.record(&MagpieUsageRecord {
             session: session_key.clone().unwrap_or_default(),
+            native_session: session_key.clone(),
+            response_id: None,
             harness: "gemini-bridge-cli".to_string(),
             provider_account: resp.account_display.clone(),
             requested_model: args.model.clone(),
             served_model: resp.model_used.clone(),
-            effort: None,
+            effort: resp.effort_used.clone(),
             status: 200,
             error: None,
             tries: resp.tries,

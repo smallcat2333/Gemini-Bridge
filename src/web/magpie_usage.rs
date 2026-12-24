@@ -97,6 +97,8 @@ fn is_cjk_or_wide(ch: char) -> bool {
 #[derive(Debug, Clone)]
 pub struct MagpieUsageRecord {
     pub session: String,
+    pub native_session: Option<String>,
+    pub response_id: Option<String>,
     pub harness: String,
     pub provider_account: String,
     pub requested_model: String,
@@ -122,7 +124,7 @@ pub struct MagpieUsageStatus {
 }
 
 /// Thread-safe JSONL appender compatible with `magpie-hud-core::usage::RawUsageLine`
-/// and Flow Coding's `flow-agent-ops::usage::MagpieTail`.
+/// and Flow Coding's `flow-agent-ops::usage::MagpieTail` + `agent_model_feedback::resolve_route`.
 pub struct MagpieUsageWriter {
     enabled: bool,
     path: PathBuf,
@@ -152,14 +154,21 @@ impl MagpieUsageWriter {
         }
     }
 
-    /// Format a `MagpieUsageRecord` into a single JSON object matching Magpie HUD's schema.
+    /// Format a `MagpieUsageRecord` into a single JSON object matching Magpie HUD & Flow Coding schema.
     pub fn build_json_value(rec: &MagpieUsageRecord) -> Value {
         let rid = format!("gb_{}", Uuid::new_v4().simple());
-        let session = if rec.session.trim().is_empty() {
+        let trimmed_session = rec.session.trim();
+        let session = if trimmed_session.is_empty() {
             format!("gb-{}", &rid[3..15])
         } else {
-            rec.session.trim().to_string()
+            trimmed_session.to_string()
         };
+        let native_session = rec
+            .native_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or((!trimmed_session.is_empty()).then_some(trimmed_session));
         let harness = if rec.harness.trim().is_empty() {
             "gemini-bridge".to_string()
         } else {
@@ -175,6 +184,17 @@ impl MagpieUsageWriter {
         map.insert("t".into(), Value::String(now_rfc3339_utc()));
         map.insert("rid".into(), Value::String(rid));
         map.insert("session".into(), Value::String(session));
+        if let Some(ns) = native_session {
+            map.insert("native_session".into(), Value::String(ns.to_string()));
+        }
+        if let Some(resp_id) = rec
+            .response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("response_id".into(), Value::String(resp_id.to_string()));
+        }
         map.insert("harness".into(), Value::String(harness.clone()));
         map.insert("agent".into(), Value::String(harness));
         map.insert("via".into(), Value::String("gemini-bridge".into()));
@@ -328,6 +348,18 @@ pub fn infer_harness_from_headers(headers: &axum::http::HeaderMap) -> (String, O
         if low.contains("cursor") {
             return ("Cursor".to_string(), ua);
         }
+        if low.contains("pi-coding-agent") || low.contains("pi-ai") {
+            return ("pi".to_string(), ua);
+        }
+    }
+
+    if headers.contains_key("x-session-affinity") || headers.contains_key("x-session-id") {
+        if ua
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("openai/js"))
+        {
+            return ("pi".to_string(), ua);
+        }
     }
 
     ("gemini-bridge".to_string(), ua)
@@ -362,10 +394,12 @@ mod tests {
         let writer = MagpieUsageWriter::new(true, Some(tmp.clone()));
         writer.record(&MagpieUsageRecord {
             session: "sess-abc-123".into(),
-            harness: "claude-code".into(),
+            native_session: Some("01a297f2-80d9-76b6-821a-9a85b69d31c6".into()),
+            response_id: Some("chatcmpl-3e6007b1d2c2".into()),
+            harness: "pi".into(),
             provider_account: "alice@gmail.com".into(),
-            requested_model: "gemini-4-carbon".into(),
-            served_model: "gemini-4-carbon".into(),
+            requested_model: "gemini-web-auto".into(),
+            served_model: "gemini-4-neon".into(),
             effort: Some("high".into()),
             status: 200,
             error: None,
@@ -375,7 +409,7 @@ mod tests {
             duration_ms: 4200,
             ttft_ms: Some(850),
             stop_reason: "stop".into(),
-            user_agent: Some("claude-cli/1.0".into()),
+            user_agent: Some("OpenAI/JS 4.86.1".into()),
         });
 
         let content = fs::read_to_string(&tmp).expect("jsonl written");
@@ -383,9 +417,16 @@ mod tests {
         let line = content.lines().next().expect("at least 1 line");
         let parsed: Value = serde_json::from_str(line).expect("valid json");
         assert_eq!(parsed["session"], "sess-abc-123");
+        assert_eq!(
+            parsed["native_session"],
+            "01a297f2-80d9-76b6-821a-9a85b69d31c6"
+        );
+        assert_eq!(parsed["response_id"], "chatcmpl-3e6007b1d2c2");
         assert_eq!(parsed["providerAccount"], "alice@gmail.com");
         assert_eq!(parsed["provider"], "gemini-bridge");
-        assert_eq!(parsed["model"], "gemini-4-carbon");
+        assert_eq!(parsed["req"], "gemini-web-auto");
+        assert_eq!(parsed["model"], "gemini-4-neon");
+        assert_eq!(parsed["served"], "gemini-4-neon");
         assert_eq!(parsed["effort"], "high");
         assert_eq!(parsed["status"], 200);
         assert_eq!(parsed["tries"], 2);

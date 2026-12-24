@@ -10,6 +10,11 @@ use crate::web::permissions::{
     build_permission_prompt, PermissionAuditEntry, PermissionBroker, PermissionDecision,
     PermissionMode, FINGERPRINT_COOLDOWN_MS, MAX_AUTO_APPROVALS_PER_TURN,
 };
+use crate::web::stall::{
+    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs, stop_generation_reliable,
+    try_click_continue_button, try_click_regenerate_button, DomProgressSnapshot,
+    DomProgressTracker, WaitStreamOutcome,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -132,6 +137,7 @@ pub struct TurnResponse {
     pub content: String,
     pub chat_url: String,
     pub model_used: String,
+    pub effort_used: Option<String>,
     pub used_incremental: bool,
     pub used_standby_tab: bool,
     pub task_mode_active: bool,
@@ -1040,6 +1046,17 @@ impl WebPool {
         req: TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<TurnResponse, BridgeError> {
+        self.execute_turn_with_stream_and_meta(req, delta_tx, None).await
+    }
+
+    /// Execute one prompt turn, emitting resolved `(served_model, served_effort)` over `meta_tx`
+    /// right after submission (before text deltas) and live DOM text deltas over `delta_tx`.
+    pub async fn execute_turn_with_stream_and_meta(
+        &self,
+        req: TurnRequest,
+        delta_tx: Option<mpsc::UnboundedSender<String>>,
+        meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
+    ) -> Result<TurnResponse, BridgeError> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(self.config.request_timeout_secs.max(10));
         self.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -1104,6 +1121,7 @@ impl WebPool {
                 deadline,
                 started,
                 delta_tx,
+                meta_tx,
             )
             .await;
         self.active_slots.fetch_sub(1, Ordering::Relaxed);
@@ -1133,6 +1151,7 @@ impl WebPool {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_in_slot(
         &self,
         req: &TurnRequest,
@@ -1140,6 +1159,7 @@ impl WebPool {
         deadline: Instant,
         started: Instant,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
+        meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
     ) -> Result<TurnResponse, BridgeError> {
         // Layer 4a: Honor adaptive error cooldown before dispatching.
         self.wait_for_cooldown(deadline).await?;
@@ -1181,6 +1201,7 @@ impl WebPool {
                     deadline,
                     started,
                     delta_tx.as_ref(),
+                    meta_tx.as_ref(),
                     &mut emitted_any,
                 )
                 .await;
@@ -1264,6 +1285,7 @@ impl WebPool {
         deadline: Instant,
         started: Instant,
         delta_tx: Option<&mpsc::UnboundedSender<String>>,
+        meta_tx: Option<&mpsc::UnboundedSender<(String, Option<String>)>>,
         emitted_any: &mut bool,
     ) -> Result<TurnResponse, BridgeError> {
         // Layer 3: Checkout a reusable tab slot (max 3 tabs total), preferring in-page「新对话」SPA click.
@@ -1357,6 +1379,7 @@ impl WebPool {
                 let _ = select_model_and_thinking(&tab, &req.model, None).await;
             }
             let _ = apply_thinking_protocol_override(&tab, effective_thinking.as_deref()).await;
+            let pre_served_model = detect_active_web_model(&tab, &req.model).await;
 
             let (prompt_to_send, used_incremental) = if !is_new_chat {
                 if let Some(delta) = req.delta_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1377,8 +1400,24 @@ impl WebPool {
                 .permission_mode
                 .unwrap_or_else(|| self.permissions.current_mode());
 
+            let effective_stall_secs = effective_stall_timeout_secs(
+                self.config.stall_timeout_secs,
+                &pre_served_model,
+                effective_thinking.as_deref(),
+            );
+
             submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold).await?;
-            let (content, ttft_ms, permissions_handled) = wait_for_reply_stream(
+            let pre_served_effort = resolve_wire_thinking_level(
+                &tab,
+                effective_thinking.as_deref(),
+                task_mode_active,
+                &pre_served_model,
+            )
+            .await;
+            if let Some(mtx) = meta_tx {
+                let _ = mtx.send((pre_served_model.clone(), pre_served_effort.clone()));
+            }
+            let first_outcome = wait_for_reply_stream(
                 &tab,
                 prev_reply_count,
                 started,
@@ -1390,11 +1429,218 @@ impl WebPool {
                 &self.permissions,
                 effective_perm_mode,
                 req.session_key.as_deref(),
+                effective_stall_secs,
+                effective_stall_secs > 0,
+                None,
             )
             .await?;
+
+            let (content, ttft_ms, permissions_handled) = match first_outcome {
+                WaitStreamOutcome::Completed {
+                    content,
+                    ttft_ms,
+                    audits,
+                    ..
+                } => (content, ttft_ms, audits),
+                WaitStreamOutcome::StalledPreOutput {
+                    elapsed_secs,
+                    mut audits,
+                } => {
+                    self.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "Gemini Web stalled for {}s with zero DOM progress before first token on tab {}; auto-clicking Stop and retrying in-tab...",
+                        elapsed_secs,
+                        tab.target_id
+                    );
+                    stop_generation(&tab).await;
+                    if Instant::now() + Duration::from_secs(3) >= deadline {
+                        return Err(BridgeError::Timeout(format!(
+                            "Gemini Web response stalled with no DOM progress for {elapsed_secs}s before deadline"
+                        )));
+                    }
+
+                    let retry_prev_count = if let Some(regen_base) =
+                        try_click_regenerate_button(&tab).await
+                    {
+                        info!(
+                            "Stall self-heal: clicked in-page Regenerate button on tab {} (base_count={regen_base})",
+                            tab.target_id
+                        );
+                        regen_base
+                    } else if is_new_chat {
+                        let spa_cleared =
+                            clear_stalled_turn_via_new_chat(&tab, &account.app_url, deadline)
+                                .await?;
+                        if !spa_cleared {
+                            wait_for_composer(&tab, deadline).await?;
+                        }
+                        if self.temporary_chat_enabled() {
+                            let _ = ensure_temporary_chat(&tab, deadline).await;
+                        }
+                        if task_mode_active {
+                            let _ = ensure_task_mode(&tab, host.kind.is_gemini_desktop()).await;
+                        }
+                        if req.model != "gemini-web-auto" {
+                            let _ = select_model_and_thinking(&tab, &req.model, None).await;
+                        }
+                        let _ = apply_thinking_protocol_override(
+                            &tab,
+                            effective_thinking.as_deref(),
+                        )
+                        .await;
+                        let fresh_count = count_model_responses(&tab).await.unwrap_or(0);
+                        submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold)
+                            .await?;
+                        info!(
+                            "Stall self-heal: reset clean chat in-tab and re-submitted prompt on tab {}",
+                            tab.target_id
+                        );
+                        fresh_count
+                    } else {
+                        wait_for_composer(&tab, deadline).await?;
+                        let cur_count = count_model_responses(&tab).await.unwrap_or(prev_reply_count);
+                        submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold)
+                            .await?;
+                        info!(
+                            "Stall self-heal: re-submitted prompt in multi-turn session on tab {}",
+                            tab.target_id
+                        );
+                        cur_count
+                    };
+
+                    match wait_for_reply_stream(
+                        &tab,
+                        retry_prev_count,
+                        started,
+                        deadline,
+                        delta_tx,
+                        emitted_any,
+                        &account.id,
+                        &req.model,
+                        &self.permissions,
+                        effective_perm_mode,
+                        req.session_key.as_deref(),
+                        effective_stall_secs,
+                        false,
+                        None,
+                    )
+                    .await?
+                    {
+                        WaitStreamOutcome::Completed {
+                            content,
+                            ttft_ms,
+                            audits: retry_audits,
+                            ..
+                        } => {
+                            audits.extend(retry_audits);
+                            (content, ttft_ms, audits)
+                        }
+                        _ => {
+                            stop_generation(&tab).await;
+                            return Err(BridgeError::Timeout(
+                                "Gemini Web response stalled again after auto-stop retry".into(),
+                            ));
+                        }
+                    }
+                }
+                WaitStreamOutcome::StalledMidStream {
+                    partial_text,
+                    ttft_ms: first_ttft,
+                    elapsed_secs,
+                    mut audits,
+                } => {
+                    self.stall_recoveries.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "Gemini Web stalled mid-stream ({} chars emitted) for {}s on tab {}; auto-clicking Stop + Continue...",
+                        partial_text.len(),
+                        elapsed_secs,
+                        tab.target_id
+                    );
+                    stop_generation(&tab).await;
+                    if Instant::now() + Duration::from_secs(3) >= deadline {
+                        return Err(BridgeError::Timeout(format!(
+                            "Gemini Web response stalled mid-stream for {elapsed_secs}s before deadline"
+                        )));
+                    }
+
+                    let post_stop_count =
+                        count_model_responses(&tab).await.unwrap_or(prev_reply_count);
+                    let clicked_continue = try_click_continue_button(&tab).await;
+                    if clicked_continue {
+                        info!(
+                            "Stall self-heal: clicked in-page Continue button on tab {}",
+                            tab.target_id
+                        );
+                    } else {
+                        wait_for_composer(&tab, deadline).await?;
+                        submit_prompt(
+                            &tab,
+                            "请紧接着刚才中断的位置继续输出剩余内容，不要重复已输出的部分。",
+                            self.config.txt_upload_threshold,
+                        )
+                        .await?;
+                        info!(
+                            "Stall self-heal: submitted continuation prompt on tab {}",
+                            tab.target_id
+                        );
+                    }
+
+                    let in_place_prefix = clicked_continue.then_some(partial_text.as_str());
+                    match wait_for_reply_stream(
+                        &tab,
+                        post_stop_count,
+                        started,
+                        deadline,
+                        delta_tx,
+                        emitted_any,
+                        &account.id,
+                        &req.model,
+                        &self.permissions,
+                        effective_perm_mode,
+                        req.session_key.as_deref(),
+                        effective_stall_secs,
+                        false,
+                        in_place_prefix,
+                    )
+                    .await?
+                    {
+                        WaitStreamOutcome::Completed {
+                            content: cont_text,
+                            ttft_ms: cont_ttft,
+                            audits: retry_audits,
+                            resumed_in_place,
+                        } => {
+                            audits.extend(retry_audits);
+                            let merged = if resumed_in_place {
+                                cont_text
+                            } else {
+                                format!("{partial_text}{cont_text}")
+                            };
+                            (merged, first_ttft.or(cont_ttft), audits)
+                        }
+                        _ => {
+                            stop_generation(&tab).await;
+                            return Err(BridgeError::Timeout(
+                                "Gemini Web mid-stream continuation stalled again after auto-stop"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            };
             let chat_url = get_current_url(&tab)
                 .await
                 .unwrap_or_else(|_| account.app_url.clone());
+
+            let final_served_model = detect_active_web_model(&tab, &pre_served_model).await;
+            let final_served_effort = resolve_wire_thinking_level(
+                &tab,
+                effective_thinking.as_deref(),
+                task_mode_active,
+                &final_served_model,
+            )
+            .await
+            .or(pre_served_effort);
 
             let input_tokens = estimate_tokens(prompt_to_send);
             let output_tokens = estimate_tokens(&content);
@@ -1402,7 +1648,8 @@ impl WebPool {
             Ok(TurnResponse {
                 content,
                 chat_url,
-                model_used: req.model.clone(),
+                model_used: final_served_model,
+                effort_used: final_served_effort,
                 used_incremental,
                 used_standby_tab,
                 task_mode_active,
@@ -2854,12 +3101,106 @@ pub fn thinking_level_to_proto_enum(level: Option<&str>) -> u8 {
     }
 }
 
-/// Install or update an idempotent in-page XHR/fetch Protobuf hook that forces the target
-/// thinking level across BOTH Chat (`对话`) and Task (`任务`, `f50=40`) modes without opening DOM menus.
-/// Rewrites:
-/// 1. `/v1/processSession` URL `$httpHeaders` -> `x-goog-ext-525001261-bin` field `f16` (`1|4|2`)
-/// 2. `/v1/processSession` POST body `reqN___data__` nested field `f1.f8.f5.f1.f81` (`1|4|2`)
-/// 3. `batchexecute` `fetch` header `x-goog-ext-525001261-jspb` index `[15]` (`1|4|2`)
+/// Reverse-map Gemini Web `/v1/processSession` Protobuf thinking enum back to standard effort.
+pub fn proto_enum_to_thinking_level(val: u8) -> Option<&'static str> {
+    match val {
+        1 => Some("low"),
+        4 => Some("medium"),
+        2 => Some("high"),
+        _ => None,
+    }
+}
+
+/// Map Gemini Web picker pill text / aria-label to canonical `gemini-4-*` model ID.
+pub fn map_picker_label_to_model_id(label: &str) -> Option<&'static str> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("carbon") || low.contains("ultra") {
+        Some("gemini-4-carbon")
+    } else if low.contains("hydrogen") || trimmed.contains('氢') {
+        Some("gemini-4-hydrogen")
+    } else if low.contains("neon")
+        || low.contains("thinking")
+        || low.contains("pro")
+        || trimmed.contains("思考")
+    {
+        Some("gemini-4-neon")
+    } else if low.contains("helium")
+        || low.contains("fast")
+        || low.contains("flash")
+        || trimmed.contains("快速")
+        || trimmed.contains('氦')
+    {
+        Some("gemini-4-helium")
+    } else {
+        None
+    }
+}
+
+/// Zero-click DOM read (< 2ms, no menu popup) of the active Gemini Web model pill.
+async fn detect_active_web_model(tab: &CdpTab, requested_model: &str) -> String {
+    let script = r#"(() => {
+        const picker = document.querySelector(
+            '[data-test-id="bard-mode-menu-button"], ' +
+            '.pill-ui-logo-container button.input-area-switch, ' +
+            '.trailing-actions-wrapper.with-model-picker button.input-area-switch, ' +
+            'button.input-area-switch[aria-label*="模式"], ' +
+            'button.input-area-switch[aria-label*="mode" i], ' +
+            'bard-mode-switcher button, ' +
+            'button[aria-label*="模式选择器"], ' +
+            'button[aria-label*="mode picker" i]'
+        );
+        if (!picker) return '';
+        const aria = (picker.getAttribute('aria-label') || '').trim();
+        const txt = (picker.innerText || '').replace(/\s+/g, ' ').trim();
+        const mCn = aria.match(/当前模式为[“"']?([^”"']+)[”"']?/);
+        const mEn = aria.match(/current mode is ["'“]?([^"'”]+)["'”]?/i);
+        if (mCn && mCn[1]) return mCn[1].trim() + ' ' + txt;
+        if (mEn && mEn[1]) return mEn[1].trim() + ' ' + txt;
+        return (txt + ' ' + aria).trim();
+    })()"#;
+    if let Ok(val) = tab.eval_json(script).await {
+        if let Some(lbl) = val.as_str() {
+            if let Some(mapped) = map_picker_label_to_model_id(lbl) {
+                return mapped.to_string();
+            }
+        }
+    }
+    requested_model.to_string()
+}
+
+/// Read the actual `/v1/processSession` wire-level thinking enum observed or injected on this tab.
+async fn resolve_wire_thinking_level(
+    tab: &CdpTab,
+    effective_thinking: Option<&str>,
+    task_mode_active: bool,
+    served_model: &str,
+) -> Option<String> {
+    if let Ok(val) = tab
+        .eval_json("Number(window.__gbLastSentThinkingEnum || 0)")
+        .await
+    {
+        if let Some(n) = val.as_u64() {
+            if let Some(mapped) = proto_enum_to_thinking_level(n as u8) {
+                return Some(mapped.to_string());
+            }
+        }
+    }
+    if let Some(eff) = effective_thinking.and_then(|s| normalize_thinking_level(Some(s))) {
+        return Some(eff);
+    }
+    if task_mode_active && !served_model.eq_ignore_ascii_case("gemini-4-helium") {
+        return Some("low".to_string());
+    }
+    None
+}
+
+/// Install or update an idempotent in-page XHR/fetch Protobuf hook that both:
+/// - Observes the actual outgoing thinking level (`window.__gbLastSentThinkingEnum`, even in `Auto` mode)
+/// - Forces `target_enum` (`1=low`, `4=medium`, `2=high`) across BOTH Chat (`对话`) and Task (`任务`, `f50=40`) modes when `target_enum > 0`.
 async fn apply_thinking_protocol_override(
     tab: &CdpTab,
     thinking_level: Option<&str>,
@@ -2868,7 +3209,8 @@ async fn apply_thinking_protocol_override(
     let script = format!(
         r#"(() => {{
             window.__gbTargetThinkingEnum = {target_enum};
-            if (window.__gbThinkingHookInstalled || ({target_enum} === 0)) {{
+            window.__gbLastSentThinkingEnum = {target_enum};
+            if (window.__gbThinkingHookInstalled) {{
                 return window.__gbTargetThinkingEnum;
             }}
             window.__gbThinkingHookInstalled = true;
@@ -2886,8 +3228,8 @@ async fn apply_thinking_protocol_override(
                 for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
                 return btoa(s);
             }};
-            const patchVarintAtPath = (bytes, start, end, path, idx, newVal) => {{
-                let i = start, count = 0;
+            const visitVarintAtPath = (bytes, start, end, path, idx, newVal) => {{
+                let i = start, count = 0, lastRead = 0;
                 while (i < end) {{
                     let tag = 0, shift = 0;
                     while (i < end) {{
@@ -2900,9 +3242,19 @@ async fn apply_thinking_protocol_override(
                     if (fn === 0) break;
                     if (wt === 0) {{
                         const valStart = i;
-                        while (i < end && (bytes[i++] & 0x80) !== 0) {{}}
-                        if (idx === path.length - 1 && fn === path[idx] && (i - valStart) === 1) {{
-                            bytes[valStart] = newVal & 0x7f;
+                        let v = 0, vShift = 0;
+                        while (i < end) {{
+                            const b = bytes[i++];
+                            v |= (b & 0x7f) << vShift;
+                            if ((b & 0x80) === 0) break;
+                            vShift += 7;
+                        }}
+                        if (idx === path.length - 1 && fn === path[idx]) {{
+                            lastRead = v;
+                            if (newVal > 0 && (i - valStart) === 1) {{
+                                bytes[valStart] = newVal & 0x7f;
+                                lastRead = newVal & 0x7f;
+                            }}
                             count++;
                         }}
                     }} else if (wt === 2) {{
@@ -2915,14 +3267,16 @@ async fn apply_thinking_protocol_override(
                         }}
                         const subEnd = Math.min(end, i + len);
                         if (idx < path.length - 1 && fn === path[idx]) {{
-                            count += patchVarintAtPath(bytes, i, subEnd, path, idx + 1, newVal);
+                            const sub = visitVarintAtPath(bytes, i, subEnd, path, idx + 1, newVal);
+                            count += sub.count;
+                            if (sub.lastRead > 0) lastRead = sub.lastRead;
                         }}
                         i = subEnd;
                     }} else if (wt === 5) {{ i += 4; }}
                     else if (wt === 1) {{ i += 8; }}
                     else {{ break; }}
                 }}
-                return count;
+                return {{ count, lastRead }};
             }};
 
             const origOpen = XMLHttpRequest.prototype.open;
@@ -2930,21 +3284,27 @@ async fn apply_thinking_protocol_override(
             XMLHttpRequest.prototype.open = function(method, url, ...rest) {{
                 let finalUrl = String(url);
                 const lvl = Number(window.__gbTargetThinkingEnum || 0);
-                if (lvl > 0 && finalUrl.includes('processSession') && finalUrl.includes('httpHeaders=')) {{
+                if (finalUrl.includes('processSession') && finalUrl.includes('httpHeaders=')) {{
                     try {{
                         finalUrl = finalUrl.replace(/(\$httpHeaders|httpHeaders)=([^&]+)/, (full, key, enc) => {{
                             let dec = decodeURIComponent(enc);
                             dec = dec.replace(/(x-goog-ext-525001261-bin:)([^\r\n]+)/i, (_, prefix, b64) => {{
                                 const bytes = b64ToBytes(b64.trim());
-                                if (patchVarintAtPath(bytes, 0, bytes.length, [16], 0, lvl) > 0) {{
-                                    return prefix + bytesToB64(bytes);
+                                const res = visitVarintAtPath(bytes, 0, bytes.length, [16], 0, lvl);
+                                if (res.lastRead > 0) window.__gbLastSentThinkingEnum = res.lastRead;
+                                if (lvl > 0) {{
+                                    window.__gbLastSentThinkingEnum = lvl;
+                                    if (res.count > 0) {{
+                                        return prefix + bytesToB64(bytes);
+                                    }}
+                                    const ext = new Uint8Array(bytes.length + 3);
+                                    ext.set(bytes, 0);
+                                    ext[bytes.length] = 0x80;
+                                    ext[bytes.length + 1] = 0x01;
+                                    ext[bytes.length + 2] = lvl & 0x7f;
+                                    return prefix + bytesToB64(ext);
                                 }}
-                                const ext = new Uint8Array(bytes.length + 3);
-                                ext.set(bytes, 0);
-                                ext[bytes.length] = 0x80;
-                                ext[bytes.length + 1] = 0x01;
-                                ext[bytes.length + 2] = lvl & 0x7f;
-                                return prefix + bytesToB64(ext);
+                                return prefix + b64;
                             }});
                             return key + '=' + encodeURIComponent(dec);
                         }});
@@ -2956,12 +3316,17 @@ async fn apply_thinking_protocol_override(
             XMLHttpRequest.prototype.send = function(body) {{
                 let finalBody = body;
                 const lvl = Number(window.__gbTargetThinkingEnum || 0);
-                if (lvl > 0 && this.__gbProcSession && typeof body === 'string' && body.includes('___data__=')) {{
+                if (this.__gbProcSession && typeof body === 'string' && body.includes('___data__=')) {{
                     try {{
                         finalBody = body.replace(/(req\d+___data__)=([^&]+)/g, (full, key, enc) => {{
                             const bytes = b64ToBytes(decodeURIComponent(enc));
-                            if (bytes.length > 200 && patchVarintAtPath(bytes, 0, bytes.length, [1, 8, 5, 1, 81], 0, lvl) > 0) {{
-                                return key + '=' + encodeURIComponent(bytesToB64(bytes));
+                            if (bytes.length > 200) {{
+                                const res = visitVarintAtPath(bytes, 0, bytes.length, [1, 8, 5, 1, 81], 0, lvl);
+                                if (res.lastRead > 0) window.__gbLastSentThinkingEnum = res.lastRead;
+                                if (lvl > 0 && res.count > 0) {{
+                                    window.__gbLastSentThinkingEnum = lvl;
+                                    return key + '=' + encodeURIComponent(bytesToB64(bytes));
+                                }}
                             }}
                             return full;
                         }});
@@ -2973,22 +3338,27 @@ async fn apply_thinking_protocol_override(
             const origFetch = window.fetch;
             window.fetch = function(input, init) {{
                 const lvl = Number(window.__gbTargetThinkingEnum || 0);
-                if (lvl > 0 && init && init.headers) {{
+                if (init && init.headers) {{
                     try {{
-                        const patchJspb = (raw) => {{
+                        const inspectOrPatchJspb = (raw) => {{
                             const arr = JSON.parse(raw);
                             if (Array.isArray(arr) && arr.length > 15) {{
-                                arr[15] = lvl;
-                                return JSON.stringify(arr);
+                                if (lvl > 0) {{
+                                    arr[15] = lvl;
+                                    window.__gbLastSentThinkingEnum = lvl;
+                                    return JSON.stringify(arr);
+                                }} else if (typeof arr[15] === 'number' && arr[15] > 0) {{
+                                    window.__gbLastSentThinkingEnum = arr[15];
+                                }}
                             }}
                             return raw;
                         }};
                         if (init.headers instanceof Headers && init.headers.has('x-goog-ext-525001261-jspb')) {{
-                            init.headers.set('x-goog-ext-525001261-jspb', patchJspb(init.headers.get('x-goog-ext-525001261-jspb')));
+                            init.headers.set('x-goog-ext-525001261-jspb', inspectOrPatchJspb(init.headers.get('x-goog-ext-525001261-jspb')));
                         }} else if (typeof init.headers === 'object') {{
                             for (const k of Object.keys(init.headers)) {{
                                 if (k.toLowerCase() === 'x-goog-ext-525001261-jspb') {{
-                                    init.headers[k] = patchJspb(init.headers[k]);
+                                    init.headers[k] = inspectOrPatchJspb(init.headers[k]);
                                 }}
                             }}
                         }}
@@ -3349,18 +3719,7 @@ fn focus_script_keep_text() -> &'static str {
 }
 
 async fn stop_generation(tab: &CdpTab) {
-    let script = r#"(() => {
-        const stopBtn = document.querySelector(
-            'button[aria-label*="Stop"], button[aria-label*="停止"], button.stop-button, button[mattooltip*="Stop"], button[mattooltip*="停止"]'
-        );
-        if (stopBtn && stopBtn.offsetParent !== null) {
-            stopBtn.click();
-            return true;
-        }
-        return false;
-    })()"#;
-    let _ = tab.eval_json(script).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = stop_generation_reliable(tab).await;
 }
 
 fn is_markdown_syntax_noise(c: char) -> bool {
@@ -3445,13 +3804,22 @@ async fn wait_for_reply_stream(
     permission_broker: &Arc<PermissionBroker>,
     permission_mode: PermissionMode,
     session_key: Option<&str>,
-) -> Result<(String, Option<u64>, Vec<PermissionAuditEntry>), BridgeError> {
+    stall_timeout_secs: u64,
+    allow_stall_recovery: bool,
+    resume_in_place_prefix: Option<&str>,
+) -> Result<WaitStreamOutcome, BridgeError> {
     let mut saw_generating = false;
-    let mut last_text = String::new();
-    let mut emitted_text = String::new();
+    let mut last_text = resume_in_place_prefix.unwrap_or("").to_string();
+    let mut emitted_text = resume_in_place_prefix.unwrap_or("").to_string();
+    let mut resumed_in_place = false;
+    let resume_in_place_utf16 = resume_in_place_prefix
+        .map(|s| s.encode_utf16().count())
+        .unwrap_or(0);
+    let allow_in_place = resume_in_place_prefix.is_some();
     let mut ttft_ms: Option<u64> = None;
     let mut handled_fingerprints: HashMap<u64, Instant> = HashMap::new();
     let mut turn_audits: Vec<PermissionAuditEntry> = Vec::new();
+    let mut progress_tracker = DomProgressTracker::new(stall_timeout_secs, Instant::now());
 
     loop {
         if Instant::now() >= deadline {
@@ -3464,7 +3832,12 @@ async fn wait_for_reply_stream(
             if tx.is_closed() {
                 debug!("SSE client disconnected mid-generation; clicking Stop on tab {}", tab.target_id);
                 stop_generation(tab).await;
-                return Ok((last_text, ttft_ms, turn_audits));
+                return Ok(WaitStreamOutcome::Completed {
+                    content: last_text,
+                    ttft_ms,
+                    audits: turn_audits,
+                    resumed_in_place,
+                });
             }
         }
 
@@ -3476,6 +3849,8 @@ async fn wait_for_reply_stream(
                 const prevCount = {prev_reply_count};
                 const lastLen = {last_utf16_len};
                 const settleMs = {settle_ms};
+                const allowInPlace = {allow_in_place};
+                const inPlaceBaseLen = {resume_in_place_utf16};
 
                 const isVis = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
                 const isBtnEnabled = (btn) => Boolean(
@@ -3560,26 +3935,36 @@ async fn wait_for_reply_stream(
                     const stopBtn = stopEl && (stopEl.closest('button') || stopEl);
                     const responses = Array.from(document.querySelectorAll('model-response, [data-message-author-role="model"]'));
                     const count = responses.length;
-                    const hasNew = count > prevCount;
+                    let hasNew = count > prevCount;
+                    let inPlace = false;
                     let text = '';
+                    let thoughtLen = 0;
                     let thinkingActive = false;
                     let waitingInput = false;
                     let pendingCard = null;
+                    const statusParts = [];
 
                     const statusNodes = Array.from(document.querySelectorAll('.processing-state-agent-working-header, .state-header.status-container'));
                     for (const st of statusNodes) {{
                         if (!isVis(st)) continue;
                         const stTxt = (st.innerText || st.getAttribute('aria-label') || '').trim();
+                        if (stTxt.length > 0) statusParts.push(stTxt);
                         const low = stTxt.toLowerCase();
                         if (stTxt.includes('正在等待你输入') || low.includes('waiting for your input') || low.includes('waiting for input')) {{
                             waitingInput = true;
                         }}
                     }}
+                    const statusSig = statusParts.join(' | ');
 
-                    if (hasNew && count > 0) {{
+                    const canInspectLast = (hasNew && count > 0) || (allowInPlace && count === prevCount && count > 0);
+                    if (canInspectLast) {{
                         const last = responses[count - 1];
                         const spin = last.querySelector('mat-progress-spinner, [aria-busy="true"], .thinking-indicator');
                         if (spin && spin.offsetParent !== null) thinkingActive = true;
+
+                        last.querySelectorAll('model-thoughts, .thoughts-container, [data-test-id*="thought"]').forEach(t => {{
+                            thoughtLen += (t.textContent || '').length;
+                        }});
 
                         pendingCard = inspectPermissionCard(last);
 
@@ -3605,14 +3990,23 @@ async fn wait_for_reply_stream(
                             }});
                             text = (clone.innerText || clone.textContent || '').trim();
                         }}
-                    }} else if (waitingInput) {{
+                        if (!hasNew && allowInPlace && text.length > inPlaceBaseLen) {{
+                            hasNew = true;
+                            inPlace = true;
+                        }}
+                    }} else {{
                         const chatRoot = document.querySelector('chat-window, main') || document.body;
-                        pendingCard = inspectPermissionCard(chatRoot);
+                        chatRoot.querySelectorAll('model-thoughts, .thoughts-container, [data-test-id*="thought"]').forEach(t => {{
+                            thoughtLen += (t.textContent || '').length;
+                        }});
+                        if (waitingInput) {{
+                            pendingCard = inspectPermissionCard(chatRoot);
+                        }}
                     }}
 
                     const generating = Boolean((stopBtn && stopBtn.offsetParent !== null) || thinkingActive);
                     const alertText = (!hasNew || !generating) ? readAlerts() : '';
-                    return {{ generating, waitingInput, pendingCard, count, hasNew, text, alertText }};
+                    return {{ generating, waitingInput, pendingCard, count, hasNew, inPlace, text, thoughtLen, statusSig, alertText }};
                 }};
 
                 const snap0 = readSnapshot();
@@ -3696,6 +4090,20 @@ async fn wait_for_reply_stream(
             .get("hasNew")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let in_place = state
+            .get("inPlace")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if in_place {
+            resumed_in_place = true;
+        } else if has_new
+            && allow_in_place
+            && !resumed_in_place
+            && emitted_text == resume_in_place_prefix.unwrap_or("")
+        {
+            emitted_text.clear();
+            last_text.clear();
+        }
         let settled = state
             .get("settled")
             .and_then(|v| v.as_bool())
@@ -3705,6 +4113,20 @@ async fn wait_for_reply_stream(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let resp_count = state
+            .get("count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let thought_len = state
+            .get("thoughtLen")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let status_sig = state
+            .get("statusSig")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let has_pending_card = state.get("pendingCard").is_some_and(|v| v.is_object());
         let alert_text = state
             .get("alertText")
             .and_then(|v| v.as_str())
@@ -3826,6 +4248,7 @@ async fn wait_for_reply_stream(
             );
             permission_broker.record_audit(audit.clone()).await;
             turn_audits.push(audit);
+            progress_tracker.reset(Instant::now());
             continue;
         }
 
@@ -3855,7 +4278,46 @@ async fn wait_for_reply_stream(
                     *emitted_any = true;
                 }
             }
-            return Ok((text, ttft_ms, turn_audits));
+            return Ok(WaitStreamOutcome::Completed {
+                content: text,
+                ttft_ms,
+                audits: turn_audits,
+                resumed_in_place,
+            });
+        }
+
+        let has_output = *emitted_any || !last_text.is_empty();
+        let visible_utf16 = if has_new { text.encode_utf16().count() } else { 0 };
+        if let Some(stalled_dur) = progress_tracker.observe(
+            DomProgressSnapshot {
+                count: resp_count,
+                text_utf16_len: visible_utf16,
+                thought_len,
+                status_sig,
+                paused_for_input: waiting_input || has_pending_card,
+            },
+            Instant::now(),
+            has_output,
+        ) {
+            let elapsed_secs = stalled_dur.as_secs();
+            if !allow_stall_recovery {
+                stop_generation(tab).await;
+                return Err(BridgeError::Timeout(format!(
+                    "Gemini Web response stalled with no DOM progress for {elapsed_secs}s after auto-stop retry"
+                )));
+            }
+            if has_output {
+                return Ok(WaitStreamOutcome::StalledMidStream {
+                    partial_text: last_text,
+                    ttft_ms,
+                    elapsed_secs,
+                    audits: turn_audits,
+                });
+            }
+            return Ok(WaitStreamOutcome::StalledPreOutput {
+                elapsed_secs,
+                audits: turn_audits,
+            });
         }
 
         // Brief 18ms coalesce yield while actively streaming tokens so rapid character
@@ -4161,4 +4623,24 @@ async fn probe_tab_quota_dom(tab: &CdpTab) -> Result<Value, BridgeError> {
         return { email, planTier, activeModel, banners, models };
     })()"#;
     tab.eval_json(script).await
+}
+
+#[cfg(test)]
+mod pool_unit_tests {
+    use super::*;
+
+    #[test]
+    fn maps_picker_labels_and_proto_thinking_enums_accurately() {
+        assert_eq!(map_picker_label_to_model_id("Neon"), Some("gemini-4-neon"));
+        assert_eq!(map_picker_label_to_model_id("当前模式为“思考 (Pro)”"), Some("gemini-4-neon"));
+        assert_eq!(map_picker_label_to_model_id("Carbon Ultra"), Some("gemini-4-carbon"));
+        assert_eq!(map_picker_label_to_model_id("Helium 快速"), Some("gemini-4-helium"));
+        assert_eq!(map_picker_label_to_model_id("Hydrogen 氢"), Some("gemini-4-hydrogen"));
+        assert_eq!(map_picker_label_to_model_id(""), None);
+
+        assert_eq!(proto_enum_to_thinking_level(1), Some("low"));
+        assert_eq!(proto_enum_to_thinking_level(4), Some("medium"));
+        assert_eq!(proto_enum_to_thinking_level(2), Some("high"));
+        assert_eq!(proto_enum_to_thinking_level(0), None);
+    }
 }

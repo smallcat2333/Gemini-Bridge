@@ -29,6 +29,9 @@ pub enum Commands {
 
     /// Query signed-in Google accounts and per-model quota availability on Gemini Web
     Quota(QuotaArgs),
+
+    /// Register or update gemini-bridge provider in Pi's ~/.pi/agent/models.json (Flow Coding Pi backend ready)
+    PiInstall(PiInstallArgs),
 }
 
 #[derive(Debug, Args)]
@@ -273,6 +276,29 @@ pub struct QuotaArgs {
     /// Scan Chrome profile slots (/u/0..3) to auto-discover signed-in Google accounts before probing
     #[arg(long)]
     pub discover: bool,
+
+    /// Output machine-readable JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PiInstallArgs {
+    /// Gateway host written into Pi models.json baseUrl
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Gateway port written into Pi models.json baseUrl
+    #[arg(long, default_value_t = 14328)]
+    pub port: u16,
+
+    /// Optional API key written into Pi models.json
+    #[arg(long)]
+    pub api_key: Option<String>,
+
+    /// Optional explicit path to Pi models.json
+    #[arg(long)]
+    pub models_json: Option<PathBuf>,
 
     /// Output machine-readable JSON to stdout
     #[arg(long)]

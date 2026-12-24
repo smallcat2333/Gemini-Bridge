@@ -685,6 +685,7 @@
       <span class="pill state-busy" id="gwPill"><span class="dot warn" id="gwDot"></span><span id="gwText">检测网关中...</span></span>
       <span class="pill" id="accPill" style="cursor:pointer;" onclick="switchTab('accounts', document.getElementById('navAccountsBtn'))" title="当前活跃 Google 账号（点击管理多账号与限额）">账号: -</span>
       <span class="pill" id="magpiePill" title="Flow Coding Magpie HUD 用量账本同步状态">HUD: -</span>
+      <span class="pill" id="piPill" style="cursor:pointer;" onclick="installPiProvider()" title="点击一键将 gemini-bridge 注册进 ~/.pi/agent/models.json（供 Flow Coding Pi 后端调用并回传真实模型与强度）">Pi: -</span>
       <span class="pill" id="modePill">Chat Mode</span>
       <span class="pill" id="permPill" title="Gemini 权限确认卡片策略（支持运行中零延迟热切换）">权限: Bypass</span>
       <span class="pill" id="headlessPill">有头模式</span>
@@ -725,6 +726,7 @@
       <button id="restartGwBtn" style="display:none;background:#7c4a12;border-color:#d97706;color:#fef3c7;" onclick="restartGateway()">重启生效</button>
       <button class="danger" id="stopGwBtn" onclick="stopGateway()" disabled>停止</button>
       <button class="secondary" id="openBrowserBtn" onclick="openBrowserWindow()" title="打开或前置独立 Profile 的 Chrome 调试窗口">打开浏览器</button>
+      <button class="secondary" id="installPiBtn" onclick="installPiProvider()" title="一键合并写入 ~/.pi/agent/models.json，不覆盖默认 Provider，支持回传真实模型与思考强度">接入 Pi</button>
       <button class="secondary" id="glassBtn" onclick="toggleGlass()">磨砂: 开</button>
       <button class="secondary" onclick="refreshAll()">刷新</button>
     </div>
@@ -1541,6 +1543,9 @@ async function refreshStatus() {
       }
       renderMagpieInfo(d.magpie_usage);
     }
+    if (d.pi_integration) {
+      renderPiIntegrationPill(d.pi_integration);
+    }
   } catch (e) {
     applyGatewayUi({ phase: 'offline', managed, pid });
     document.getElementById('kpiSlots').textContent = '-';
@@ -1553,6 +1558,42 @@ async function refreshStatus() {
     if (accPill) accPill.textContent = '账号: 离线';
     const mp = document.getElementById('magpiePill');
     if (mp) mp.textContent = 'HUD: 离线';
+    const pp = document.getElementById('piPill');
+    if (pp) pp.textContent = 'Pi: 离线';
+  }
+}
+
+function renderPiIntegrationPill(pi) {
+  const pp = document.getElementById('piPill');
+  const btn = document.getElementById('installPiBtn');
+  if (!pp || !pi) return;
+  if (pi.installed) {
+    pp.textContent = `Pi: 已接入 (${pi.model_count || 5})`;
+    pp.title = `已注册到 ${pi.models_json_path} (${pi.base_url || ''})，点击可同步最新配置`;
+    if (btn) btn.textContent = '同步 Pi';
+  } else {
+    pp.textContent = 'Pi: 点击接入';
+    pp.title = `点击一键写入 ${pi.models_json_path || '~/.pi/agent/models.json'}（不覆盖默认 Provider）`;
+    if (btn) btn.textContent = '接入 Pi';
+  }
+}
+
+async function installPiProvider() {
+  if (!gwRuntimeState.online) {
+    showToast('请先启动网关后再点击「接入 Pi」，或直接运行 gemini-bridge.exe pi-install', 'warn');
+    return;
+  }
+  try {
+    const r = await gwFetch('POST', '/api/pi/install', { port: gatewayPort() });
+    const d = JSON.parse(r.body);
+    if (r.ok && d.ok) {
+      renderPiIntegrationPill(d.pi);
+      showToast(`已写入 Pi 配置: ${d.pi.models_json_path} (${d.pi.model_count} 个模型)`, 'ok');
+    } else {
+      showToast('写入 Pi 配置失败: ' + (d.error || r.body), 'err');
+    }
+  } catch (e) {
+    showToast('接入 Pi 异常: ' + e, 'err');
   }
 }
 
@@ -1627,11 +1668,17 @@ async function refreshTraces() {
       body.innerHTML = '<tr><td colspan="10" class="muted">暂无请求记录</td></tr>';
       return;
     }
-    body.innerHTML = lastTraces.map((t, i) => `
+    body.innerHTML = lastTraces.map((t, i) => {
+      const actualModel = t.served_model || t.model;
+      const modelTip = (t.served_model && t.served_model !== t.model)
+        ? `请求别名: ${t.model} → 实际模型: ${t.served_model}`
+        : actualModel;
+      const effortTag = t.effort ? ` <span class="badge pass" style="font-size:10.5px;padding:1px 5px;" title="实际生效思考强度">${esc(t.effort)}</span>` : '';
+      return `
       <tr style="cursor:pointer;" onclick="showTrace(${i})">
         <td class="mono">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
         <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span>${(t.permissions_handled && t.permissions_handled.length) ? ` <span class="badge pass" title="自动处理权限确认卡 ${t.permissions_handled.length} 次 (${esc(t.permission_mode || 'bypass')})">⚡×${t.permissions_handled.length}</span>` : ''}</td>
-        <td class="mono">${esc(t.model)}</td>
+        <td class="mono" title="${esc(modelTip)}">${esc(actualModel)}${effortTag}</td>
         <td class="mono" title="${esc(t.account || '-')}">${esc((t.account || '-').slice(0, 14))}${t.tries > 1 ? ` <span class="badge running" title="自动接力重试次数">×${t.tries}</span>` : ''}</td>
         <td class="mono">${esc((t.session_key || '-').slice(0, 14))}</td>
         <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : (t.used_standby_tab ? '<span class="badge pass">预热</span>' : '<span class="badge idle">全量</span>')}</td>
@@ -1640,7 +1687,8 @@ async function refreshTraces() {
         <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span></td>
         <td class="muted">${esc(t.input_preview)}</td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   } catch (_) {}
 }
 

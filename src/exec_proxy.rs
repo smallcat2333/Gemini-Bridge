@@ -109,6 +109,7 @@ async fn execute_via_pi(task: &str, workdir: &Path, cfg: &ExecConfig) -> ExecOut
     };
 
     cmd.current_dir(workdir)
+        .env("GEMINI_BRIDGE_EXEC_PROXY", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

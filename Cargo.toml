@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bridge"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Windows Rust CLI & local OpenAI/Anthropic gateway bridging Gemini Web (CDP + Task Mode) with concurrency control"
 

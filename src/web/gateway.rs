@@ -5,13 +5,14 @@ use crate::web::magpie_usage::{
     infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
 };
 use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
+use crate::web::pi_config::{inspect_pi_provider, install_pi_provider};
 use crate::web::pool::{TurnRequest, WebPool, SUPPORTED_MODELS};
 use crate::web::tool_bridge::{
     build_tool_bridge_instructions, extract_tool_calls, maybe_generate_local_title, ParsedToolCall,
     ToolSpec,
 };
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -39,6 +40,8 @@ pub struct TraceEntry {
     pub ts: u64,
     pub protocol: String,
     pub model: String,
+    pub served_model: String,
+    pub effort: Option<String>,
     pub account: String,
     pub tries: usize,
     pub input_tokens: u64,
@@ -119,6 +122,8 @@ pub async fn run_gateway_server(
         .route("/api/permissions/:id/decision", post(decide_permission_handler))
         .route("/api/thinking", post(set_thinking_level_handler))
         .route("/api/temp-chat", post(set_temp_chat_handler))
+        .route("/api/pi/status", get(pi_status_handler))
+        .route("/api/pi/install", post(pi_install_handler))
         .route("/api/sessions", get(list_sessions_handler))
         .route("/api/sessions/clear", post(clear_idle_tabs_handler))
         .route("/api/sessions/:key", delete(close_session_handler))
@@ -174,11 +179,13 @@ fn check_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Respons
 async fn health_handler(State(state): State<GatewayState>) -> impl IntoResponse {
     let stats = state.pool.stats().await;
     let magpie_usage = state.magpie_usage.status();
+    let pi_integration = inspect_pi_provider();
     Json(json!({
         "status": "ok",
         "tool_bridge": state.tool_bridge_enabled,
         "stats": stats,
         "magpie_usage": magpie_usage,
+        "pi_integration": pi_integration,
         "models": SUPPORTED_MODELS.iter().map(|(id, desc)| json!({"id": id, "description": desc})).collect::<Vec<_>>(),
         "ts": now_unix_ts()
     }))
@@ -561,6 +568,65 @@ async fn set_temp_chat_handler(
     .into_response()
 }
 
+async fn pi_status_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    Json(json!({
+        "status": "ok",
+        "pi": inspect_pi_provider(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PiInstallBody {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+async fn pi_install_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<PiInstallBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let (hdr_host, hdr_port) = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.rsplit_once(':'))
+        .map(|(h, p)| (Some(h.trim().to_string()), p.trim().parse::<u16>().ok()))
+        .unwrap_or((None, None));
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let host = payload
+        .host
+        .filter(|s| !s.trim().is_empty())
+        .or(hdr_host)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = payload.port.or(hdr_port).unwrap_or(14328);
+    match install_pi_provider(&host, port, state.api_key.as_deref()) {
+        Ok(pi) => Json(json!({
+            "status": "ok",
+            "pi": pi,
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct DecidePermissionBody {
     decision: String,
@@ -687,13 +753,40 @@ async fn list_models(
 
 #[derive(Debug)]
 enum TurnStreamItem {
+    Meta {
+        served_model: String,
+        served_effort: Option<String>,
+    },
     TextDelta(String),
     Completed {
+        served_model: String,
+        served_effort: Option<String>,
         remaining_text: String,
         tool_calls: Vec<ParsedToolCall>,
         input_tokens: u64,
         output_tokens: u64,
     },
+}
+
+fn attach_served_headers(
+    mut resp: Response,
+    response_id: &str,
+    served_model: &str,
+    served_effort: Option<&str>,
+) -> Response {
+    let headers = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(response_id) {
+        headers.insert("x-request-id", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(served_model) {
+        headers.insert("x-gemini-served-model", v);
+    }
+    if let Some(eff) = served_effort.filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(eff) {
+            headers.insert("x-gemini-served-effort", v);
+        }
+    }
+    resp
 }
 
 fn error_http_status_code(err: &BridgeError) -> u16 {
@@ -710,6 +803,8 @@ fn error_http_status_code(err: &BridgeError) -> u16 {
 fn spawn_streaming_turn(
     state: GatewayState,
     protocol: &'static str,
+    response_id: String,
+    native_session: Option<String>,
     turn_req: TurnRequest,
     has_tools: bool,
     last_user_text: String,
@@ -718,18 +813,24 @@ fn spawn_streaming_turn(
 ) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
     let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<String>();
+    let (meta_tx, mut meta_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
 
     let trace_model = turn_req.model.clone();
     let trace_session = turn_req.session_key.clone();
-    let trace_effort = turn_req.thinking_level.clone();
+    let trace_effort = turn_req
+        .thinking_level
+        .clone()
+        .or_else(|| state.pool.default_thinking_level());
     let trace_perm_mode = turn_req.permission_mode.map(|m| m.as_str().to_string());
     let full_input_trace = cap_text(&turn_req.full_prompt, MAX_TRACE_BODY_CHARS);
 
     tokio::spawn(async move {
         let started = Instant::now();
         let pool = Arc::clone(&state.pool);
-        let mut turn_handle =
-            tokio::spawn(async move { pool.execute_turn_with_stream(turn_req, Some(raw_tx)).await });
+        let mut turn_handle = tokio::spawn(async move {
+            pool.execute_turn_with_stream_and_meta(turn_req, Some(raw_tx), Some(meta_tx))
+                .await
+        });
 
         let mut accumulated = String::new();
         let mut streamed_prose = String::new();
@@ -783,10 +884,24 @@ fn spawn_streaming_turn(
             }
         };
 
+        let mut meta_closed = false;
         let mut raw_closed = false;
         let turn_res = loop {
             tokio::select! {
                 biased;
+                maybe_meta = meta_rx.recv(), if !meta_closed => {
+                    match maybe_meta {
+                        Some((served_model, served_effort)) => {
+                            let _ = item_tx.send(Ok(TurnStreamItem::Meta {
+                                served_model,
+                                served_effort,
+                            }));
+                        }
+                        None => {
+                            meta_closed = true;
+                        }
+                    }
+                }
                 maybe_delta = raw_rx.recv(), if !raw_closed => {
                     match maybe_delta {
                         Some(d) => {
@@ -805,6 +920,12 @@ fn spawn_streaming_turn(
                     }
                 }
                 join_res = &mut turn_handle => {
+                    while let Ok((served_model, served_effort)) = meta_rx.try_recv() {
+                        let _ = item_tx.send(Ok(TurnStreamItem::Meta {
+                            served_model,
+                            served_effort,
+                        }));
+                    }
                     while let Ok(d) = raw_rx.try_recv() {
                         forward_delta(
                             d,
@@ -851,14 +972,18 @@ fn spawn_streaming_turn(
                     (_, true) => "stop",
                     (_, false) => "tool_calls",
                 };
+                let final_effort = resp.effort_used.clone().or(trace_effort);
+                let served_model = resp.model_used.clone();
 
                 state.magpie_usage.record(&MagpieUsageRecord {
                     session: trace_session.clone().unwrap_or_default(),
+                    native_session: native_session.clone(),
+                    response_id: Some(response_id),
                     harness,
                     provider_account: resp.account_display.clone(),
                     requested_model: trace_model.clone(),
-                    served_model: resp.model_used.clone(),
-                    effort: trace_effort,
+                    served_model: served_model.clone(),
+                    effort: final_effort.clone(),
                     status: 200,
                     error: None,
                     tries: resp.tries,
@@ -876,6 +1001,8 @@ fn spawn_streaming_turn(
                         ts: now_unix_ts(),
                         protocol: protocol.to_string(),
                         model: trace_model,
+                        served_model: served_model.clone(),
+                        effort: final_effort.clone(),
                         account: resp.account_display,
                         tries: resp.tries,
                         input_tokens: resp.input_tokens,
@@ -900,6 +1027,8 @@ fn spawn_streaming_turn(
                     .await;
 
                 let _ = item_tx.send(Ok(TurnStreamItem::Completed {
+                    served_model,
+                    served_effort: final_effort,
                     remaining_text,
                     tool_calls: calls,
                     input_tokens: resp.input_tokens,
@@ -911,11 +1040,13 @@ fn spawn_streaming_turn(
                 let active_display = state.pool.accounts_manager().active_target().display_name;
                 state.magpie_usage.record(&MagpieUsageRecord {
                     session: trace_session.clone().unwrap_or_default(),
+                    native_session,
+                    response_id: Some(response_id),
                     harness,
                     provider_account: active_display.clone(),
                     requested_model: trace_model.clone(),
                     served_model: trace_model.clone(),
-                    effort: trace_effort,
+                    effort: trace_effort.clone(),
                     status: error_http_status_code(&err),
                     error: Some(err.to_string()),
                     tries: 1,
@@ -932,7 +1063,9 @@ fn spawn_streaming_turn(
                         id: format!("tr_{}", Uuid::new_v4().simple()),
                         ts: now_unix_ts(),
                         protocol: protocol.to_string(),
-                        model: trace_model,
+                        model: trace_model.clone(),
+                        served_model: trace_model,
+                        effort: trace_effort,
                         account: active_display,
                         tries: 1,
                         input_tokens: 0,
@@ -985,6 +1118,8 @@ struct OpenAiChatRequest {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
     task_mode: Option<bool>,
     #[serde(default)]
     permission_mode: Option<String>,
@@ -1015,7 +1150,19 @@ async fn openai_chat_completions(
     if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
         return resp;
     }
+    if headers
+        .get("x-gemini-exec-proxy")
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+    {
+        return (
+            StatusCode::LOOP_DETECTED,
+            Json(json!({ "error": { "message": "Rejected recursive call from gemini-bridge exec-proxy" } })),
+        )
+            .into_response();
+    }
 
+    let response_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let system_text = req
         .messages
         .iter()
@@ -1035,7 +1182,9 @@ async fn openai_chat_completions(
     // Fast-path local title generation without consuming Gemini Web quota.
     if let Some(local_title) = maybe_generate_local_title(&system_text, &last_user_text) {
         return build_openai_sync_or_static_response(
+            &response_id,
             &req.model,
+            None,
             req.stream,
             local_title,
             Vec::new(),
@@ -1060,9 +1209,10 @@ async fn openai_chat_completions(
     let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
 
     let delta_prompt = build_openai_delta_prompt(&non_sys_msgs);
-    let session_key = resolve_session_key(
+    let (session_key, native_session) = resolve_session_identity(
         &headers,
         req.session_id.as_deref(),
+        req.prompt_cache_key.as_deref(),
         &system_text,
         req.messages
             .iter()
@@ -1102,6 +1252,8 @@ async fn openai_chat_completions(
         let mut item_rx = spawn_streaming_turn(
             state,
             "openai",
+            response_id.clone(),
+            native_session,
             turn_req,
             !tool_specs.is_empty(),
             last_user_text,
@@ -1109,7 +1261,9 @@ async fn openai_chat_completions(
             user_agent,
         );
         return match item_rx.recv().await {
-            Some(Ok(first_item)) => build_openai_live_sse(&req.model, first_item, item_rx),
+            Some(Ok(first_item)) => {
+                build_openai_live_sse(&response_id, &req.model, effective_effort.as_deref(), first_item, item_rx)
+            }
             Some(Err(err)) => map_bridge_error_http(err),
             None => map_bridge_error_http(BridgeError::CaptureFailed(
                 "Streaming turn ended without producing output".into(),
@@ -1127,13 +1281,17 @@ async fn openai_chat_completions(
                 (resp.content, Vec::new())
             };
             let stop_reason = if calls.is_empty() { "stop" } else { "tool_calls" };
+            let final_effort = resp.effort_used.clone().or(effective_effort);
+            let served_model = resp.model_used.clone();
             state.magpie_usage.record(&MagpieUsageRecord {
                 session: session_key.clone().unwrap_or_default(),
+                native_session,
+                response_id: Some(response_id.clone()),
                 harness,
                 provider_account: resp.account_display.clone(),
                 requested_model: req.model.clone(),
-                served_model: resp.model_used.clone(),
-                effort: effective_effort.clone(),
+                served_model: served_model.clone(),
+                effort: final_effort.clone(),
                 status: 200,
                 error: None,
                 tries: resp.tries,
@@ -1150,6 +1308,8 @@ async fn openai_chat_completions(
                     ts: now_unix_ts(),
                     protocol: "openai".to_string(),
                     model: req.model.clone(),
+                    served_model: served_model.clone(),
+                    effort: final_effort.clone(),
                     account: resp.account_display,
                     tries: resp.tries,
                     input_tokens: resp.input_tokens,
@@ -1173,7 +1333,9 @@ async fn openai_chat_completions(
                 })
                 .await;
             build_openai_sync_or_static_response(
-                &req.model,
+                &response_id,
+                &served_model,
+                final_effort.as_deref(),
                 false,
                 clean_text,
                 calls,
@@ -1186,11 +1348,13 @@ async fn openai_chat_completions(
             let active_display = state.pool.accounts_manager().active_target().display_name;
             state.magpie_usage.record(&MagpieUsageRecord {
                 session: session_key.clone().unwrap_or_default(),
+                native_session,
+                response_id: Some(response_id),
                 harness,
                 provider_account: active_display.clone(),
                 requested_model: req.model.clone(),
                 served_model: req.model.clone(),
-                effort: effective_effort,
+                effort: effective_effort.clone(),
                 status: error_http_status_code(&err),
                 error: Some(err.to_string()),
                 tries: 1,
@@ -1207,6 +1371,8 @@ async fn openai_chat_completions(
                     ts: now_unix_ts(),
                     protocol: "openai".to_string(),
                     model: req.model.clone(),
+                    served_model: req.model.clone(),
+                    effort: effective_effort,
                     account: active_display,
                     tries: 1,
                     input_tokens: 0,
@@ -1274,13 +1440,42 @@ fn format_openai_tool_calls(tool_calls: &[ParsedToolCall]) -> Vec<Value> {
 }
 
 fn build_openai_live_sse(
-    model: &str,
+    response_id: &str,
+    fallback_model: &str,
+    fallback_effort: Option<&str>,
     first_item: TurnStreamItem,
     rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
 ) -> Response {
-    let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let id = response_id.to_string();
     let created = now_unix_ts();
-    let model = model.to_string();
+    let (initial_model, initial_effort, queued_first) = match first_item {
+        TurnStreamItem::Meta {
+            served_model,
+            served_effort,
+        } => (
+            served_model,
+            served_effort.or_else(|| fallback_effort.map(str::to_string)),
+            None,
+        ),
+        TurnStreamItem::Completed {
+            ref served_model,
+            ref served_effort,
+            ..
+        } => (
+            served_model.clone(),
+            served_effort
+                .clone()
+                .or_else(|| fallback_effort.map(str::to_string)),
+            Some(first_item),
+        ),
+        other => (
+            fallback_model.to_string(),
+            fallback_effort.map(str::to_string),
+            Some(other),
+        ),
+    };
+    let hdr_model = initial_model.clone();
+    let hdr_effort = initial_effort.clone();
 
     struct OpenAiSseState {
         rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
@@ -1291,10 +1486,22 @@ fn build_openai_live_sse(
         id: String,
         created: u64,
         model: String,
+        effort: Option<String>,
     }
 
     let push_item_events = |st: &mut OpenAiSseState, item: TurnStreamItem| {
         match item {
+            TurnStreamItem::Meta {
+                served_model,
+                served_effort,
+            } => {
+                if !served_model.is_empty() {
+                    st.model = served_model;
+                }
+                if served_effort.is_some() {
+                    st.effort = served_effort;
+                }
+            }
             TurnStreamItem::TextDelta(txt) => {
                 if txt.is_empty() {
                     return;
@@ -1318,11 +1525,19 @@ fn build_openai_live_sse(
                 st.pending.push_back(Event::default().data(chunk.to_string()));
             }
             TurnStreamItem::Completed {
+                served_model,
+                served_effort,
                 remaining_text,
                 tool_calls,
                 input_tokens,
                 output_tokens,
             } => {
+                if !served_model.is_empty() {
+                    st.model = served_model;
+                }
+                if served_effort.is_some() {
+                    st.effort = served_effort;
+                }
                 let openai_calls = format_openai_tool_calls(&tool_calls);
                 if !remaining_text.is_empty() || !openai_calls.is_empty() || !st.sent_role {
                     let mut delta = json!({});
@@ -1355,7 +1570,7 @@ fn build_openai_live_sse(
                 } else {
                     "tool_calls"
                 };
-                let stop_chunk = json!({
+                let mut stop_chunk = json!({
                     "id": st.id,
                     "object": "chat.completion.chunk",
                     "created": st.created,
@@ -1371,6 +1586,9 @@ fn build_openai_live_sse(
                         "total_tokens": input_tokens + output_tokens
                     }
                 });
+                if let Some(ref eff) = st.effort {
+                    stop_chunk["x_gemini_effort"] = Value::String(eff.clone());
+                }
                 st.pending
                     .push_back(Event::default().data(stop_chunk.to_string()));
                 st.pending.push_back(Event::default().data("[DONE]"));
@@ -1382,12 +1600,13 @@ fn build_openai_live_sse(
     let init = OpenAiSseState {
         rx,
         pending: VecDeque::new(),
-        first: Some(first_item),
+        first: queued_first,
         sent_role: false,
         done: false,
         id,
         created,
-        model,
+        model: initial_model,
+        effort: initial_effort,
     };
 
     let event_stream = stream::unfold(init, move |mut st| async move {
@@ -1428,20 +1647,24 @@ fn build_openai_live_sse(
         }
     });
 
-    Sse::new(event_stream)
+    let resp = Sse::new(event_stream)
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    attach_served_headers(resp, response_id, &hdr_model, hdr_effort.as_deref())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_openai_sync_or_static_response(
+    response_id: &str,
     model: &str,
+    served_effort: Option<&str>,
     stream_mode: bool,
     text: String,
     tool_calls: Vec<ParsedToolCall>,
     input_tokens: u64,
     output_tokens: u64,
 ) -> Response {
-    let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let id = response_id.to_string();
     let created = now_unix_ts();
     let finish_reason = if tool_calls.is_empty() {
         "stop"
@@ -1458,7 +1681,7 @@ fn build_openai_sync_or_static_response(
         if !openai_calls.is_empty() {
             message["tool_calls"] = Value::Array(openai_calls);
         }
-        return Json(json!({
+        let mut body = json!({
             "id": id,
             "object": "chat.completion",
             "created": created,
@@ -1473,8 +1696,12 @@ fn build_openai_sync_or_static_response(
                 "completion_tokens": output_tokens,
                 "total_tokens": input_tokens + output_tokens
             }
-        }))
-        .into_response();
+        });
+        if let Some(eff) = served_effort {
+            body["x_gemini_effort"] = Value::String(eff.to_string());
+        }
+        let resp = Json(body).into_response();
+        return attach_served_headers(resp, response_id, model, served_effort);
     }
 
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
@@ -1513,9 +1740,10 @@ fn build_openai_sync_or_static_response(
     events.push(Ok(Event::default().data(chunk2.to_string())));
     events.push(Ok(Event::default().data("[DONE]")));
 
-    Sse::new(stream::iter(events))
+    let resp = Sse::new(stream::iter(events))
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    attach_served_headers(resp, response_id, model, served_effort)
 }
 
 // ============================================================================
@@ -1535,6 +1763,8 @@ struct AnthropicRequest {
     tools: Vec<Value>,
     #[serde(default)]
     thinking: Option<Value>,
+    #[serde(default)]
+    output_config: Option<Value>,
     #[serde(default)]
     thinking_level: Option<String>,
     #[serde(default)]
@@ -1561,7 +1791,19 @@ async fn anthropic_messages(
     if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
         return resp;
     }
+    if headers
+        .get("x-gemini-exec-proxy")
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+    {
+        return (
+            StatusCode::LOOP_DETECTED,
+            Json(json!({ "error": { "message": "Rejected recursive call from gemini-bridge exec-proxy" } })),
+        )
+            .into_response();
+    }
 
+    let response_id = format!("msg_{}", Uuid::new_v4().simple());
     let system_text = extract_text_content(&req.system);
     let last_user_text = req
         .messages
@@ -1573,7 +1815,9 @@ async fn anthropic_messages(
 
     if let Some(local_title) = maybe_generate_local_title(&system_text, &last_user_text) {
         return build_anthropic_sync_or_static_response(
+            &response_id,
             &req.model,
+            None,
             req.stream,
             local_title,
             Vec::new(),
@@ -1600,8 +1844,9 @@ async fn anthropic_messages(
         }
     });
 
-    let session_key = resolve_session_key(
+    let (session_key, native_session) = resolve_session_identity(
         &headers,
+        None,
         None,
         &system_text,
         req.messages
@@ -1617,9 +1862,17 @@ async fn anthropic_messages(
         .unwrap_or_else(|| state.pool.permission_broker().current_mode())
         .as_str()
         .to_string();
+    let output_cfg_effort = req
+        .output_config
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
     let resolved_thinking = resolve_thinking_level(
         &headers,
-        req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()),
+        req.thinking_level
+            .as_deref()
+            .or(req.reasoning_effort.as_deref())
+            .or(output_cfg_effort),
         req.thinking.as_ref(),
     );
     let effective_effort = resolved_thinking
@@ -1642,6 +1895,8 @@ async fn anthropic_messages(
         let mut item_rx = spawn_streaming_turn(
             state,
             "anthropic",
+            response_id.clone(),
+            native_session,
             turn_req,
             !tool_specs.is_empty(),
             last_user_text,
@@ -1649,7 +1904,13 @@ async fn anthropic_messages(
             user_agent,
         );
         return match item_rx.recv().await {
-            Some(Ok(first_item)) => build_anthropic_live_sse(&req.model, first_item, item_rx),
+            Some(Ok(first_item)) => build_anthropic_live_sse(
+                &response_id,
+                &req.model,
+                effective_effort.as_deref(),
+                first_item,
+                item_rx,
+            ),
             Some(Err(err)) => map_bridge_error_http(err),
             None => map_bridge_error_http(BridgeError::CaptureFailed(
                 "Streaming turn ended without producing output".into(),
@@ -1667,13 +1928,17 @@ async fn anthropic_messages(
                 (resp.content, Vec::new())
             };
             let stop_reason = if calls.is_empty() { "end_turn" } else { "tool_use" };
+            let final_effort = resp.effort_used.clone().or(effective_effort);
+            let served_model = resp.model_used.clone();
             state.magpie_usage.record(&MagpieUsageRecord {
                 session: session_key.clone().unwrap_or_default(),
+                native_session,
+                response_id: Some(response_id.clone()),
                 harness,
                 provider_account: resp.account_display.clone(),
                 requested_model: req.model.clone(),
-                served_model: resp.model_used.clone(),
-                effort: effective_effort.clone(),
+                served_model: served_model.clone(),
+                effort: final_effort.clone(),
                 status: 200,
                 error: None,
                 tries: resp.tries,
@@ -1690,6 +1955,8 @@ async fn anthropic_messages(
                     ts: now_unix_ts(),
                     protocol: "anthropic".to_string(),
                     model: req.model.clone(),
+                    served_model: served_model.clone(),
+                    effort: final_effort.clone(),
                     account: resp.account_display,
                     tries: resp.tries,
                     input_tokens: resp.input_tokens,
@@ -1713,7 +1980,9 @@ async fn anthropic_messages(
                 })
                 .await;
             build_anthropic_sync_or_static_response(
-                &req.model,
+                &response_id,
+                &served_model,
+                final_effort.as_deref(),
                 false,
                 clean_text,
                 calls,
@@ -1726,11 +1995,13 @@ async fn anthropic_messages(
             let active_display = state.pool.accounts_manager().active_target().display_name;
             state.magpie_usage.record(&MagpieUsageRecord {
                 session: session_key.clone().unwrap_or_default(),
+                native_session,
+                response_id: Some(response_id),
                 harness,
                 provider_account: active_display.clone(),
                 requested_model: req.model.clone(),
                 served_model: req.model.clone(),
-                effort: effective_effort,
+                effort: effective_effort.clone(),
                 status: error_http_status_code(&err),
                 error: Some(err.to_string()),
                 tries: 1,
@@ -1747,6 +2018,8 @@ async fn anthropic_messages(
                     ts: now_unix_ts(),
                     protocol: "anthropic".to_string(),
                     model: req.model.clone(),
+                    served_model: req.model.clone(),
+                    effort: effective_effort,
                     account: active_display,
                     tries: 1,
                     input_tokens: 0,
@@ -1775,12 +2048,41 @@ async fn anthropic_messages(
 }
 
 fn build_anthropic_live_sse(
-    model: &str,
+    response_id: &str,
+    fallback_model: &str,
+    fallback_effort: Option<&str>,
     first_item: TurnStreamItem,
     rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
 ) -> Response {
-    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-    let model = model.to_string();
+    let msg_id = response_id.to_string();
+    let (initial_model, initial_effort, queued_first) = match first_item {
+        TurnStreamItem::Meta {
+            served_model,
+            served_effort,
+        } => (
+            served_model,
+            served_effort.or_else(|| fallback_effort.map(str::to_string)),
+            None,
+        ),
+        TurnStreamItem::Completed {
+            ref served_model,
+            ref served_effort,
+            ..
+        } => (
+            served_model.clone(),
+            served_effort
+                .clone()
+                .or_else(|| fallback_effort.map(str::to_string)),
+            Some(first_item),
+        ),
+        other => (
+            fallback_model.to_string(),
+            fallback_effort.map(str::to_string),
+            Some(other),
+        ),
+    };
+    let hdr_model = initial_model.clone();
+    let hdr_effort = initial_effort.clone();
 
     struct AnthropicSseState {
         rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
@@ -1834,8 +2136,27 @@ fn build_anthropic_live_sse(
     };
 
     let push_item_events = move |st: &mut AnthropicSseState, item: TurnStreamItem| {
+        if let TurnStreamItem::Meta {
+            served_model,
+            served_effort: _,
+        } = item
+        {
+            if !served_model.is_empty() {
+                st.model = served_model;
+            }
+            return;
+        }
+        if let TurnStreamItem::Completed {
+            ref served_model, ..
+        } = item
+        {
+            if !served_model.is_empty() {
+                st.model = served_model.clone();
+            }
+        }
         ensure_msg_started(st);
         match item {
+            TurnStreamItem::Meta { .. } => {}
             TurnStreamItem::TextDelta(txt) => {
                 if txt.is_empty() {
                     return;
@@ -1853,6 +2174,8 @@ fn build_anthropic_live_sse(
                     ));
             }
             TurnStreamItem::Completed {
+                served_model: _,
+                served_effort: _,
                 remaining_text,
                 tool_calls,
                 input_tokens: _,
@@ -1947,13 +2270,13 @@ fn build_anthropic_live_sse(
     let init = AnthropicSseState {
         rx,
         pending: VecDeque::new(),
-        first: Some(first_item),
+        first: queued_first,
         started_msg: false,
         text_block_open: false,
         next_block_idx: 0,
         done: false,
         msg_id,
-        model,
+        model: initial_model,
     };
 
     let event_stream = stream::unfold(init, move |mut st| async move {
@@ -1994,20 +2317,24 @@ fn build_anthropic_live_sse(
         }
     });
 
-    Sse::new(event_stream)
+    let resp = Sse::new(event_stream)
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    attach_served_headers(resp, response_id, &hdr_model, hdr_effort.as_deref())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_anthropic_sync_or_static_response(
+    response_id: &str,
     model: &str,
+    served_effort: Option<&str>,
     stream_mode: bool,
     text: String,
     tool_calls: Vec<ParsedToolCall>,
     input_tokens: u64,
     output_tokens: u64,
 ) -> Response {
-    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+    let msg_id = response_id.to_string();
     let stop_reason = if tool_calls.is_empty() {
         "end_turn"
     } else {
@@ -2028,7 +2355,7 @@ fn build_anthropic_sync_or_static_response(
     }
 
     if !stream_mode {
-        return Json(json!({
+        let resp = Json(json!({
             "id": msg_id,
             "type": "message",
             "role": "assistant",
@@ -2039,6 +2366,7 @@ fn build_anthropic_sync_or_static_response(
             "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens }
         }))
         .into_response();
+        return attach_served_headers(resp, response_id, model, served_effort);
     }
 
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
@@ -2121,9 +2449,10 @@ fn build_anthropic_sync_or_static_response(
         .event("message_stop")
         .data(json!({ "type": "message_stop" }).to_string())));
 
-    Sse::new(stream::iter(events))
+    let resp = Sse::new(stream::iter(events))
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    attach_served_headers(resp, response_id, model, served_effort)
 }
 
 // ============================================================================
@@ -2351,29 +2680,47 @@ fn format_anthropic_message(msg: &AnthropicMessage) -> String {
     format!("[{}]\n{}\n\n", msg.role.to_uppercase(), text)
 }
 
-fn resolve_session_key(
+/// Resolve `(session_key, explicit_native_session)` from request body or Pi/OpenRouter/OpenAI session headers.
+/// When Pi's `sendSessionAffinityHeaders` or `prompt_cache_key` is active, `explicit_native_session`
+/// preserves Pi's exact UUID so Flow Coding (`resolve_route` & `MagpieTail`) verifies `(native_session, response_id)`.
+fn resolve_session_identity(
     headers: &HeaderMap,
     explicit: Option<&str>,
+    prompt_cache_key: Option<&str>,
     system_text: &str,
     first_user_text: Option<&str>,
-) -> Option<String> {
-    if let Some(s) = explicit.filter(|v| !v.trim().is_empty()) {
-        return Some(s.to_string());
+) -> (Option<String>, Option<String>) {
+    if let Some(s) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
+        return (Some(s.to_string()), Some(s.to_string()));
     }
-    if let Some(h) = headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.trim().is_empty())
-    {
-        return Some(h.to_string());
+    for key in [
+        "x-session-id",
+        "x-session-affinity",
+        "session_id",
+        "session-id",
+        "x-client-request-id",
+    ] {
+        if let Some(h) = headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return (Some(h.to_string()), Some(h.to_string()));
+        }
+    }
+    if let Some(pck) = prompt_cache_key.map(str::trim).filter(|v| !v.is_empty()) {
+        return (Some(pck.to_string()), Some(pck.to_string()));
     }
     // Derive a stable fingerprint from (system + first user message) so multi-turn
     // conversations from OpenAI/Anthropic clients automatically pin 1:1 to a Gemini Web tab.
-    let first = first_user_text.filter(|v| !v.trim().is_empty())?;
+    let Some(first) = first_user_text.filter(|v| !v.trim().is_empty()) else {
+        return (None, None);
+    };
     let mut hasher = DefaultHasher::new();
     system_text.hash(&mut hasher);
     first.hash(&mut hasher);
-    Some(format!("fp_{:016x}", hasher.finish()))
+    (Some(format!("fp_{:016x}", hasher.finish())), None)
 }
 
 fn map_bridge_error_http(err: BridgeError) -> Response {
@@ -2553,5 +2900,35 @@ mod tests {
             resolve_thinking_level(&headers, Some("low"), None).as_deref(),
             Some("low")
         );
+    }
+
+    #[test]
+    fn resolves_pi_session_affinity_headers_and_prompt_cache_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-affinity",
+            "01a297f2-80d9-76b6-821a-9a85b69d31c6".parse().unwrap(),
+        );
+        let (key, native) = resolve_session_identity(&headers, None, None, "sys", Some("hi"));
+        assert_eq!(key.as_deref(), Some("01a297f2-80d9-76b6-821a-9a85b69d31c6"));
+        assert_eq!(
+            native.as_deref(),
+            Some("01a297f2-80d9-76b6-821a-9a85b69d31c6")
+        );
+
+        let empty = HeaderMap::new();
+        let (pck_key, pck_native) = resolve_session_identity(
+            &empty,
+            None,
+            Some("pi-cache-uuid"),
+            "sys",
+            Some("hi"),
+        );
+        assert_eq!(pck_key.as_deref(), Some("pi-cache-uuid"));
+        assert_eq!(pck_native.as_deref(), Some("pi-cache-uuid"));
+
+        let (fp_key, fp_native) = resolve_session_identity(&empty, None, None, "sys", Some("hi"));
+        assert!(fp_key.as_deref().unwrap().starts_with("fp_"));
+        assert!(fp_native.is_none());
     }
 }

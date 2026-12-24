@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "gemini-bridge-harness"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

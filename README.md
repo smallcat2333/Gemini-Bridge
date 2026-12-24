@@ -1,6 +1,6 @@
 # Gemini Bridge
 
-当前版本：**0.2.2**。
+当前版本：**0.2.3**。
 
 面向 Windows 的纯 Rust 本地 AI 网关与命令行桥接器：通过 CDP（Chrome DevTools Protocol）与 UIA 驱动 Gemini Web / `Gemini.exe` 桌面端，对外暴露标准 **OpenAI (`/v1/chat/completions`)** 与 **Anthropic (`/v1/messages`)** 协议接口，并配套原生 **Rust + Tauri v2 Desktop Harness** 控制台。
 
@@ -46,6 +46,9 @@ cargo test
 
 # 单次 CLI 流式调用（JSONL 事件流输出）
 .\target\release\gemini-bridge.exe run --format stream-json --prompt "总结当前目录结构"
+
+# 无损接入 Pi Agent（自动写入 ~/.pi/agent/models.json 的 gemini-bridge provider）
+.\target\release\gemini-bridge.exe pi-install
 ```
 
 ## 关键管理接口
@@ -54,11 +57,14 @@ cargo test
 - `GET /api/permissions`：查看当前权限策略、累计自动放行/跳过次数、待决投射队列与最近 100 条代点审计记录。
 - `POST /api/permissions/mode`：运行期 0ms 热切换权限策略（`bypass` | `deny` | `fail_fast` | `project`）。
 - `POST /api/permissions/:id/decision`：对 `project` 模式下挂起的权限请求提交远程审批（`allow` | `skip`）。
+- `POST /api/thinking`：运行期 0ms 热切换默认思考强度（`auto` | `low` | `medium` | `high`，支持任务模式协议层 Protobuf 直注）。
+- `GET /api/pi/status` / `POST /api/pi/install`：检测与一键无损写入 Pi Agent `gemini-bridge` 模型配置。
 - `GET /api/accounts` / `POST /api/quota/check`：多账号槽位管理、自动接力开关与模型配额探测。
 - `GET /api/sessions` / `GET /api/traces`：活跃会话标签页管理与最近 80 条请求全量输入/输出流水审计。
 
 ## 版本记录
 
+- **0.2.3**：新增 Pi Agent 无损一键接入（`pi-install` 子命令、`/api/pi/*` 接口与 Harness「接入 Pi」开关）及真实执行模型/线级思考强度向 Flow Coding / Magpie HUD 的精确回传；新增 DOM 进度停滞看门狗与页内自动停止自愈重试（`--stall-timeout`）；支持对话模式与任务模式统一通过协议层 `/v1/processSession` Protobuf 直注切换思考强度（`POST /api/thinking` 热切换）。
 - **0.2.2**：修复「查限额 / 查全部限额」与「扫描已登录账号」每次新建并秒关标签页导致的页面闪烁问题，改为优先原地复用空闲热标签页与已打开页面；修正 Gemini 4 模型选择器 DOM 定位（`.pill-ui-logo-container button.input-area-switch`）与 Harness 前端模型字段映射（`label` / `status`），解决探测后显示空白红色 `(限额)` 标签的问题，并在多账号面板下方新增结构化「限额探测报告」详情面板。
 - **0.2.1**：新增 `PermissionMode` 权限模式引擎（默认 `Bypass` 自动识别权限卡片并幂等代点允许，含流式防截断、双通道点击回退、单轮熔断、流水审计及 Harness 顶栏零重启热切换开关）；补齐 `Gemini.exe` / `Chrome` CDP 宿主识别与任务模式真实 DOM 切换校验；修复单轮 `[USER]` 前缀触发拒答与 UTF-8/Markdown 流式增量计算；支持有头/无头模式切换、多账号配额自动接力与 Magpie HUD 用量账本写入。
 - **0.2.0**：初始化仓库，建立 Gemini Web CDP 会话池、OpenAI/Anthropic 双协议本地网关、UIA 桌面驱动与 Tauri v2 Desktop Harness。
