@@ -1,0 +1,535 @@
+mod cli;
+mod driver;
+mod error;
+mod exec_proxy;
+mod platform;
+mod probe;
+mod protocol;
+mod web;
+
+use clap::Parser;
+use cli::{ChatMode, Cli, Commands, DriverArg, OutputFormat, RunArgs, ServeArgs, StatusArgs};
+use driver::uia::UiaDriver;
+use driver::{Driver, SessionTarget, TurnState};
+use error::BridgeError;
+use platform::GlobalMutexGuard;
+use protocol::{now_unix_ts, StreamEvent};
+use serde_json::json;
+use std::io::{self, Read};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use tracing_subscriber::EnvFilter;
+use web::gateway::{run_gateway_server, GatewayState};
+use web::pool::{TurnRequest, WebPool, WebPoolConfig};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    // All diagnostic logs go strictly to stderr so stdout remains clean for JSON/stream-json.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .without_time()
+        .init();
+
+    let cli = Cli::parse();
+    let stream_json_errors = matches!(
+        &cli.command,
+        Commands::Run(RunArgs {
+            format: OutputFormat::StreamJson,
+            ..
+        })
+    );
+
+    match dispatch(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = err.exit_code();
+            if !matches!(err, BridgeError::Blocked { .. }) {
+                let event = StreamEvent::Error {
+                    code: err.error_code().to_string(),
+                    message: err.to_string(),
+                    ts: now_unix_ts(),
+                };
+                if let Ok(line) = serde_json::to_string(&event) {
+                    if stream_json_errors {
+                        println!("{line}");
+                    } else {
+                        eprintln!("{line}");
+                    }
+                } else {
+                    eprintln!("error: {err}");
+                }
+            }
+            ExitCode::from(code as u8)
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<(), BridgeError> {
+    match cli.command {
+        Commands::Serve(args) => serve_command(args).await,
+        Commands::Probe(args) => {
+            let report = probe::run_probe(&args).await?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| BridgeError::Other(e.into()))?
+                );
+            } else {
+                probe::print_human_report(&report);
+            }
+            Ok(())
+        }
+        Commands::Run(args) => run_command(args).await,
+        Commands::Status(args) => status_command(args).await,
+    }
+}
+
+async fn serve_command(args: ServeArgs) -> Result<(), BridgeError> {
+    let pool_cfg = WebPoolConfig {
+        cdp_port: args.cdp_port,
+        chrome_path: args.chrome_path,
+        profile_dir: args.profile_dir,
+        app_url: args.app_url,
+        max_concurrency: args.max_concurrency,
+        max_idle_tabs: args.max_idle_tabs,
+        min_interval_ms: args.min_interval_ms,
+        request_timeout_secs: args.timeout,
+        default_task_mode: args.mode == ChatMode::Task,
+        txt_upload_threshold: args.txt_upload_threshold,
+    };
+
+    let pool = WebPool::start(pool_cfg).await?;
+    let state = GatewayState::new(pool, !args.no_tool_bridge, args.api_key);
+
+    if args.open {
+        let url = format!("http://{}:{}/", args.host, args.port);
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn();
+    }
+
+    run_gateway_server(&args.host, args.port, state).await
+}
+
+async fn run_command(args: RunArgs) -> Result<(), BridgeError> {
+    let raw_prompt = load_prompt(&args)?;
+    let started = Instant::now();
+
+    // Default (`auto`) and `cdp` now drive Gemini Web directly via Chrome CDP (Task mode by default).
+    if matches!(args.driver, DriverArg::Auto | DriverArg::Cdp) {
+        return run_web_cdp_command(args, raw_prompt, started).await;
+    }
+
+    let deadline = started + Duration::from_secs(args.timeout);
+
+    // Legacy desktop UIA path: acquire global Windows Named Mutex so concurrent invocations queue cleanly.
+    let fmt = args.format;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _global_lock = tokio::task::spawn_blocking(move || {
+        GlobalMutexGuard::acquire(remaining, || {
+            emit_event(
+                fmt,
+                &StreamEvent::Status {
+                    state: "queued".to_string(),
+                    ts: now_unix_ts(),
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|e| BridgeError::Other(e.into()))??;
+
+    let driver: Box<dyn Driver> = Box::new(UiaDriver::attach_default()?);
+
+    let session_target = if args.new_chat {
+        SessionTarget::NewChat {
+            task_mode: args.mode == ChatMode::Task || args.folder.is_some() || args.exec_proxy,
+            folder: args.folder.clone(),
+        }
+    } else if let Some(title) = args.session.clone() {
+        SessionTarget::Title(title)
+    } else {
+        SessionTarget::Current
+    };
+
+    let session_name = driver.switch_or_new_session(session_target).await?;
+
+    emit_event(
+        args.format,
+        &StreamEvent::Init {
+            driver: driver.kind().as_str().to_string(),
+            session: session_name,
+            ts: now_unix_ts(),
+        },
+    );
+
+    let workdir = match &args.workdir {
+        Some(p) => p.clone(),
+        None => std::env::current_dir().map_err(|e| BridgeError::Other(e.into()))?,
+    };
+
+    let exec_cfg = build_exec_config(&args);
+    let mut current_prompt = if args.exec_proxy {
+        exec_proxy::wrap_initial_prompt(&raw_prompt, &workdir, args.exec_backend)
+    } else {
+        raw_prompt
+    };
+
+    let mut step = 0usize;
+    let final_content = loop {
+        let reply =
+            execute_single_turn(driver.as_ref(), &current_prompt, deadline, args.format).await?;
+
+        if !args.exec_proxy {
+            break reply;
+        }
+
+        let commands = exec_proxy::extract_exec_blocks(&reply);
+        if commands.is_empty() || step >= args.max_steps {
+            break reply;
+        }
+
+        step += 1;
+        let mut outcomes = Vec::with_capacity(commands.len());
+        for command in commands {
+            let outcome = exec_proxy::execute_local_step(&command, &workdir, &exec_cfg).await;
+            emit_event(
+                args.format,
+                &StreamEvent::Exec {
+                    step,
+                    command: outcome.command.clone(),
+                    exit_code: outcome.exit_code,
+                    stdout: outcome.stdout.clone(),
+                    stderr: outcome.stderr.clone(),
+                    duration_ms: outcome.duration_ms,
+                    timed_out: outcome.timed_out,
+                    ts: now_unix_ts(),
+                },
+            );
+            outcomes.push(outcome);
+        }
+
+        current_prompt = exec_proxy::format_exec_feedback(step, args.exec_backend, &outcomes);
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    emit_final_output(args.format, final_content, duration_ms);
+    Ok(())
+}
+
+async fn run_web_cdp_command(
+    args: RunArgs,
+    raw_prompt: String,
+    started: Instant,
+) -> Result<(), BridgeError> {
+    let task_mode = args.mode == ChatMode::Task || args.exec_proxy;
+    let pool = WebPool::start(WebPoolConfig {
+        cdp_port: args.cdp_port,
+        max_concurrency: 1,
+        max_idle_tabs: 1,
+        request_timeout_secs: args.timeout,
+        default_task_mode: task_mode,
+        ..WebPoolConfig::default()
+    })
+    .await?;
+
+    let session_key = if args.new_chat {
+        Some(format!("cli_{}", uuid::Uuid::new_v4().simple()))
+    } else if let Some(s) = args.session.clone() {
+        Some(s)
+    } else if args.exec_proxy {
+        Some(format!("cli_exec_{}", uuid::Uuid::new_v4().simple()))
+    } else {
+        None
+    };
+
+    emit_event(
+        args.format,
+        &StreamEvent::Init {
+            driver: "web_cdp".to_string(),
+            session: session_key
+                .clone()
+                .unwrap_or_else(|| "ephemeral".to_string()),
+            ts: now_unix_ts(),
+        },
+    );
+
+    let workdir = match &args.workdir {
+        Some(p) => p.clone(),
+        None => std::env::current_dir().map_err(|e| BridgeError::Other(e.into()))?,
+    };
+    let exec_cfg = build_exec_config(&args);
+
+    let mut current_prompt = if args.exec_proxy {
+        exec_proxy::wrap_initial_prompt(&raw_prompt, &workdir, args.exec_backend)
+    } else {
+        raw_prompt
+    };
+
+    let mut step = 0usize;
+    let final_content = loop {
+        emit_event(
+            args.format,
+            &StreamEvent::Status {
+                state: "sending".to_string(),
+                ts: now_unix_ts(),
+            },
+        );
+
+        let resp = pool
+            .execute_turn(TurnRequest {
+                session_key: session_key.clone(),
+                model: args.model.clone(),
+                thinking_level: None,
+                full_prompt: current_prompt.clone(),
+                delta_prompt: Some(current_prompt.clone()),
+                task_mode: Some(task_mode),
+            })
+            .await?;
+
+        if !args.exec_proxy {
+            break resp.content;
+        }
+
+        let commands = exec_proxy::extract_exec_blocks(&resp.content);
+        if commands.is_empty() || step >= args.max_steps {
+            break resp.content;
+        }
+
+        step += 1;
+        let mut outcomes = Vec::with_capacity(commands.len());
+        for command in commands {
+            let outcome = exec_proxy::execute_local_step(&command, &workdir, &exec_cfg).await;
+            emit_event(
+                args.format,
+                &StreamEvent::Exec {
+                    step,
+                    command: outcome.command.clone(),
+                    exit_code: outcome.exit_code,
+                    stdout: outcome.stdout.clone(),
+                    stderr: outcome.stderr.clone(),
+                    duration_ms: outcome.duration_ms,
+                    timed_out: outcome.timed_out,
+                    ts: now_unix_ts(),
+                },
+            );
+            outcomes.push(outcome);
+        }
+
+        current_prompt = exec_proxy::format_exec_feedback(step, args.exec_backend, &outcomes);
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    emit_final_output(args.format, final_content, duration_ms);
+    Ok(())
+}
+
+fn build_exec_config(args: &RunArgs) -> exec_proxy::ExecConfig {
+    let pi_cmd = args
+        .pi_cmd
+        .clone()
+        .or_else(|| std::env::var("GEMINI_BRIDGE_PI_CMD").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "pi".to_string());
+    let pi_args_raw = args
+        .pi_args
+        .clone()
+        .or_else(|| std::env::var("GEMINI_BRIDGE_PI_ARGS").ok());
+
+    exec_proxy::ExecConfig {
+        backend: args.exec_backend,
+        pi_cmd,
+        pi_args: pi_args_raw
+            .as_deref()
+            .map(|s| s.split_whitespace().map(String::from).collect())
+            .unwrap_or_default(),
+        timeout_secs: args.cmd_timeout,
+    }
+}
+
+fn emit_final_output(format: OutputFormat, content: String, duration_ms: u64) {
+    match format {
+        OutputFormat::StreamJson => {
+            emit_event(
+                format,
+                &StreamEvent::Result {
+                    content,
+                    duration_ms,
+                    ts: now_unix_ts(),
+                },
+            );
+        }
+        OutputFormat::Text => {
+            println!("{content}");
+        }
+    }
+}
+
+async fn execute_single_turn(
+    driver: &dyn Driver,
+    prompt: &str,
+    deadline: Instant,
+    format: OutputFormat,
+) -> Result<String, BridgeError> {
+    emit_event(
+        format,
+        &StreamEvent::Status {
+            state: "sending".to_string(),
+            ts: now_unix_ts(),
+        },
+    );
+
+    if let Err(err) = driver.send_prompt(prompt).await {
+        if let BridgeError::Blocked {
+            ref reason,
+            ref detail,
+        } = err
+        {
+            emit_event(
+                format,
+                &StreamEvent::Blocked {
+                    reason: reason.clone(),
+                    detail: detail.clone(),
+                    ts: now_unix_ts(),
+                },
+            );
+        }
+        return Err(err);
+    }
+
+    let mut last_emitted_state = "sending".to_string();
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(BridgeError::Timeout(
+                "Timed out waiting for Gemini reply".to_string(),
+            ));
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        match driver.poll_state().await? {
+            TurnState::Idle | TurnState::Sending => {}
+            TurnState::Generating => {
+                if last_emitted_state != "generating" {
+                    last_emitted_state = "generating".to_string();
+                    emit_event(
+                        format,
+                        &StreamEvent::Status {
+                            state: "generating".to_string(),
+                            ts: now_unix_ts(),
+                        },
+                    );
+                }
+            }
+            TurnState::Completed => break,
+            TurnState::Blocked { reason, detail } => {
+                emit_event(
+                    format,
+                    &StreamEvent::Blocked {
+                        reason: reason.clone(),
+                        detail: detail.clone(),
+                        ts: now_unix_ts(),
+                    },
+                );
+                return Err(BridgeError::Blocked { reason, detail });
+            }
+            TurnState::TimedOut => {
+                return Err(BridgeError::Timeout("Driver reported timeout".to_string()));
+            }
+            TurnState::Error(msg) => {
+                return Err(BridgeError::CaptureFailed(msg));
+            }
+        }
+    }
+
+    driver.capture_last_reply().await
+}
+
+async fn status_command(args: StatusArgs) -> Result<(), BridgeError> {
+    match UiaDriver::attach_default() {
+        Ok(driver) => {
+            let state = driver.inspect_status().await?;
+            let (state_str, detail) = match &state {
+                TurnState::Idle => ("idle", None),
+                TurnState::Generating => ("generating", None),
+                TurnState::Blocked { detail, .. } => ("blocked", Some(detail.clone())),
+                _ => ("busy", None),
+            };
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "online": true,
+                        "driver": "uia",
+                        "window_title": driver.window_title,
+                        "state": state_str,
+                        "detail": detail,
+                        "ts": now_unix_ts()
+                    }))
+                    .map_err(|e| BridgeError::Other(e.into()))?
+                );
+            } else {
+                println!(
+                    "online=true state={state_str} window='{}'",
+                    driver.window_title
+                );
+                if let Some(d) = detail {
+                    println!("detail={d}");
+                }
+            }
+            Ok(())
+        }
+        Err(BridgeError::WindowNotFound(msg)) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "online": false,
+                        "state": "offline",
+                        "detail": msg,
+                        "ts": now_unix_ts()
+                    }))
+                    .map_err(|e| BridgeError::Other(e.into()))?
+                );
+            } else {
+                println!("online=false state=offline ({msg})");
+            }
+            Ok(())
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn load_prompt(args: &RunArgs) -> Result<String, BridgeError> {
+    if let Some(text) = &args.prompt {
+        return Ok(text.clone());
+    }
+    if let Some(path) = &args.prompt_file {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            BridgeError::Other(anyhow::anyhow!("Failed to read {}: {e}", path.display()))
+        })?;
+        return Ok(text);
+    }
+    if args.stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| BridgeError::Other(anyhow::anyhow!("Failed to read stdin: {e}")))?;
+        return Ok(buf);
+    }
+    Err(BridgeError::Other(anyhow::anyhow!(
+        "One of --prompt, --prompt-file, or --stdin is required"
+    )))
+}
+
+fn emit_event(format: OutputFormat, event: &StreamEvent) {
+    if matches!(format, OutputFormat::StreamJson) {
+        if let Ok(line) = serde_json::to_string(event) {
+            println!("{line}");
+        }
+    }
+}

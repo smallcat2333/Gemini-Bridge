@@ -1,0 +1,921 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gemini Bridge · Harness</title>
+<style>
+  :root {
+    --bg: #0c0e13;
+    --panel: #141821;
+    --panel-2: #1a202c;
+    --border: #262e3d;
+    --text: #e6ebf5;
+    --muted: #8b96aa;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    display: flex;
+    min-height: 100vh;
+  }
+  aside {
+    width: 228px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 18px 12px;
+    flex-shrink: 0;
+  }
+  .brand {
+    padding: 4px 10px 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+  }
+  .brand h1 { font-size: 16px; margin: 0; letter-spacing: 0.2px; }
+  .brand .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin-bottom: 4px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  .nav-btn:hover { background: var(--panel-2); color: var(--text); }
+  .nav-btn.active { background: #1c2942; color: #93c5fd; border-color: #29416d; }
+  .nav-count {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--muted);
+  }
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .sidebar-footer input {
+    width: 100%;
+    margin-top: 6px;
+    font-size: 12px;
+    padding: 6px 8px;
+  }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 22px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .content {
+    padding: 20px 24px 32px;
+    max-width: 1220px;
+    width: 100%;
+  }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card .label { font-size: 12px; color: var(--muted); }
+  .card .val { font-size: 22px; font-weight: 600; margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .card .hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .panel-title { font-size: 15px; font-weight: 600; margin: 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input, select, textarea {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  textarea { width: 100%; resize: vertical; font-family: var(--mono); }
+  button {
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    padding: 7px 13px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover { background: var(--accent-hover); }
+  button.secondary {
+    background: var(--panel-2);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  button.secondary:hover { border-color: #475569; }
+  button.danger {
+    background: #3b171b;
+    color: #fca5a5;
+    border-color: #7f1d1d;
+  }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .badge.idle { background: #262e3d; color: #94a3b8; }
+  .badge.running { background: #1e3a5f; color: #60a5fa; }
+  .badge.pass { background: #0f3a2c; color: #34d399; }
+  .badge.fail { background: #3f181c; color: #f87171; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  pre {
+    background: #090b0f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    overflow: auto;
+    max-height: 300px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin: 8px 0 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .chat-box {
+    background: #090b0f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    height: 360px;
+    overflow-y: auto;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .msg {
+    max-width: 88%;
+    padding: 10px 13px;
+    border-radius: 10px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg.user { align-self: flex-end; background: #1e3a5f; border: 1px solid #2b4e7e; }
+  .msg.assistant { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .split { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+  @media (max-width: 960px) {
+    body { flex-direction: column; }
+    aside { width: 100%; border-right: none; border-bottom: 1px solid var(--border); }
+    .split { grid-template-columns: 1fr; }
+  }
+  .muted { color: var(--muted); }
+  .check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <h1>Gemini Bridge</h1>
+    <div class="sub">Local Gateway · Test Harness</div>
+  </div>
+  <button class="nav-btn active" onclick="switchTab('overview', this)">
+    <span>状态总览 & 自检</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('playground', this)">
+    <span>交互调试 Playground</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('sessions', this)">
+    <span>会话池 & 标签页</span>
+    <span class="nav-count" id="navSessCount">0</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('traces', this)">
+    <span>实时请求流水</span>
+    <span class="nav-count" id="navTraceCount">0</span>
+  </button>
+
+  <div class="sidebar-footer">
+    <div>API Key（若启用 `--api-key`）</div>
+    <input id="apiKeyInput" type="password" placeholder="可选 Bearer / x-api-key" oninput="saveApiKey(this.value)" />
+  </div>
+</aside>
+
+<main>
+  <header>
+    <div class="pills">
+      <span class="pill"><span class="dot" id="healthDot"></span><span id="healthText">连接中...</span></span>
+      <span class="pill" id="modePill">Task Mode</span>
+      <span class="pill" id="bridgePill">Tool Bridge: -</span>
+      <span class="pill mono" id="endpointPill">-</span>
+    </div>
+    <div class="row">
+      <button class="secondary" onclick="copyEndpoint()">复制 Base URL</button>
+      <button class="secondary" onclick="refreshAll()">立即刷新</button>
+    </div>
+  </header>
+
+  <div class="content">
+    <!-- TAB 1: Overview & Harness Suite -->
+    <section id="tab-overview" class="tab active">
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="label">并发槽位 (Active / Max)</div>
+          <div class="val" id="kpiSlots">-</div>
+          <div class="hint">全局信号量并发控制</div>
+        </div>
+        <div class="card">
+          <div class="label">排队请求 (Queued)</div>
+          <div class="val" id="kpiQueued">-</div>
+          <div class="hint">等待空余槽位</div>
+        </div>
+        <div class="card">
+          <div class="label">热标签页 / 绑定会话</div>
+          <div class="val" id="kpiTabs">-</div>
+          <div class="hint">1:1 URL Pinning + LRU</div>
+        </div>
+        <div class="card">
+          <div class="label">累计请求 / 错误</div>
+          <div class="val" id="kpiReqs">-</div>
+          <div class="hint" id="kpiErrRate">成功率 -</div>
+        </div>
+        <div class="card">
+          <div class="label">自适应冷却 (Cooldown)</div>
+          <div class="val" id="kpiCooldown">-</div>
+          <div class="hint">连续异常自动退避</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">基础测试套件（Harness Self-Test Suite）</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">逐项或一键验证 CDP 连通、OpenAI/Anthropic 协议、SSE 流式、Tool Call 桥接与并发排队</div>
+          </div>
+          <div class="row">
+            <select id="suiteModel">
+              <option value="gemini-web-auto">gemini-web-auto</option>
+              <option value="gemini-4-helium">gemini-4-helium</option>
+              <option value="gemini-4-neon">gemini-4-neon</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+              <option value="gemini-4-carbon">gemini-4-carbon</option>
+            </select>
+            <button id="runAllBtn" onclick="runAllTests()">一键运行全部测试</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:220px;">测试项</th>
+              <th>验证目标</th>
+              <th style="width:90px;">状态</th>
+              <th style="width:90px;">耗时</th>
+              <th style="width:90px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="suiteBody"></tbody>
+        </table>
+        <pre id="suiteLog">点击右侧「运行」或上方「一键运行全部测试」查看详细响应与校验结果...</pre>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">客户端接入配置速查</h2>
+          <button class="secondary" onclick="copySnippet()">复制配置</button>
+        </div>
+        <pre id="clientSnippet"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: Interactive Playground -->
+    <section id="tab-playground" class="tab">
+      <div class="panel">
+        <div class="row" style="margin-bottom:10px;">
+          <select id="pgProto">
+            <option value="openai">OpenAI (/v1/chat/completions)</option>
+            <option value="anthropic">Anthropic (/v1/messages)</option>
+          </select>
+          <select id="pgModel">
+            <option value="gemini-web-auto">gemini-web-auto</option>
+            <option value="gemini-4-helium">gemini-4-helium</option>
+            <option value="gemini-4-neon">gemini-4-neon</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+            <option value="gemini-4-carbon">gemini-4-carbon</option>
+          </select>
+          <input id="pgSession" style="width:210px;" placeholder="Session ID（留空自动生成）" />
+          <button class="secondary" onclick="newPlaygroundSession()">新会话</button>
+          <label class="check-label"><input type="checkbox" id="pgStream" checked /> SSE 流式</label>
+          <label class="check-label"><input type="checkbox" id="pgTools" /> 附带示例 Tool Schema</label>
+        </div>
+
+        <div class="split">
+          <div>
+            <div class="chat-box" id="chatBox">
+              <div class="muted" style="font-size:12px;">发送一条消息即可在同一 Session 内验证增量续聊、Tool Call 桥接或流式输出。</div>
+            </div>
+            <div class="row">
+              <input id="pgInput" style="flex:1;" placeholder="输入测试提示词，按 Enter 发送..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendPlayground();}" />
+              <button id="pgSendBtn" onclick="sendPlayground()">发送</button>
+              <button class="secondary" onclick="clearPlayground()">清空</button>
+            </div>
+          </div>
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:6px;">System Prompt（可选）</div>
+            <textarea id="pgSystem" rows="3" placeholder="可选系统提示词..."></textarea>
+            <div class="muted" style="font-size:12px;margin:10px 0 4px;">原始响应 / Tool Calls 检查器</div>
+            <pre id="pgRaw" style="height:282px;max-height:282px;">等待请求...</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Sessions & Tabs -->
+    <section id="tab-sessions" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">活跃会话与标签页池（WebPool）</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">查看 1:1 绑定的 Gemini Web 对话链接、热标签页状态与轮次</div>
+          </div>
+          <div class="row">
+            <button class="secondary" onclick="refreshSessions()">刷新</button>
+            <button class="danger" onclick="clearIdleTabs()">释放全部空闲标签页</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Session Key</th>
+              <th>状态</th>
+              <th>热标签页</th>
+              <th>轮次</th>
+              <th>空闲时长</th>
+              <th>绑定的 Gemini URL</th>
+              <th style="width:90px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="sessionsBody">
+            <tr><td colspan="7" class="muted">暂无绑定会话</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: Request Traces -->
+    <section id="tab-traces" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">实时请求流水（最近 80 条）</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">点击任意行查看输入/输出摘要与错误信息</div>
+          </div>
+          <div class="row">
+            <button class="secondary" onclick="refreshTraces()">刷新</button>
+            <button class="danger" onclick="clearTraces()">清空流水</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:88px;">时间</th>
+              <th style="width:92px;">协议</th>
+              <th style="width:140px;">模型</th>
+              <th style="width:130px;">Session</th>
+              <th style="width:88px;">增量</th>
+              <th style="width:76px;">Tools</th>
+              <th style="width:86px;">耗时</th>
+              <th style="width:76px;">状态</th>
+              <th>输入摘要</th>
+            </tr>
+          </thead>
+          <tbody id="tracesBody">
+            <tr><td colspan="9" class="muted">暂无请求记录</td></tr>
+          </tbody>
+        </table>
+        <pre id="traceDetail">点击上方任意请求行查看完整摘要...</pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const ORIGIN = window.location.origin;
+document.getElementById('endpointPill').textContent = ORIGIN + '/v1';
+document.getElementById('apiKeyInput').value = localStorage.getItem('gb_api_key') || '';
+
+function saveApiKey(v) { localStorage.setItem('gb_api_key', v.trim()); }
+function authHeaders(extra = {}) {
+  const k = (localStorage.getItem('gb_api_key') || '').trim();
+  const h = { 'Content-Type': 'application/json', ...extra };
+  if (k) { h['Authorization'] = 'Bearer ' + k; h['x-api-key'] = k; }
+  return h;
+}
+
+document.getElementById('clientSnippet').textContent =
+`# OpenAI SDK / Cursor / 通用客户端
+OPENAI_BASE_URL=${ORIGIN}/v1
+OPENAI_API_KEY=local-bridge
+
+# Claude Code / Anthropic SDK
+ANTHROPIC_BASE_URL=${ORIGIN}
+ANTHROPIC_API_KEY=local-bridge
+
+# curl 快速验证
+curl ${ORIGIN}/v1/chat/completions -H "Content-Type: application/json" \\
+  -d '{"model":"gemini-web-auto","messages":[{"role":"user","content":"Reply with OK"}]}'`;
+
+function copyEndpoint() { navigator.clipboard.writeText(ORIGIN + '/v1'); }
+function copySnippet() { navigator.clipboard.writeText(document.getElementById('clientSnippet').textContent); }
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (id === 'sessions') refreshSessions();
+  if (id === 'traces') refreshTraces();
+}
+
+// ============================================================================
+// Status, Sessions, Traces Polling
+// ============================================================================
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    const s = d.stats;
+    document.getElementById('healthDot').className = 'dot';
+    document.getElementById('healthText').textContent = `在线 · CDP :${s.cdp_port}`;
+    document.getElementById('modePill').textContent = s.default_task_mode ? 'Task Mode (任务)' : 'Chat Mode (对话)';
+    document.getElementById('bridgePill').textContent = 'Tool Bridge: ' + (d.tool_bridge ? 'ON' : 'OFF');
+    document.getElementById('kpiSlots').textContent = `${s.active_slots} / ${s.max_concurrency}`;
+    document.getElementById('kpiQueued').textContent = s.queued;
+    document.getElementById('kpiTabs').textContent = `${s.idle_tabs} / ${s.pinned_sessions}`;
+    document.getElementById('kpiReqs').textContent = `${s.total_requests} / ${s.total_errors}`;
+    const rate = s.total_requests > 0 ? Math.round(((s.total_requests - s.total_errors) / s.total_requests) * 100) : 100;
+    document.getElementById('kpiErrRate').textContent = `成功率 ${rate}%`;
+    document.getElementById('kpiCooldown').textContent = s.cooldown_remaining_ms > 0 ? `${Math.ceil(s.cooldown_remaining_ms/1000)}s` : '正常';
+    document.getElementById('navSessCount').textContent = s.pinned_sessions;
+  } catch (e) {
+    document.getElementById('healthDot').className = 'dot err';
+    document.getElementById('healthText').textContent = '网关离线';
+  }
+}
+
+async function refreshSessions() {
+  try {
+    const r = await fetch('/api/sessions', { headers: authHeaders() });
+    const d = await r.json();
+    const list = d.sessions || [];
+    document.getElementById('navSessCount').textContent = list.length;
+    const body = document.getElementById('sessionsBody');
+    if (!list.length) {
+      body.innerHTML = '<tr><td colspan="7" class="muted">暂无绑定会话</td></tr>';
+      return;
+    }
+    body.innerHTML = list.map(s => `
+      <tr>
+        <td class="mono">${esc(s.session_key)}</td>
+        <td><span class="badge ${s.busy ? 'running' : 'pass'}">${s.busy ? '执行中' : '空闲'}</span></td>
+        <td>${s.has_warm_tab ? '热标签页' : '已回收'}</td>
+        <td>${s.turn_count}</td>
+        <td>${s.idle_secs}s</td>
+        <td class="mono">${s.chat_url ? `<a href="${esc(s.chat_url)}" target="_blank" style="color:#60a5fa;">${esc(s.chat_url)}</a>` : '<span class="muted">-</span>'}</td>
+        <td><button class="danger" style="padding:4px 9px;font-size:12px;" onclick="closeSession('${esc(s.session_key)}')">关闭</button></td>
+      </tr>
+    `).join('');
+  } catch (e) {}
+}
+
+async function closeSession(key) {
+  await fetch('/api/sessions/' + encodeURIComponent(key), { method: 'DELETE', headers: authHeaders() });
+  refreshSessions();
+  refreshStatus();
+}
+
+async function clearIdleTabs() {
+  await fetch('/api/sessions/clear', { method: 'POST', headers: authHeaders() });
+  refreshSessions();
+  refreshStatus();
+}
+
+let lastTraces = [];
+async function refreshTraces() {
+  try {
+    const r = await fetch('/api/traces', { headers: authHeaders() });
+    const d = await r.json();
+    lastTraces = d.traces || [];
+    document.getElementById('navTraceCount').textContent = lastTraces.length;
+    const body = document.getElementById('tracesBody');
+    if (!lastTraces.length) {
+      body.innerHTML = '<tr><td colspan="9" class="muted">暂无请求记录</td></tr>';
+      return;
+    }
+    body.innerHTML = lastTraces.map((t, i) => `
+      <tr style="cursor:pointer;" onclick="showTrace(${i})">
+        <td class="mono">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
+        <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span></td>
+        <td class="mono">${esc(t.model)}</td>
+        <td class="mono">${esc((t.session_key || '-').slice(0, 14))}</td>
+        <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : '<span class="badge idle">全量</span>'}</td>
+        <td>${t.tool_calls_count}</td>
+        <td class="mono">${t.duration_ms}ms</td>
+        <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span></td>
+        <td class="muted">${esc(t.input_preview)}</td>
+      </tr>
+    `).join('');
+  } catch (e) {}
+}
+
+function showTrace(i) {
+  const t = lastTraces[i];
+  if (!t) return;
+  document.getElementById('traceDetail').textContent = JSON.stringify(t, null, 2);
+}
+
+async function clearTraces() {
+  await fetch('/api/traces', { method: 'DELETE', headers: authHeaders() });
+  refreshTraces();
+  document.getElementById('traceDetail').textContent = '已清空流水。';
+}
+
+function refreshAll() { refreshStatus(); refreshSessions(); refreshTraces(); }
+
+// ============================================================================
+// Harness Self-Test Suite
+// ============================================================================
+const SUITE_TESTS = [
+  { id: 'health', name: '1. Gateway & CDP 健康检查', desc: 'GET /api/status 验证网关与 Chrome CDP 就绪', fn: testHealth },
+  { id: 'models', name: '2. 模型列表接口', desc: 'GET /v1/models 校验模型暴露与鉴权', fn: testModels },
+  { id: 'openai', name: '3. OpenAI 同步对话', desc: 'POST /v1/chat/completions (stream=false)', fn: testOpenAiSync },
+  { id: 'sse', name: '4. OpenAI SSE 流式输出', desc: 'POST /v1/chat/completions (stream=true) 解析 chunk 与 [DONE]', fn: testOpenAiSse },
+  { id: 'anthropic', name: '5. Anthropic Messages 兼容', desc: 'POST /v1/messages (Claude Code 协议)', fn: testAnthropic },
+  { id: 'tools', name: '6. Tool Call 协议桥接', desc: '下发 get_weather Schema，验证 tool_calls 解析', fn: testToolBridge },
+  { id: 'concurrent', name: '7. 双路并发排队隔离', desc: '同时发起 ALPHA / BETA 两路请求验证无串台', fn: testConcurrency },
+];
+
+function renderSuiteTable() {
+  document.getElementById('suiteBody').innerHTML = SUITE_TESTS.map(t => `
+    <tr>
+      <td><strong>${t.name}</strong></td>
+      <td class="muted">${t.desc}</td>
+      <td><span class="badge idle" id="st-${t.id}">未运行</span></td>
+      <td class="mono" id="ms-${t.id}">-</td>
+      <td><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="runOneTest('${t.id}')">运行</button></td>
+    </tr>
+  `).join('');
+}
+
+function setTestState(id, cls, label, ms) {
+  const b = document.getElementById('st-' + id);
+  b.className = 'badge ' + cls;
+  b.textContent = label;
+  if (ms !== undefined) document.getElementById('ms-' + id).textContent = ms + 'ms';
+}
+
+async function runOneTest(id) {
+  const t = SUITE_TESTS.find(x => x.id === id);
+  if (!t) return;
+  const log = document.getElementById('suiteLog');
+  setTestState(id, 'running', '运行中', '-');
+  const t0 = performance.now();
+  try {
+    const res = await t.fn(document.getElementById('suiteModel').value);
+    const ms = Math.round(performance.now() - t0);
+    setTestState(id, res.pass ? 'pass' : 'fail', res.pass ? 'PASS' : 'FAIL', ms);
+    log.textContent = `[${t.name}] ${res.pass ? 'PASS' : 'FAIL'} (${ms}ms)\n` + JSON.stringify(res.detail, null, 2);
+  } catch (e) {
+    const ms = Math.round(performance.now() - t0);
+    setTestState(id, 'fail', 'ERROR', ms);
+    log.textContent = `[${t.name}] ERROR (${ms}ms)\n` + String(e);
+  }
+  refreshAll();
+}
+
+async function runAllTests() {
+  const btn = document.getElementById('runAllBtn');
+  btn.disabled = true;
+  for (const t of SUITE_TESTS) {
+    await runOneTest(t.id);
+  }
+  btn.disabled = false;
+}
+
+async function testHealth() {
+  const r = await fetch('/api/status');
+  const d = await r.json();
+  return { pass: r.ok && d.status === 'ok', detail: d };
+}
+
+async function testModels() {
+  const r = await fetch('/v1/models', { headers: authHeaders() });
+  const d = await r.json();
+  return { pass: r.ok && Array.isArray(d.data) && d.data.length >= 1, detail: d };
+}
+
+async function testOpenAiSync(model) {
+  const r = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: 'Reply with exactly: HARNESS_OK' }]
+    })
+  });
+  const d = await r.json();
+  const txt = d?.choices?.[0]?.message?.content || '';
+  return { pass: r.ok && txt.includes('HARNESS_OK'), detail: d };
+}
+
+async function testOpenAiSse(model) {
+  const r = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      model,
+      stream: true,
+      messages: [{ role: 'user', content: 'Reply with exactly: SSE_OK' }]
+    })
+  });
+  const raw = await r.text();
+  const hasDone = raw.includes('[DONE]');
+  const hasToken = raw.includes('SSE_OK');
+  return { pass: r.ok && hasDone && hasToken, detail: { status: r.status, hasDone, hasToken, raw } };
+}
+
+async function testAnthropic(model) {
+  const r = await fetch('/v1/messages', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: 'Reply with exactly: CLAUDE_OK' }]
+    })
+  });
+  const d = await r.json();
+  const txt = d?.content?.[0]?.text || '';
+  return { pass: r.ok && txt.includes('CLAUDE_OK'), detail: d };
+}
+
+async function testToolBridge(model) {
+  const r = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      model,
+      tools: [{
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          description: 'Get current weather for a city',
+          parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
+        }
+      }],
+      messages: [{ role: 'user', content: 'Call the get_weather tool for Taipei.' }]
+    })
+  });
+  const d = await r.json();
+  const calls = d?.choices?.[0]?.message?.tool_calls || [];
+  const ok = r.ok && calls.some(c => c?.function?.name === 'get_weather');
+  return { pass: ok, detail: d };
+}
+
+async function testConcurrency(model) {
+  const req = (tag) => fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: `Reply with exactly one token: ${tag}` }]
+    })
+  }).then(async r => ({ status: r.status, data: await r.json() }));
+
+  const [a, b] = await Promise.all([req('CONC_ALPHA'), req('CONC_BETA')]);
+  const ta = a.data?.choices?.[0]?.message?.content || '';
+  const tb = b.data?.choices?.[0]?.message?.content || '';
+  const pass = a.status === 200 && b.status === 200
+    && ta.includes('CONC_ALPHA') && !ta.includes('CONC_BETA')
+    && tb.includes('CONC_BETA') && !tb.includes('CONC_ALPHA');
+  return { pass, detail: { alpha: ta, beta: tb } };
+}
+
+// ============================================================================
+// Interactive Playground
+// ============================================================================
+let pgHistory = [];
+
+function newPlaygroundSession() {
+  document.getElementById('pgSession').value = 'pg_' + Math.random().toString(36).slice(2, 10);
+  clearPlayground();
+}
+
+function clearPlayground() {
+  pgHistory = [];
+  document.getElementById('chatBox').innerHTML = '<div class="muted" style="font-size:12px;">新会话已就绪。</div>';
+  document.getElementById('pgRaw').textContent = '等待请求...';
+}
+
+function appendMsg(role, text, meta = '') {
+  const box = document.getElementById('chatBox');
+  if (pgHistory.length === 0 && role === 'user') box.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.innerHTML = (meta ? `<div class="meta">${esc(meta)}</div>` : '') + esc(text);
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+async function sendPlayground() {
+  const inputEl = document.getElementById('pgInput');
+  const text = inputEl.value.trim();
+  if (!text) return;
+
+  const proto = document.getElementById('pgProto').value;
+  const model = document.getElementById('pgModel').value;
+  const stream = document.getElementById('pgStream').checked;
+  const withTools = document.getElementById('pgTools').checked;
+  const sys = document.getElementById('pgSystem').value.trim();
+  let sid = document.getElementById('pgSession').value.trim();
+  if (!sid) {
+    sid = 'pg_' + Math.random().toString(36).slice(2, 10);
+    document.getElementById('pgSession').value = sid;
+  }
+
+  appendMsg('user', text, `user · ${sid}`);
+  pgHistory.push({ role: 'user', content: text });
+  inputEl.value = '';
+
+  const btn = document.getElementById('pgSendBtn');
+  btn.disabled = true;
+  const rawEl = document.getElementById('pgRaw');
+  rawEl.textContent = '请求中...';
+  const t0 = performance.now();
+
+  try {
+    const headers = authHeaders({ 'x-session-id': sid });
+    let url = proto === 'openai' ? '/v1/chat/completions' : '/v1/messages';
+    let payload;
+    if (proto === 'openai') {
+      const msgs = [];
+      if (sys) msgs.push({ role: 'system', content: sys });
+      msgs.push(...pgHistory);
+      payload = { model, stream, session_id: sid, messages: msgs };
+      if (withTools) {
+        payload.tools = [{
+          type: 'function',
+          function: {
+            name: 'run_shell',
+            description: 'Run a shell command locally',
+            parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }
+          }
+        }];
+      }
+    } else {
+      payload = { model, stream, messages: pgHistory };
+      if (sys) payload.system = sys;
+      if (withTools) {
+        payload.tools = [{
+          name: 'run_shell',
+          description: 'Run a shell command locally',
+          input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }
+        }];
+      }
+    }
+
+    const r = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
+    const ms = Math.round(performance.now() - t0);
+
+    if (stream && r.ok) {
+      const rawText = await r.text();
+      rawEl.textContent = `[${r.status} · ${ms}ms · SSE]\n` + rawText;
+      let reply = '';
+      for (const line of rawText.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        const body = line.slice(5).trim();
+        if (!body || body === '[DONE]') continue;
+        try {
+          const ev = JSON.parse(body);
+          if (ev.choices?.[0]?.delta?.content) reply += ev.choices[0].delta.content;
+          if (ev.choices?.[0]?.delta?.tool_calls) reply += '\n[tool_calls] ' + JSON.stringify(ev.choices[0].delta.tool_calls);
+          if (ev.delta?.text) reply += ev.delta.text;
+          if (ev.delta?.partial_json) reply += '\n[tool_use] ' + ev.delta.partial_json;
+        } catch (_) {}
+      }
+      reply = reply.trim() || '(empty SSE reply)';
+      appendMsg('assistant', reply, `${proto} · ${model} · ${ms}ms`);
+      pgHistory.push({ role: 'assistant', content: reply });
+    } else {
+      const data = await r.json();
+      rawEl.textContent = `[${r.status} · ${ms}ms]\n` + JSON.stringify(data, null, 2);
+      let reply = '';
+      if (proto === 'openai') {
+        const msg = data?.choices?.[0]?.message;
+        reply = msg?.content || '';
+        if (msg?.tool_calls?.length) reply += (reply ? '\n\n' : '') + '[tool_calls]\n' + JSON.stringify(msg.tool_calls, null, 2);
+      } else {
+        const blocks = data?.content || [];
+        reply = blocks.map(b => b.type === 'text' ? b.text : `[tool_use ${b.name}] ${JSON.stringify(b.input)}`).join('\n');
+      }
+      if (!reply) reply = JSON.stringify(data?.error || data);
+      appendMsg('assistant', reply, `${proto} · ${model} · ${ms}ms`);
+      if (r.ok) pgHistory.push({ role: 'assistant', content: reply });
+    }
+  } catch (e) {
+    rawEl.textContent = '请求异常: ' + e;
+    appendMsg('assistant', '请求异常: ' + e, 'error');
+  } finally {
+    btn.disabled = false;
+    refreshAll();
+  }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+renderSuiteTable();
+refreshAll();
+setInterval(refreshStatus, 2500);
+</script>
+</body>
+</html>

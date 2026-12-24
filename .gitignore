@@ -1,0 +1,9 @@
+# Rust 构建产物
+target/
+
+# PowerShell 误生成的模块缓存
+/Microsoft/
+
+# 运行日志与本机探测结果（含本机路径）
+*.log
+/probe.json

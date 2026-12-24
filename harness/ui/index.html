@@ -1,0 +1,1674 @@
+<!doctype html>
+<html lang="zh-CN" data-glass="true">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gemini Bridge · Desktop Harness</title>
+<style>
+  :root {
+    --bg: #14161c;
+    --panel: #1b1e26;
+    --panel-2: #222631;
+    --border: rgba(187, 201, 224, .18);
+    --text: #eceef4;
+    --muted: #969eae;
+    --accent: #9bc7f5;
+    --accent-bd: #6babe7;
+    --accent-hover: #7cb6f2;
+    --current-entry: #d0b5ff;
+    --ok: #71d7a0;
+    --warn: #edc16d;
+    --err: #ff9a94;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --glass-base: rgb(23 25 30 / .50);
+    --glass-panel: rgb(38 42 55 / .24);
+    --glass-raised: rgb(23 25 30 / .84);
+    --glass-edge: rgba(187, 201, 224, .18);
+    --rim-top: inset 0 1px 0 rgba(255, 255, 255, .10);
+    --scrollbar-thumb: rgba(150, 158, 174, .42);
+  }
+  :where(*) { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 6px; }
+  html[data-glass="true"] { color-scheme: dark; background: #17191e; }
+  html[data-glass="true"][data-native-glass="true"] { background: transparent; }
+  html[data-glass="true"] body { background: var(--glass-base); }
+  html[data-glass="true"][data-native-glass="true"] body { background: transparent; }
+  html[data-glass="true"] :is(aside, header) { background: transparent; border-color: var(--glass-edge); }
+  html[data-glass="true"] :is(.card, .panel) {
+    background: var(--glass-panel);
+    border-color: var(--glass-edge);
+    box-shadow: var(--rim-top);
+    backdrop-filter: blur(18px) saturate(125%);
+  }
+  html[data-glass="true"] :is(.pill, .nav-count, button.secondary) {
+    background: var(--glass-panel);
+    border-color: var(--glass-edge);
+    box-shadow: var(--rim-top);
+  }
+  html[data-glass="true"] :is(input, select, textarea) {
+    background: rgb(23 25 30 / .36);
+    border-color: var(--glass-edge);
+  }
+  html[data-glass="true"] :is(pre, .chat-box, .event-item) {
+    background: rgb(15 17 22 / .44);
+    border-color: var(--glass-edge);
+  }
+  html[data-glass="true"] .nav-btn.active {
+    background: color-mix(in srgb, var(--current-entry) 12%, transparent);
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--current-entry) 55%, transparent);
+    box-shadow: inset 0 0 12px color-mix(in srgb, var(--current-entry) 16%, transparent);
+  }
+  html[data-glass="true"] button:not(.secondary):not(.ok):not(.danger):not(.nav-btn) {
+    background: color-mix(in srgb, var(--accent) 22%, rgb(23 25 30 / .45));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: #eef6ff;
+  }
+  html[data-glass="true"] button:not(.secondary):not(.ok):not(.danger):not(.nav-btn):hover {
+    background: color-mix(in srgb, var(--accent) 32%, rgb(23 25 30 / .5));
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 13.5px;
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+  }
+  aside {
+    width: 232px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    flex-shrink: 0;
+  }
+  .brand {
+    padding: 2px 8px 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .brand h1 { font-size: 15.5px; margin: 0; display: flex; align-items: center; gap: 6px; }
+  .brand .tag { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #1d3254; color: #93c5fd; font-weight: 600; }
+  .brand .sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 9px 11px;
+    margin-bottom: 4px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .nav-btn:hover { background: var(--panel-2); color: var(--text); }
+  .nav-btn.active { background: #1c2942; color: #93c5fd; border-color: #2b4574; }
+  .nav-count {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--muted);
+  }
+  .sidebar-box {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .sidebar-box input { width: 100%; font-size: 11.5px; padding: 6px 8px; }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    height: 100vh;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .pills, .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px 28px;
+  }
+  .tab { display: none; max-width: 1240px; }
+  .tab.active { display: block; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .card .label { font-size: 12px; color: var(--muted); }
+  .card .val { font-size: 21px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .card .hint { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 15px 16px;
+    margin-bottom: 14px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .panel-title { font-size: 14.5px; font-weight: 600; margin: 0; }
+  input, select, textarea {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: inherit;
+  }
+  textarea { width: 100%; resize: vertical; font-family: var(--mono); }
+  button {
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid var(--accent);
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover { background: var(--accent-hover); }
+  button.secondary { background: var(--panel-2); color: var(--text); border-color: var(--border); }
+  button.secondary:hover { border-color: #475569; }
+  button.ok { background: #0f5132; border-color: #198754; color: #d1fae5; }
+  button.danger { background: #3b171b; color: #fca5a5; border-color: #7f1d1d; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .badge.idle { background: #262e3d; color: #94a3b8; }
+  .badge.running { background: #1e3a5f; color: #60a5fa; }
+  .badge.pass { background: #0f3a2c; color: #34d399; }
+  .badge.fail { background: #3f181c; color: #f87171; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+  pre {
+    background: #080a0e;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 11px;
+    overflow: auto;
+    max-height: 260px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin: 8px 0 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .chat-box {
+    background: #080a0e;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 12px;
+    height: 360px;
+    overflow-y: auto;
+    margin-bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .msg {
+    max-width: 88%;
+    padding: 9px 12px;
+    border-radius: 9px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg.user { align-self: flex-end; background: #1e3a5f; border: 1px solid #2b4e7e; }
+  .msg.assistant { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .split { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; }
+  .event-item {
+    border: 1px solid var(--border);
+    background: #0d1017;
+    border-radius: 8px;
+    padding: 9px 11px;
+    margin-bottom: 8px;
+  }
+  .event-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 12px; }
+  .check-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+
+  /* =========================================================================
+     Motion & Micro-Interaction System
+     ========================================================================= */
+  :root {
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --t-fast: 150ms;
+    --t-med: 240ms;
+    --t-slow: 360ms;
+  }
+
+  @keyframes tabEnter {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes cardEnter {
+    from { opacity: 0; transform: translateY(10px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes msgIn {
+    from { opacity: 0; transform: translateY(8px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes dotPulseOk {
+    0% { box-shadow: 0 0 0 0 rgba(113, 215, 160, 0.55); }
+    70% { box-shadow: 0 0 0 7px rgba(113, 215, 160, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(113, 215, 160, 0); }
+  }
+  @keyframes dotPulseWarn {
+    0% { box-shadow: 0 0 0 0 rgba(237, 193, 109, 0.55); }
+    70% { box-shadow: 0 0 0 6px rgba(237, 193, 109, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(237, 193, 109, 0); }
+  }
+  @keyframes dotPulseErr {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255, 154, 148, 0.55); }
+    50% { box-shadow: 0 0 0 5px rgba(255, 154, 148, 0.12); }
+  }
+  @keyframes badgeShimmer {
+    0% { background-position: -140% 0; }
+    100% { background-position: 240% 0; }
+  }
+  @keyframes badgePop {
+    0% { transform: scale(0.82); opacity: 0.55; }
+    65% { transform: scale(1.07); opacity: 1; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+  @keyframes valBump {
+    0% { transform: scale(1); color: var(--text); }
+    35% { transform: scale(1.06); color: var(--accent); text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 45%, transparent); }
+    100% { transform: scale(1); color: var(--text); }
+  }
+  @keyframes rowFlashPass {
+    0% { background: rgba(113, 215, 160, 0.18); }
+    100% { background: transparent; }
+  }
+  @keyframes rowFlashFail {
+    0% { background: rgba(255, 154, 148, 0.18); }
+    100% { background: transparent; }
+  }
+  @keyframes spinTiny {
+    to { transform: rotate(360deg); }
+  }
+
+  /* Sidebar nav buttons */
+  .nav-btn {
+    position: relative;
+    transition: background var(--t-fast) var(--ease-out),
+                color var(--t-fast) var(--ease-out),
+                border-color var(--t-fast) var(--ease-out),
+                box-shadow var(--t-med) var(--ease-out),
+                transform var(--t-fast) var(--ease-out);
+  }
+  .nav-btn::before {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 22%;
+    bottom: 22%;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--current-entry);
+    opacity: 0;
+    transform: scaleY(0.2);
+    transition: opacity var(--t-med) var(--ease-out), transform var(--t-med) var(--ease-spring);
+  }
+  .nav-btn:hover { transform: translateX(2px); }
+  .nav-btn:active { transform: translateX(1px) scale(0.985); }
+  .nav-btn.active::before { opacity: 1; transform: scaleY(1); }
+  .nav-count {
+    transition: transform var(--t-med) var(--ease-spring), background var(--t-fast) ease, color var(--t-fast) ease;
+  }
+  .nav-count.bump { animation: badgePop 280ms var(--ease-spring); }
+
+  /* Tabs & staggered cards */
+  .tab.active {
+    animation: tabEnter var(--t-med) var(--ease-out) both;
+  }
+  .tab.active .kpi-grid .card {
+    animation: cardEnter var(--t-slow) var(--ease-out) both;
+  }
+  .tab.active .kpi-grid .card:nth-child(1) { animation-delay: 0ms; }
+  .tab.active .kpi-grid .card:nth-child(2) { animation-delay: 40ms; }
+  .tab.active .kpi-grid .card:nth-child(3) { animation-delay: 80ms; }
+  .tab.active .kpi-grid .card:nth-child(4) { animation-delay: 120ms; }
+  .tab.active .kpi-grid .card:nth-child(5) { animation-delay: 160ms; }
+  .tab.active .panel {
+    animation: cardEnter var(--t-slow) var(--ease-out) 90ms both;
+  }
+
+  /* Cards & panels hover feedback */
+  .card {
+    transition: transform var(--t-med) var(--ease-out),
+                border-color var(--t-fast) ease,
+                box-shadow var(--t-med) var(--ease-out),
+                background var(--t-fast) ease;
+  }
+  .card:hover {
+    transform: translateY(-2px);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+    box-shadow: var(--rim-top), 0 8px 24px rgba(0, 0, 0, 0.24);
+  }
+  .card .val {
+    display: inline-block;
+    transform-origin: left center;
+    transition: color var(--t-fast) ease;
+  }
+  .card .val.bump {
+    animation: valBump 420ms var(--ease-out);
+  }
+
+  /* Interactive controls */
+  button {
+    transition: background var(--t-fast) var(--ease-out),
+                border-color var(--t-fast) var(--ease-out),
+                color var(--t-fast) var(--ease-out),
+                transform 120ms var(--ease-out),
+                box-shadow var(--t-fast) var(--ease-out),
+                opacity var(--t-fast) ease;
+  }
+  button:not(.nav-btn):not(:disabled):hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+  }
+  button:not(.nav-btn):not(:disabled):active {
+    transform: translateY(0) scale(0.97);
+    box-shadow: none;
+  }
+  button.ok:not(:disabled):hover { background: #146c43; border-color: #20c997; }
+  button.danger:not(:disabled):hover { background: #521e24; border-color: #b91c1c; }
+
+  input, select, textarea {
+    outline: none;
+    transition: border-color var(--t-fast) ease,
+                box-shadow var(--t-fast) ease,
+                background var(--t-fast) ease;
+  }
+  input:focus, select:focus, textarea:focus {
+    border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  /* Status pills & live indicator dots */
+  .pill {
+    transition: border-color var(--t-fast) ease, background var(--t-fast) ease, transform var(--t-fast) ease;
+  }
+  .dot {
+    transition: background var(--t-med) ease;
+    animation: dotPulseOk 2.2s ease-out infinite;
+  }
+  .dot.warn { animation: dotPulseWarn 1.6s ease-out infinite; }
+  .dot.err { animation: dotPulseErr 1.8s ease-in-out infinite; }
+
+  /* Badges & test rows */
+  .badge {
+    transition: background var(--t-fast) ease, color var(--t-fast) ease, transform var(--t-fast) var(--ease-spring);
+  }
+  .badge.running {
+    position: relative;
+    padding-left: 20px;
+    background-image: linear-gradient(110deg, #1e3a5f 30%, #2c5282 50%, #1e3a5f 70%);
+    background-size: 220% 100%;
+    animation: badgeShimmer 1.35s linear infinite;
+  }
+  .badge.running::before {
+    content: "";
+    position: absolute;
+    left: 7px;
+    top: 50%;
+    width: 8px;
+    height: 8px;
+    margin-top: -4px;
+    border: 1.6px solid rgba(96, 165, 250, 0.35);
+    border-top-color: #93c5fd;
+    border-radius: 50%;
+    animation: spinTiny 0.7s linear infinite;
+  }
+  .badge.pass, .badge.fail {
+    animation: badgePop 260ms var(--ease-spring);
+  }
+
+  tbody tr {
+    transition: background var(--t-fast) ease;
+  }
+  tr:hover td {
+    background: rgba(155, 199, 245, 0.055);
+  }
+  tr.row-running td {
+    background: rgba(96, 165, 250, 0.085);
+  }
+  tr.row-flash-pass td {
+    animation: rowFlashPass 650ms var(--ease-out);
+  }
+  tr.row-flash-fail td {
+    animation: rowFlashFail 650ms var(--ease-out);
+  }
+
+  /* Chat bubbles & stream events */
+  .msg, .event-item {
+    animation: msgIn 220ms var(--ease-out) both;
+  }
+  pre {
+    transition: border-color var(--t-fast) ease;
+  }
+
+  /* Gateway start/stop state visual system */
+  header {
+    position: relative;
+    transition: border-color var(--t-med) ease;
+  }
+  header::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    pointer-events: none;
+    opacity: 0.85;
+    transition: background var(--t-med) ease, opacity var(--t-med) ease;
+  }
+  header[data-gw-state="online"]::after {
+    background: linear-gradient(90deg, rgba(113, 215, 160, 0.75) 0%, rgba(113, 215, 160, 0.18) 55%, transparent 100%);
+  }
+  header[data-gw-state="starting"]::after,
+  header[data-gw-state="stopping"]::after {
+    background: linear-gradient(90deg, transparent 0%, rgba(237, 193, 109, 0.85) 50%, transparent 100%);
+    background-size: 200% 100%;
+    animation: badgeShimmer 1.1s linear infinite;
+  }
+  header[data-gw-state="offline"]::after {
+    background: linear-gradient(90deg, rgba(255, 154, 148, 0.65) 0%, rgba(255, 154, 148, 0.12) 45%, transparent 100%);
+  }
+
+  .pill.state-online {
+    background: rgba(16, 78, 52, 0.42) !important;
+    border-color: rgba(113, 215, 160, 0.55) !important;
+    color: #b7f5d2;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 14px rgba(113, 215, 160, 0.16) !important;
+  }
+  .pill.state-busy {
+    background: linear-gradient(110deg, rgba(84, 62, 22, 0.48) 30%, rgba(132, 98, 34, 0.58) 50%, rgba(84, 62, 22, 0.48) 70%) !important;
+    background-size: 220% 100%;
+    animation: badgeShimmer 1.2s linear infinite;
+    border-color: rgba(237, 193, 109, 0.55) !important;
+    color: #fde68a;
+  }
+  .pill.state-offline {
+    background: rgba(74, 24, 30, 0.44) !important;
+    border-color: rgba(255, 154, 148, 0.48) !important;
+    color: #fecaca;
+  }
+  .pill.proc-managed {
+    border-color: rgba(113, 215, 160, 0.38) !important;
+    color: #a7f3d0;
+  }
+  .pill.proc-external {
+    border-color: rgba(237, 193, 109, 0.42) !important;
+    color: #fde68a;
+  }
+  .pill.proc-stopped {
+    color: var(--muted);
+    opacity: 0.78;
+  }
+
+  button.btn-busy {
+    position: relative;
+    padding-left: 26px;
+    pointer-events: none;
+  }
+  button.btn-busy::before {
+    content: "";
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    width: 10px;
+    height: 10px;
+    margin-top: -5px;
+    border: 1.8px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+    border-radius: 50%;
+    animation: spinTiny 0.7s linear infinite;
+  }
+  button.ok.is-running {
+    background: rgba(15, 81, 50, 0.32);
+    border-color: rgba(113, 215, 160, 0.35);
+    color: #86efac;
+    opacity: 0.65;
+  }
+
+  .kpi-grid.is-offline .card .val {
+    color: var(--muted);
+    opacity: 0.6;
+  }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 999;
+    max-width: 360px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    background: rgb(23 25 30 / 0.92);
+    border: 1px solid var(--glass-edge);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), var(--rim-top);
+    backdrop-filter: blur(16px);
+    color: var(--text);
+    opacity: 0;
+    transform: translateY(12px) scale(0.97);
+    pointer-events: none;
+    transition: opacity 200ms var(--ease-out), transform 220ms var(--ease-out);
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  .toast.ok { border-color: rgba(113, 215, 160, 0.55); color: #bbf7d0; }
+  .toast.warn { border-color: rgba(237, 193, 109, 0.55); color: #fde68a; }
+  .toast.err { border-color: rgba(255, 154, 148, 0.55); color: #fecaca; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <h1>Gemini Bridge <span class="tag">TAURI</span></h1>
+    <div class="sub">Native Desktop Harness</div>
+  </div>
+  <button class="nav-btn active" onclick="switchTab('overview', this)">
+    <span>状态总览 & 自检</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('playground', this)">
+    <span>协议调试 Playground</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('cli', this)">
+    <span>CLI / pi 代理实测</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('sessions', this)">
+    <span>会话池 & 标签页</span>
+    <span class="nav-count" id="navSessCount">0</span>
+  </button>
+  <button class="nav-btn" onclick="switchTab('logs', this)">
+    <span>请求流水 & 日志</span>
+    <span class="nav-count" id="navTraceCount">0</span>
+  </button>
+
+  <div class="sidebar-box">
+    <div>
+      <div>gemini-bridge.exe 路径</div>
+      <input id="binPathInput" placeholder="gemini-bridge.exe" />
+    </div>
+    <div>
+      <div>API Key（可选）</div>
+      <input id="apiKeyInput" type="password" placeholder="Bearer / x-api-key" />
+    </div>
+  </div>
+</aside>
+
+<main>
+  <header id="topHeader" data-gw-state="starting">
+    <div class="pills">
+      <span class="pill state-busy" id="gwPill"><span class="dot warn" id="gwDot"></span><span id="gwText">检测网关中...</span></span>
+      <span class="pill" id="modePill">Task Mode</span>
+      <span class="pill mono proc-stopped" id="procPill">未启动</span>
+    </div>
+    <div class="row">
+      <label class="muted" style="font-size:12px;">Port</label>
+      <input id="gwPort" type="number" value="14328" style="width:74px;" />
+      <label class="muted" style="font-size:12px;">CDP</label>
+      <input id="cdpPort" type="number" value="9222" style="width:70px;" />
+      <label class="muted" style="font-size:12px;">并发</label>
+      <input id="maxConc" type="number" value="2" style="width:54px;" />
+      <select id="gwMode">
+        <option value="task">Task 模式</option>
+        <option value="chat">Chat 模式</option>
+      </select>
+      <button class="ok" id="startGwBtn" onclick="startGateway()">启动网关</button>
+      <button class="danger" id="stopGwBtn" onclick="stopGateway()" disabled>停止</button>
+      <button class="secondary" id="glassBtn" onclick="toggleGlass()">磨砂: 开</button>
+      <button class="secondary" onclick="refreshAll()">刷新</button>
+    </div>
+  </header>
+
+  <div class="content">
+    <!-- TAB 1: Overview & Harness Suite -->
+    <section id="tab-overview" class="tab active">
+      <div class="kpi-grid" id="kpiGrid">
+        <div class="card"><div class="label">并发槽位 (Active / Max)</div><div class="val" id="kpiSlots">-</div><div class="hint">全局信号量控制</div></div>
+        <div class="card"><div class="label">排队请求 (Queued)</div><div class="val" id="kpiQueued">-</div><div class="hint">等待并发槽位</div></div>
+        <div class="card"><div class="label">热标签页 / 绑定会话</div><div class="val" id="kpiTabs">-</div><div class="hint">1:1 Pinning + LRU</div></div>
+        <div class="card"><div class="label">累计请求 / 错误</div><div class="val" id="kpiReqs">-</div><div class="hint" id="kpiErrRate">成功率 -</div></div>
+        <div class="card"><div class="label">自适应冷却 (Cooldown)</div><div class="val" id="kpiCooldown">-</div><div class="hint">异常自动退避</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Harness 基础自检套件（7 项）</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">所有请求通过 Rust Tauri 后端直连本机网关，无 CORS 限制</div>
+          </div>
+          <div class="row">
+            <select id="suiteModel">
+              <option value="gemini-web-auto">gemini-web-auto</option>
+              <option value="gemini-4-helium">gemini-4-helium</option>
+              <option value="gemini-4-neon">gemini-4-neon</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+              <option value="gemini-4-carbon">gemini-4-carbon</option>
+            </select>
+            <button id="runAllBtn" onclick="runAllTests()">一键运行全部测试</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:210px;">测试项</th>
+              <th>验证目标</th>
+              <th style="width:86px;">状态</th>
+              <th style="width:86px;">耗时</th>
+              <th style="width:86px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="suiteBody"></tbody>
+        </table>
+        <pre id="suiteLog">启动网关后，点击「一键运行全部测试」或单条「运行」查看结果...</pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: Interactive Playground -->
+    <section id="tab-playground" class="tab">
+      <div class="panel">
+        <div class="row" style="margin-bottom:10px;">
+          <select id="pgProto">
+            <option value="openai">OpenAI (/v1/chat/completions)</option>
+            <option value="anthropic">Anthropic (/v1/messages)</option>
+          </select>
+          <select id="pgModel">
+            <option value="gemini-web-auto">gemini-web-auto</option>
+            <option value="gemini-4-helium">gemini-4-helium</option>
+            <option value="gemini-4-neon">gemini-4-neon</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+            <option value="gemini-4-carbon">gemini-4-carbon</option>
+          </select>
+          <input id="pgSession" style="width:190px;" placeholder="Session ID（增量续聊）" />
+          <button class="secondary" onclick="newPgSession()">新会话</button>
+          <label class="check-label"><input type="checkbox" id="pgStream" checked /> SSE 流式</label>
+          <label class="check-label"><input type="checkbox" id="pgTools" /> 附带示例 Tool</label>
+        </div>
+
+        <div class="split">
+          <div>
+            <div class="chat-box" id="chatBox">
+              <div class="muted" style="font-size:12px;">发送一条消息验证多轮增量续聊、Tool Call 桥接或流式响应。</div>
+            </div>
+            <div class="row">
+              <input id="pgInput" style="flex:1;" placeholder="输入测试提示词，按 Enter 发送..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendPlayground();}" />
+              <button id="pgSendBtn" onclick="sendPlayground()">发送</button>
+              <button class="secondary" onclick="clearPlayground()">清空</button>
+            </div>
+          </div>
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:5px;">System Prompt（可选）</div>
+            <textarea id="pgSystem" rows="3" placeholder="可选系统提示词..."></textarea>
+            <div class="muted" style="font-size:12px;margin:9px 0 4px;">原始响应 / Tool Calls</div>
+            <pre id="pgRaw" style="height:286px;max-height:286px;">等待请求...</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Native CLI & pi Proxy Runner -->
+    <section id="tab-cli" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">原生 CLI & pi 本地执行代理实测器</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">通过 Tauri 子进程直接拉起 gemini-bridge.exe run，实时流式展示 JSONL 事件与 pi 执行输出</div>
+          </div>
+          <div class="row">
+            <button id="cliRunBtn" onclick="runCliTask()">执行任务</button>
+            <button class="danger" onclick="stopCliTask()">中止</button>
+            <button class="secondary" onclick="clearCliEvents()">清空输出</button>
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;">
+          <input id="cliWorkdir" style="flex:1;min-width:260px;" placeholder="工作目录 (--workdir)" />
+          <select id="cliDriver">
+            <option value="auto">Driver: auto (Web CDP)</option>
+            <option value="cdp">Driver: cdp</option>
+            <option value="uia">Driver: uia (桌面端)</option>
+          </select>
+          <select id="cliBackend">
+            <option value="pi">Backend: pi (默认小模型)</option>
+            <option value="shell">Backend: shell (PowerShell)</option>
+          </select>
+          <input id="cliPiArgs" style="width:180px;" placeholder="可选 --pi-args" />
+          <label class="check-label"><input type="checkbox" id="cliExecProxy" checked /> --exec-proxy</label>
+          <label class="check-label"><input type="checkbox" id="cliNewChat" checked /> --new-chat</label>
+        </div>
+        <textarea id="cliPrompt" rows="2" placeholder="输入要交给 gemini-bridge + pi 执行的本地任务...">请检查当前目录的 Cargo.toml，告诉我 package.name 和 version 是什么。</textarea>
+
+        <div style="margin-top:12px;" id="cliTimeline">
+          <div class="muted" style="font-size:12px;">等待运行 CLI 任务...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Sessions & Tabs -->
+    <section id="tab-sessions" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">会话池与热标签页（WebPool）</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">查看 1:1 绑定的 Gemini Web 对话链接、热标签页与并发状态</div>
+          </div>
+          <div class="row">
+            <button class="secondary" onclick="refreshSessions()">刷新</button>
+            <button class="danger" onclick="clearIdleTabs()">释放全部空闲标签页</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Session Key</th>
+              <th>状态</th>
+              <th>标签页</th>
+              <th>轮次</th>
+              <th>空闲</th>
+              <th>绑定的 Gemini URL</th>
+              <th style="width:84px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="sessionsBody">
+            <tr><td colspan="7" class="muted">暂无绑定会话</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 5: Traces & Native Gateway Logs -->
+    <section id="tab-logs" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">网关请求流水（最近 80 条）</h2>
+          <div class="row">
+            <button class="secondary" onclick="refreshTraces()">刷新</button>
+            <button class="danger" onclick="clearTraces()">清空流水</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:82px;">时间</th>
+              <th style="width:92px;">协议</th>
+              <th style="width:130px;">模型</th>
+              <th style="width:120px;">Session</th>
+              <th style="width:74px;">模式</th>
+              <th style="width:60px;">Tools</th>
+              <th style="width:80px;">耗时</th>
+              <th style="width:68px;">状态</th>
+              <th>输入摘要</th>
+            </tr>
+          </thead>
+          <tbody id="tracesBody">
+            <tr><td colspan="9" class="muted">暂无请求记录</td></tr>
+          </tbody>
+        </table>
+        <pre id="traceDetail">点击任意请求行查看详情...</pre>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Gateway 进程实时日志（stderr）</h2>
+          <button class="secondary" onclick="clearGwLogs()">清空日志</button>
+        </div>
+        <pre id="gwLogBox" style="height:220px;max-height:220px;">等待启动网关...</pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+function gatewayPort() {
+  return Number(document.getElementById('gwPort').value || 14328);
+}
+function apiKey() {
+  return document.getElementById('apiKeyInput').value.trim() || null;
+}
+
+async function gwFetch(method, path, bodyObj = null, sessionId = null) {
+  return await invoke('gateway_http', {
+    args: {
+      port: gatewayPort(),
+      method,
+      path,
+      body: bodyObj ? JSON.stringify(bodyObj) : null,
+      api_key: apiKey(),
+      session_id: sessionId,
+    }
+  });
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (id === 'sessions') refreshSessions();
+  if (id === 'logs') refreshTraces();
+}
+
+// ============================================================================
+// Gateway Lifecycle & Clear State Feedback
+// ============================================================================
+let gwTransition = null; // null | 'starting' | 'stopping'
+let toastTimer = null;
+
+function showToast(msg, kind = 'ok') {
+  let el = document.getElementById('appToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'appToast';
+    el.className = 'toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.className = 'toast ' + kind;
+  void el.offsetWidth;
+  el.classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, taskMode = null }) {
+  const header = document.getElementById('topHeader');
+  const gwPill = document.getElementById('gwPill');
+  const gwDot = document.getElementById('gwDot');
+  const gwText = document.getElementById('gwText');
+  const procPill = document.getElementById('procPill');
+  const modePill = document.getElementById('modePill');
+  const startBtn = document.getElementById('startGwBtn');
+  const stopBtn = document.getElementById('stopGwBtn');
+  const kpiGrid = document.getElementById('kpiGrid');
+
+  header.dataset.gwState = phase;
+  startBtn.classList.remove('btn-busy', 'is-running');
+  stopBtn.classList.remove('btn-busy');
+
+  if (phase === 'starting') {
+    gwPill.className = 'pill state-busy';
+    gwDot.className = 'dot warn';
+    gwText.textContent = '正在启动网关...';
+    procPill.className = 'pill mono proc-external';
+    procPill.textContent = pid ? `启动中 · PID ${pid}` : '启动中...';
+    startBtn.disabled = true;
+    startBtn.classList.add('btn-busy');
+    startBtn.textContent = '启动中...';
+    stopBtn.disabled = true;
+    stopBtn.textContent = '停止';
+    return;
+  }
+
+  if (phase === 'stopping') {
+    gwPill.className = 'pill state-busy';
+    gwDot.className = 'dot warn';
+    gwText.textContent = '正在停止网关...';
+    procPill.className = 'pill mono proc-stopped';
+    procPill.textContent = '停止中...';
+    startBtn.disabled = true;
+    startBtn.textContent = '启动网关';
+    stopBtn.disabled = true;
+    stopBtn.classList.add('btn-busy');
+    stopBtn.textContent = '停止中...';
+    return;
+  }
+
+  if (phase === 'online') {
+    gwPill.className = 'pill state-online';
+    gwDot.className = 'dot';
+    gwText.textContent = `运行中 · :${gatewayPort()} · CDP :${cdpPort ?? '-'}`;
+    if (taskMode !== null) {
+      modePill.textContent = taskMode ? 'Task Mode (任务)' : 'Chat Mode (对话)';
+    }
+    if (managed) {
+      procPill.className = 'pill mono proc-managed';
+      procPill.textContent = `托管运行 · PID ${pid ?? '?'}`;
+      stopBtn.disabled = false;
+      stopBtn.title = '停止当前由 Harness 启动的网关进程';
+    } else {
+      procPill.className = 'pill mono proc-external';
+      procPill.textContent = '外部运行中（非托管）';
+      stopBtn.disabled = true;
+      stopBtn.title = '当前端口由外部进程启动，请在原终端中停止';
+    }
+    startBtn.disabled = true;
+    startBtn.classList.add('is-running');
+    startBtn.textContent = '运行中';
+    stopBtn.textContent = '停止';
+    kpiGrid.classList.remove('is-offline');
+    return;
+  }
+
+  // offline
+  gwPill.className = 'pill state-offline';
+  gwDot.className = 'dot err';
+  gwText.textContent = '网关已停止';
+  procPill.className = 'pill mono proc-stopped';
+  procPill.textContent = '未运行';
+  startBtn.disabled = false;
+  startBtn.textContent = '启动网关';
+  stopBtn.disabled = !managed;
+  stopBtn.title = managed ? '强制终止托管进程' : '网关未运行';
+  stopBtn.textContent = '停止';
+  kpiGrid.classList.add('is-offline');
+}
+
+async function startGateway() {
+  if (gwTransition) return;
+  gwTransition = 'starting';
+  applyGatewayUi({ phase: 'starting' });
+  try {
+    const res = await invoke('start_gateway', {
+      args: {
+        binary_path: document.getElementById('binPathInput').value.trim() || 'gemini-bridge.exe',
+        host: '127.0.0.1',
+        port: gatewayPort(),
+        cdp_port: Number(document.getElementById('cdpPort').value || 9222),
+        max_concurrency: Number(document.getElementById('maxConc').value || 2),
+        mode: document.getElementById('gwMode').value,
+        api_key: apiKey(),
+      }
+    });
+    applyGatewayUi({ phase: 'starting', pid: res.pid ?? null });
+    let online = false;
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 400));
+      try {
+        await gwFetch('GET', '/api/status');
+        online = true;
+        break;
+      } catch (_) {}
+    }
+    gwTransition = null;
+    await refreshAll();
+    if (online) {
+      showToast(`网关已启动 (PID ${res.pid ?? '?'})`, 'ok');
+    } else {
+      showToast('网关进程已拉起，但端口尚未就绪，请查看「请求流水 & 日志」', 'warn');
+    }
+  } catch (e) {
+    gwTransition = null;
+    appendGwLog('[error] ' + e);
+    showToast('启动失败：' + e, 'err');
+    await refreshStatus();
+  }
+}
+
+async function stopGateway() {
+  if (gwTransition) return;
+  gwTransition = 'stopping';
+  applyGatewayUi({ phase: 'stopping' });
+  try {
+    await invoke('stop_gateway');
+    await new Promise(r => setTimeout(r, 450));
+    gwTransition = null;
+    await refreshAll();
+    showToast('托管网关已停止', 'ok');
+  } catch (e) {
+    gwTransition = null;
+    appendGwLog('[error] ' + e);
+    showToast('停止失败：' + e, 'err');
+    await refreshStatus();
+  }
+}
+
+function appendGwLog(line) {
+  const box = document.getElementById('gwLogBox');
+  if (box.textContent === '等待启动网关...') box.textContent = '';
+  box.textContent += (box.textContent ? '\n' : '') + line;
+  box.scrollTop = box.scrollHeight;
+}
+
+async function clearGwLogs() {
+  await invoke('clear_gateway_logs');
+  document.getElementById('gwLogBox').textContent = '';
+}
+
+// ============================================================================
+// Status / Sessions / Traces Polling
+// ============================================================================
+function setBumpText(id, nextText) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const s = String(nextText);
+  if (el.textContent !== s) {
+    el.textContent = s;
+    el.classList.remove('bump');
+    void el.offsetWidth;
+    el.classList.add('bump');
+  }
+}
+
+async function refreshStatus() {
+  if (gwTransition) return;
+  let managed = false;
+  let pid = null;
+  try {
+    const proc = await invoke('gateway_status');
+    managed = Boolean(proc.running);
+    pid = proc.pid ?? null;
+  } catch (_) {}
+
+  try {
+    const r = await gwFetch('GET', '/api/status');
+    const d = JSON.parse(r.body);
+    const s = d.stats;
+    applyGatewayUi({
+      phase: 'online',
+      managed,
+      pid,
+      cdpPort: s.cdp_port,
+      taskMode: s.default_task_mode,
+    });
+    setBumpText('kpiSlots', `${s.active_slots} / ${s.max_concurrency}`);
+    setBumpText('kpiQueued', s.queued);
+    setBumpText('kpiTabs', `${s.idle_tabs} / ${s.pinned_sessions}`);
+    setBumpText('kpiReqs', `${s.total_requests} / ${s.total_errors}`);
+    const rate = s.total_requests > 0 ? Math.round(((s.total_requests - s.total_errors) / s.total_requests) * 100) : 100;
+    document.getElementById('kpiErrRate').textContent = `成功率 ${rate}%`;
+    setBumpText('kpiCooldown', s.cooldown_remaining_ms > 0 ? `${Math.ceil(s.cooldown_remaining_ms/1000)}s` : '正常');
+    setBumpText('navSessCount', s.pinned_sessions);
+  } catch (e) {
+    applyGatewayUi({ phase: 'offline', managed, pid });
+    document.getElementById('kpiSlots').textContent = '-';
+    document.getElementById('kpiQueued').textContent = '-';
+    document.getElementById('kpiTabs').textContent = '-';
+    document.getElementById('kpiReqs').textContent = '-';
+    document.getElementById('kpiErrRate').textContent = '网关未运行';
+    document.getElementById('kpiCooldown').textContent = '离线';
+  }
+}
+
+async function refreshSessions() {
+  try {
+    const r = await gwFetch('GET', '/api/sessions');
+    const d = JSON.parse(r.body);
+    const list = d.sessions || [];
+    document.getElementById('navSessCount').textContent = list.length;
+    const body = document.getElementById('sessionsBody');
+    if (!list.length) {
+      body.innerHTML = '<tr><td colspan="7" class="muted">暂无绑定会话</td></tr>';
+      return;
+    }
+    body.innerHTML = list.map(s => `
+      <tr>
+        <td class="mono">${esc(s.session_key)}</td>
+        <td><span class="badge ${s.busy ? 'running' : 'pass'}">${s.busy ? '执行中' : '空闲'}</span></td>
+        <td>${s.has_warm_tab ? '热标签页' : '已回收'}</td>
+        <td>${s.turn_count}</td>
+        <td>${s.idle_secs}s</td>
+        <td class="mono">${esc(s.chat_url || '-')}</td>
+        <td><button class="danger" style="padding:3px 8px;font-size:11.5px;" onclick="closeSession('${esc(s.session_key)}')">关闭</button></td>
+      </tr>
+    `).join('');
+  } catch (_) {}
+}
+
+async function closeSession(key) {
+  await gwFetch('DELETE', '/api/sessions/' + encodeURIComponent(key));
+  refreshSessions();
+  refreshStatus();
+}
+
+async function clearIdleTabs() {
+  await gwFetch('POST', '/api/sessions/clear');
+  refreshSessions();
+  refreshStatus();
+}
+
+let lastTraces = [];
+async function refreshTraces() {
+  try {
+    const r = await gwFetch('GET', '/api/traces');
+    const d = JSON.parse(r.body);
+    lastTraces = d.traces || [];
+    setBumpText('navTraceCount', lastTraces.length);
+    const body = document.getElementById('tracesBody');
+    if (!lastTraces.length) {
+      body.innerHTML = '<tr><td colspan="9" class="muted">暂无请求记录</td></tr>';
+      return;
+    }
+    body.innerHTML = lastTraces.map((t, i) => `
+      <tr style="cursor:pointer;" onclick="showTrace(${i})">
+        <td class="mono">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
+        <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span></td>
+        <td class="mono">${esc(t.model)}</td>
+        <td class="mono">${esc((t.session_key || '-').slice(0, 14))}</td>
+        <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : '<span class="badge idle">全量</span>'}</td>
+        <td>${t.tool_calls_count}</td>
+        <td class="mono">${t.duration_ms}ms</td>
+        <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span></td>
+        <td class="muted">${esc(t.input_preview)}</td>
+      </tr>
+    `).join('');
+  } catch (_) {}
+}
+
+function showTrace(i) {
+  if (lastTraces[i]) document.getElementById('traceDetail').textContent = JSON.stringify(lastTraces[i], null, 2);
+}
+
+async function clearTraces() {
+  await gwFetch('DELETE', '/api/traces');
+  refreshTraces();
+  document.getElementById('traceDetail').textContent = '已清空流水。';
+}
+
+function refreshAll() { refreshStatus(); refreshSessions(); refreshTraces(); }
+
+// ============================================================================
+// 7-Item Harness Self-Test Suite
+// ============================================================================
+const SUITE = [
+  { id: 'health', name: '1. Gateway & CDP 健康检查', desc: 'GET /api/status 验证网关与 Chrome CDP', fn: testHealth },
+  { id: 'models', name: '2. 模型列表接口', desc: 'GET /v1/models 校验模型与鉴权', fn: testModels },
+  { id: 'openai', name: '3. OpenAI 同步对话', desc: 'POST /v1/chat/completions (stream=false)', fn: testOpenAiSync },
+  { id: 'sse', name: '4. OpenAI SSE 流式输出', desc: 'POST /v1/chat/completions (stream=true)', fn: testOpenAiSse },
+  { id: 'anthropic', name: '5. Anthropic Messages', desc: 'POST /v1/messages (Claude Code 协议)', fn: testAnthropic },
+  { id: 'tools', name: '6. Tool Call 协议桥接', desc: '下发 get_weather Schema 验证 tool_calls', fn: testToolBridge },
+  { id: 'concurrent', name: '7. 双路并发排队隔离', desc: '并发 ALPHA / BETA 验证无串台', fn: testConcurrency },
+];
+
+function renderSuite() {
+  document.getElementById('suiteBody').innerHTML = SUITE.map(t => `
+    <tr>
+      <td><strong>${t.name}</strong></td>
+      <td class="muted">${t.desc}</td>
+      <td><span class="badge idle" id="st-${t.id}">未运行</span></td>
+      <td class="mono" id="ms-${t.id}">-</td>
+      <td><button class="secondary" id="btn-${t.id}" style="padding:3px 9px;font-size:12px;" onclick="runOneTest('${t.id}')">运行</button></td>
+    </tr>
+  `).join('');
+}
+
+function setTestBadge(id, cls, text, ms) {
+  const el = document.getElementById('st-' + id);
+  el.className = 'badge ' + cls;
+  el.textContent = text;
+  const tr = el.closest('tr');
+  if (tr) {
+    tr.classList.remove('row-running', 'row-flash-pass', 'row-flash-fail');
+    if (cls === 'running') {
+      tr.classList.add('row-running');
+    } else if (cls === 'pass' || cls === 'fail') {
+      void tr.offsetWidth;
+      tr.classList.add(cls === 'pass' ? 'row-flash-pass' : 'row-flash-fail');
+    }
+  }
+  if (ms !== undefined) {
+    document.getElementById('ms-' + id).textContent =
+      (typeof ms === 'number') ? (ms + 'ms') : String(ms);
+  }
+}
+
+async function runOneTest(id) {
+  const t = SUITE.find(x => x.id === id);
+  if (!t) return;
+  const log = document.getElementById('suiteLog');
+  const rowBtn = document.getElementById('btn-' + id);
+  const model = document.getElementById('suiteModel').value;
+
+  if (rowBtn) {
+    rowBtn.disabled = true;
+    rowBtn.textContent = '运行中...';
+  }
+  setTestBadge(id, 'running', '运行中', '0.0s');
+  log.style.borderColor = 'rgba(155, 199, 245, 0.55)';
+
+  const t0 = performance.now();
+  const renderProgress = () => {
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    const msEl = document.getElementById('ms-' + id);
+    if (msEl) msEl.textContent = sec + 's';
+    const dots = '.'.repeat((Math.floor((performance.now() - t0) / 350) % 3) + 1);
+    const hint = (id === 'health' || id === 'models')
+      ? '正在直连本机网关接口...'
+      : '正在通过 CDP 在 Chrome 后台隔离标签页执行（无需手动切换 Chrome 窗口）...';
+    log.textContent = `[${t.name}] 运行中 (${sec}s)${dots}\n目标：${t.desc}\n模型：${model}\n状态：${hint}`;
+  };
+  renderProgress();
+  const timer = setInterval(renderProgress, 150);
+
+  try {
+    const res = await t.fn(model);
+    clearInterval(timer);
+    const ms = Math.round(performance.now() - t0);
+    setTestBadge(id, res.pass ? 'pass' : 'fail', res.pass ? 'PASS' : 'FAIL', ms);
+    log.style.borderColor = res.pass ? 'rgba(74, 222, 128, 0.45)' : 'rgba(248, 113, 113, 0.45)';
+    log.textContent = `[${t.name}] ${res.pass ? 'PASS' : 'FAIL'} (${ms}ms)\n` + JSON.stringify(res.detail, null, 2);
+  } catch (e) {
+    clearInterval(timer);
+    const ms = Math.round(performance.now() - t0);
+    setTestBadge(id, 'fail', 'ERROR', ms);
+    log.style.borderColor = 'rgba(248, 113, 113, 0.45)';
+    log.textContent = `[${t.name}] ERROR (${ms}ms)\n` + String(e);
+  } finally {
+    clearInterval(timer);
+    if (rowBtn) {
+      rowBtn.disabled = false;
+      rowBtn.textContent = '运行';
+    }
+  }
+  refreshAll();
+}
+
+async function runAllTests() {
+  const btn = document.getElementById('runAllBtn');
+  btn.disabled = true;
+  for (const t of SUITE) setTestBadge(t.id, 'idle', '等待中', '-');
+  for (let i = 0; i < SUITE.length; i++) {
+    btn.textContent = `运行中 (${i + 1}/${SUITE.length})...`;
+    await runOneTest(SUITE[i].id);
+  }
+  btn.textContent = '一键运行全部测试';
+  btn.disabled = false;
+}
+
+async function testHealth() {
+  const r = await gwFetch('GET', '/api/status');
+  const d = JSON.parse(r.body);
+  return { pass: r.ok && d.status === 'ok', detail: d };
+}
+async function testModels() {
+  const r = await gwFetch('GET', '/v1/models');
+  const d = JSON.parse(r.body);
+  return { pass: r.ok && Array.isArray(d.data) && d.data.length > 0, detail: d };
+}
+async function testOpenAiSync(model) {
+  const r = await gwFetch('POST', '/v1/chat/completions', {
+    model,
+    messages: [{ role: 'user', content: 'Reply with exactly: HARNESS_OK' }]
+  });
+  const d = JSON.parse(r.body);
+  const txt = d?.choices?.[0]?.message?.content || '';
+  return { pass: r.ok && txt.includes('HARNESS_OK'), detail: d };
+}
+async function testOpenAiSse(model) {
+  const r = await gwFetch('POST', '/v1/chat/completions', {
+    model,
+    stream: true,
+    messages: [{ role: 'user', content: 'Reply with exactly: SSE_OK' }]
+  });
+  return {
+    pass: r.ok && r.body.includes('[DONE]') && r.body.includes('SSE_OK'),
+    detail: { status: r.status, raw: r.body }
+  };
+}
+async function testAnthropic(model) {
+  const r = await gwFetch('POST', '/v1/messages', {
+    model,
+    messages: [{ role: 'user', content: 'Reply with exactly: CLAUDE_OK' }]
+  });
+  const d = JSON.parse(r.body);
+  const txt = d?.content?.[0]?.text || '';
+  return { pass: r.ok && txt.includes('CLAUDE_OK'), detail: d };
+}
+async function testToolBridge(model) {
+  const r = await gwFetch('POST', '/v1/chat/completions', {
+    model,
+    tools: [{
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        description: 'Get current weather for a city',
+        parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
+      }
+    }],
+    messages: [{ role: 'user', content: 'Call the get_weather tool for Taipei.' }]
+  });
+  const d = JSON.parse(r.body);
+  const calls = d?.choices?.[0]?.message?.tool_calls || [];
+  return { pass: r.ok && calls.some(c => c?.function?.name === 'get_weather'), detail: d };
+}
+async function testConcurrency(model) {
+  const call = (tag) => gwFetch('POST', '/v1/chat/completions', {
+    model,
+    messages: [{ role: 'user', content: `Reply with exactly one token: ${tag}` }]
+  });
+  const [a, b] = await Promise.all([call('CONC_ALPHA'), call('CONC_BETA')]);
+  const ta = JSON.parse(a.body)?.choices?.[0]?.message?.content || '';
+  const tb = JSON.parse(b.body)?.choices?.[0]?.message?.content || '';
+  const pass = a.ok && b.ok && ta.includes('CONC_ALPHA') && !ta.includes('CONC_BETA')
+    && tb.includes('CONC_BETA') && !tb.includes('CONC_ALPHA');
+  return { pass, detail: { alpha: ta, beta: tb } };
+}
+
+// ============================================================================
+// Interactive Playground
+// ============================================================================
+let pgHistory = [];
+function newPgSession() {
+  document.getElementById('pgSession').value = 'pg_' + Math.random().toString(36).slice(2, 10);
+  clearPlayground();
+}
+function clearPlayground() {
+  pgHistory = [];
+  document.getElementById('chatBox').innerHTML = '<div class="muted" style="font-size:12px;">新会话已就绪。</div>';
+  document.getElementById('pgRaw').textContent = '等待请求...';
+}
+function appendMsg(role, text, meta = '') {
+  const box = document.getElementById('chatBox');
+  if (pgHistory.length === 0 && role === 'user') box.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.innerHTML = (meta ? `<div class="meta">${esc(meta)}</div>` : '') + esc(text);
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function sendPlayground() {
+  const input = document.getElementById('pgInput');
+  const text = input.value.trim();
+  if (!text) return;
+
+  const proto = document.getElementById('pgProto').value;
+  const model = document.getElementById('pgModel').value;
+  const stream = document.getElementById('pgStream').checked;
+  const withTools = document.getElementById('pgTools').checked;
+  const sys = document.getElementById('pgSystem').value.trim();
+  let sid = document.getElementById('pgSession').value.trim();
+  if (!sid) {
+    sid = 'pg_' + Math.random().toString(36).slice(2, 10);
+    document.getElementById('pgSession').value = sid;
+  }
+
+  appendMsg('user', text, `user · ${sid}`);
+  pgHistory.push({ role: 'user', content: text });
+  input.value = '';
+
+  const btn = document.getElementById('pgSendBtn');
+  btn.disabled = true;
+  const rawEl = document.getElementById('pgRaw');
+  rawEl.textContent = '请求中...';
+
+  try {
+    let path = proto === 'openai' ? '/v1/chat/completions' : '/v1/messages';
+    let payload;
+    if (proto === 'openai') {
+      const msgs = sys ? [{ role: 'system', content: sys }, ...pgHistory] : [...pgHistory];
+      payload = { model, stream, session_id: sid, messages: msgs };
+      if (withTools) {
+        payload.tools = [{
+          type: 'function',
+          function: {
+            name: 'run_shell',
+            description: 'Run a shell command locally',
+            parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }
+          }
+        }];
+      }
+    } else {
+      payload = { model, stream, messages: pgHistory };
+      if (sys) payload.system = sys;
+      if (withTools) {
+        payload.tools = [{
+          name: 'run_shell',
+          description: 'Run a shell command locally',
+          input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }
+        }];
+      }
+    }
+
+    const r = await gwFetch('POST', path, payload, sid);
+    if (stream && r.ok) {
+      rawEl.textContent = `[${r.status} · ${r.duration_ms}ms · SSE]\n` + r.body;
+      let reply = '';
+      for (const line of r.body.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        const body = line.slice(5).trim();
+        if (!body || body === '[DONE]') continue;
+        try {
+          const ev = JSON.parse(body);
+          if (ev.choices?.[0]?.delta?.content) reply += ev.choices[0].delta.content;
+          if (ev.choices?.[0]?.delta?.tool_calls) reply += '\n[tool_calls] ' + JSON.stringify(ev.choices[0].delta.tool_calls);
+          if (ev.delta?.text) reply += ev.delta.text;
+          if (ev.delta?.partial_json) reply += '\n[tool_use] ' + ev.delta.partial_json;
+        } catch (_) {}
+      }
+      reply = reply.trim() || '(empty SSE reply)';
+      appendMsg('assistant', reply, `${proto} · ${model} · ${r.duration_ms}ms`);
+      pgHistory.push({ role: 'assistant', content: reply });
+    } else {
+      const data = JSON.parse(r.body);
+      rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + JSON.stringify(data, null, 2);
+      let reply = '';
+      if (proto === 'openai') {
+        const msg = data?.choices?.[0]?.message;
+        reply = msg?.content || '';
+        if (msg?.tool_calls?.length) reply += (reply ? '\n\n' : '') + '[tool_calls]\n' + JSON.stringify(msg.tool_calls, null, 2);
+      } else {
+        const blocks = data?.content || [];
+        reply = blocks.map(b => b.type === 'text' ? b.text : `[tool_use ${b.name}] ${JSON.stringify(b.input)}`).join('\n');
+      }
+      if (!reply) reply = JSON.stringify(data?.error || data);
+      appendMsg('assistant', reply, `${proto} · ${model} · ${r.duration_ms}ms`);
+      if (r.ok) pgHistory.push({ role: 'assistant', content: reply });
+    }
+  } catch (e) {
+    rawEl.textContent = '请求异常: ' + e;
+    appendMsg('assistant', '请求异常: ' + e, 'error');
+  } finally {
+    btn.disabled = false;
+    refreshAll();
+  }
+}
+
+// ============================================================================
+// Native CLI / pi Proxy Runner
+// ============================================================================
+function clearCliEvents() {
+  document.getElementById('cliTimeline').innerHTML = '<div class="muted" style="font-size:12px;">已清空。</div>';
+}
+
+function appendCliCard(title, badgeCls, badgeText, bodyText) {
+  const tl = document.getElementById('cliTimeline');
+  if (tl.firstElementChild?.classList.contains('muted')) tl.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'event-item';
+  div.innerHTML = `
+    <div class="event-head">
+      <strong>${esc(title)}</strong>
+      <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+    </div>
+    ${bodyText ? `<pre style="margin-top:6px;">${esc(bodyText)}</pre>` : ''}
+  `;
+  tl.appendChild(div);
+}
+
+async function runCliTask() {
+  const prompt = document.getElementById('cliPrompt').value.trim();
+  if (!prompt) return;
+  const btn = document.getElementById('cliRunBtn');
+  btn.disabled = true;
+  document.getElementById('cliTimeline').innerHTML = '';
+  appendCliCard('启动 gemini-bridge run', 'running', 'RUNNING', prompt);
+  try {
+    const code = await invoke('run_cli_task', {
+      args: {
+        binary_path: document.getElementById('binPathInput').value.trim() || 'gemini-bridge.exe',
+        workdir: document.getElementById('cliWorkdir').value.trim(),
+        prompt,
+        driver: document.getElementById('cliDriver').value,
+        cdp_port: Number(document.getElementById('cdpPort').value || 9222),
+        model: document.getElementById('suiteModel').value,
+        exec_proxy: document.getElementById('cliExecProxy').checked,
+        exec_backend: document.getElementById('cliBackend').value,
+        pi_args: document.getElementById('cliPiArgs').value.trim() || null,
+        new_chat: document.getElementById('cliNewChat').checked,
+        timeout: 240,
+      }
+    });
+    appendCliCard('进程结束', code === 0 ? 'pass' : 'fail', 'EXIT ' + code, '');
+  } catch (e) {
+    appendCliCard('启动失败', 'fail', 'ERROR', String(e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function stopCliTask() {
+  await invoke('stop_cli_task');
+  appendCliCard('已手动中止 CLI 任务', 'idle', 'STOPPED', '');
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// ============================================================================
+// Init & Tauri Event Subscriptions
+// ============================================================================
+let glassEnabled = localStorage.getItem('gb_glass') !== 'false';
+
+async function applyGlass(enabled) {
+  glassEnabled = enabled;
+  localStorage.setItem('gb_glass', String(enabled));
+  document.documentElement.dataset.glass = String(enabled);
+  document.getElementById('glassBtn').textContent = enabled ? '磨砂: 开' : '磨砂: 关';
+  try {
+    const nativeOk = await invoke('set_window_glass', { enabled });
+    document.documentElement.dataset.nativeGlass = String(Boolean(nativeOk));
+  } catch (_) {
+    document.documentElement.dataset.nativeGlass = 'false';
+  }
+}
+
+function toggleGlass() { applyGlass(!glassEnabled); }
+
+async function init() {
+  renderSuite();
+  await applyGlass(glassEnabled);
+  try {
+    const env = await invoke('get_env_info');
+    document.getElementById('binPathInput').value = env.default_binary;
+    document.getElementById('cliWorkdir').value = env.default_workdir;
+    const logs = await invoke('get_gateway_logs');
+    if (logs.length) document.getElementById('gwLogBox').textContent = logs.join('\n');
+  } catch (e) {
+    appendGwLog('[init error] ' + e);
+  }
+
+  await listen('gateway-log', (ev) => appendGwLog(ev.payload));
+  await listen('cli-event', (ev) => {
+    const { kind, line } = ev.payload;
+    if (kind === 'stderr') {
+      appendCliCard('stderr', 'idle', 'LOG', line);
+      return;
+    }
+    try {
+      const obj = JSON.parse(line);
+      if (obj.type === 'init') {
+        appendCliCard(`init · driver=${obj.driver} · session=${obj.session}`, 'idle', 'INIT', '');
+      } else if (obj.type === 'status') {
+        appendCliCard(`status: ${obj.state}`, 'running', obj.state.toUpperCase(), '');
+      } else if (obj.type === 'exec') {
+        const out = `command: ${obj.command}\nexit_code: ${obj.exit_code} · duration: ${obj.duration_ms}ms\n\n--- stdout ---\n${obj.stdout || '(empty)'}${obj.stderr ? `\n\n--- stderr ---\n${obj.stderr}` : ''}`;
+        appendCliCard(`exec #${obj.step}`, obj.exit_code === 0 ? 'pass' : 'fail', `EXIT ${obj.exit_code}`, out);
+      } else if (obj.type === 'result') {
+        appendCliCard(`最终结果 (${obj.duration_ms}ms)`, 'pass', 'RESULT', obj.content);
+      } else if (obj.type === 'error' || obj.type === 'blocked') {
+        appendCliCard(obj.type.toUpperCase(), 'fail', obj.code || obj.reason || 'ERR', obj.message || obj.detail || line);
+      } else {
+        appendCliCard('event', 'idle', 'JSON', line);
+      }
+    } catch (_) {
+      appendCliCard('stdout', 'idle', 'TEXT', line);
+    }
+  });
+
+  refreshAll();
+  setInterval(refreshStatus, 2500);
+}
+
+init();
+</script>
+</body>
+</html>
