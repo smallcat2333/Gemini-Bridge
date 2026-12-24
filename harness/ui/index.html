@@ -707,11 +707,15 @@
         <option value="fail_fast">权限: Fail-Fast (阻塞报错)</option>
         <option value="project">权限: Project (投射审批)</option>
       </select>
-      <select id="gwThinking" title="Gemini Web 思考等级" onchange="markGatewayDirty()">
+      <select id="gwThinking" title="Gemini Web 思考等级（协议层注入：任务模式也能强制开启 High，运行中切换零重启热生效）" onchange="onThinkingChange()">
         <option value="auto" selected>思考: 网页默认</option>
         <option value="low">思考: 低 (Low)</option>
         <option value="medium">思考: 中 (Medium)</option>
-        <option value="high">思考: 高 (High)</option>
+        <option value="high">思考: 高 (High·含任务注入)</option>
+      </select>
+      <select id="gwTempChat" onchange="onTempChatChange()" title="临时对话模式：开启后新会话优先点击 Gemini 网页「临时对话」，不污染侧边栏历史记录，运行中热生效">
+        <option value="true" selected>临时对话: 开</option>
+        <option value="false">临时对话: 关</option>
       </select>
       <select id="gwHeadless" onchange="onHeadlessChange()" title="Chrome CDP 运行方式：有头模式显示浏览器窗口（便于登录与观察），无头模式后台静默运行不占任务栏">
         <option value="false">有头模式</option>
@@ -785,7 +789,13 @@
             <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
             <option value="gemini-4-carbon">gemini-4-carbon</option>
           </select>
-          <input id="pgSession" style="width:190px;" placeholder="Session ID（增量续聊）" />
+          <select id="pgThinking" title="单次请求思考等级覆盖（即使任务模式也可强制注入 High）">
+            <option value="">思考: 跟随网关</option>
+            <option value="high">思考: 高 (High)</option>
+            <option value="medium">思考: 中 (Medium)</option>
+            <option value="low">思考: 低 (Low)</option>
+          </select>
+          <input id="pgSession" style="width:170px;" placeholder="Session ID（增量续聊）" />
           <button class="secondary" onclick="newPgSession()">新会话</button>
           <label class="check-label"><input type="checkbox" id="pgStream" checked /> SSE 流式</label>
           <label class="check-label"><input type="checkbox" id="pgTools" /> 附带示例 Tool</label>
@@ -931,6 +941,7 @@
             <tr><td colspan="6" class="muted">等待网关连接...</td></tr>
           </tbody>
         </table>
+        <div id="quotaProbeDetailBox" style="display:none;margin-top:12px;padding:12px 14px;border-radius:10px;background:rgba(0,0,0,0.26);border:1px solid var(--border);font-size:12.5px;line-height:1.65;"></div>
       </div>
 
       <div class="panel">
@@ -1126,6 +1137,46 @@ async function onPermModeChange() {
   }
 }
 
+async function onThinkingChange() {
+  const thinking = document.getElementById('gwThinking').value || 'auto';
+  localStorage.setItem('gb_gwThinking', thinking);
+  if (!gwRuntimeState.online) {
+    showToast(`已预设思考等级为 ${thinking.toUpperCase()}`, 'ok');
+    return;
+  }
+  try {
+    const r = await gwFetch('POST', '/api/thinking', { thinking });
+    if (r.ok) {
+      showToast(`已热切换思考等级为 ${thinking.toUpperCase()}（任务模式通过协议注入强行生效，无需重启）`, 'ok');
+      refreshStatus();
+    } else {
+      showToast('切换思考等级失败: ' + r.body, 'err');
+    }
+  } catch (e) {
+    showToast('切换思考等级异常: ' + e, 'err');
+  }
+}
+
+async function onTempChatChange() {
+  const enabled = document.getElementById('gwTempChat').value === 'true';
+  localStorage.setItem('gb_gwTempChat', String(enabled));
+  if (!gwRuntimeState.online) {
+    showToast(enabled ? '已预设开启临时对话模式' : '已预设关闭临时对话模式', 'ok');
+    return;
+  }
+  try {
+    const r = await gwFetch('POST', '/api/temp-chat', { enabled });
+    if (r.ok) {
+      showToast(enabled ? '已热开启临时对话模式（新会话不留侧边栏历史）' : '已热关闭临时对话模式（新会话正常保留历史）', 'ok');
+      refreshStatus();
+    } else {
+      showToast('切换临时对话模式失败: ' + r.body, 'err');
+    }
+  } catch (e) {
+    showToast('切换临时对话模式异常: ' + e, 'err');
+  }
+}
+
 function markGatewayDirty() {
   if (gwRuntimeState.online) {
     gwConfigDirty = true;
@@ -1216,12 +1267,14 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, cd
     gwDot.className = 'dot';
     const hostTag = cdpHostLabel ? ` (${cdpHostLabel})` : '';
     gwText.textContent = `运行中 · :${gatewayPort()} · CDP :${cdpPort ?? '-'}${hostTag}`;
+    const curThink = document.getElementById('gwThinking')?.value || 'auto';
+    const thinkSuffix = (curThink && curThink !== 'auto') ? ` · 思考:${curThink.toUpperCase()}` : '';
     if (effectiveMode === 'task_verified') {
-      modePill.textContent = 'Task Mode (任务·已校验)';
+      modePill.textContent = 'Task Mode (任务·已校验)' + thinkSuffix;
     } else if (effectiveMode === 'chat_fallback') {
-      modePill.textContent = 'Chat Mode (Chrome无任务开关·自动降级)';
+      modePill.textContent = 'Chat Mode (Chrome无任务开关·自动降级)' + thinkSuffix;
     } else if (taskMode !== null) {
-      modePill.textContent = taskMode ? 'Task Mode (任务)' : 'Chat Mode (对话)';
+      modePill.textContent = (taskMode ? 'Task Mode (任务)' : 'Chat Mode (对话)') + thinkSuffix;
     }
     if (headless !== null) {
       renderHeadlessPill(Boolean(headless), true);
@@ -1432,9 +1485,16 @@ async function refreshStatus() {
         document.getElementById('gwPermMode').value = s.permission_mode;
         localStorage.setItem('gb_perm_mode', s.permission_mode);
       }
-      if (s.default_thinking_level) {
-        document.getElementById('gwThinking').value = s.default_thinking_level;
+      document.getElementById('gwThinking').value = s.default_thinking_level || 'auto';
+      if (typeof s.temporary_chat === 'boolean') {
+        document.getElementById('gwTempChat').value = String(s.temporary_chat);
       }
+    }
+    if (document.activeElement !== document.getElementById('gwThinking')) {
+      document.getElementById('gwThinking').value = s.default_thinking_level || 'auto';
+    }
+    if (typeof s.temporary_chat === 'boolean' && document.activeElement !== document.getElementById('gwTempChat')) {
+      document.getElementById('gwTempChat').value = String(s.temporary_chat);
     }
     if (s.permission_mode) {
       if (document.activeElement !== document.getElementById('gwPermMode')) {
@@ -1637,11 +1697,82 @@ function formatDurationShort(secs) {
   return `${m}m ${secs % 60}s`;
 }
 
+let lastAccountsSnapshot = [];
+let focusedQuotaAccountId = null;
+
+function formatModelQuotaBadge(m) {
+  const name = (m.label || m.name || m.model_id || '未知模型').trim();
+  const st = m.status || (m.available === false ? 'limited' : 'available');
+  const tip = m.note ? `${name}: ${m.note}` : name;
+  if (st === 'available') {
+    return `<span class="badge pass" style="margin:2px 4px 2px 0;" title="${esc(tip)}">✓ ${esc(name)}</span>`;
+  }
+  if (st === 'upgrade_required') {
+    return `<span class="badge idle" style="margin:2px 4px 2px 0;" title="${esc(tip)}">${esc(name)} · 需升级</span>`;
+  }
+  return `<span class="badge fail" style="margin:2px 4px 2px 0;" title="${esc(tip)}">✗ ${esc(name)} · 限额</span>`;
+}
+
+function renderQuotaDetailPanel(accounts, focusId = null) {
+  const box = document.getElementById('quotaProbeDetailBox');
+  if (!box) return;
+  const probed = (accounts || []).filter(a => a.quota_report && a.quota_report.checked_at);
+  if (!probed.length) {
+    box.style.display = 'none';
+    return;
+  }
+  const targets = focusId
+    ? probed.filter(a => a.id === focusId)
+    : probed;
+  const list = targets.length ? targets : probed;
+  box.style.display = 'block';
+  box.innerHTML = list.map(a => {
+    const rep = a.quota_report;
+    const checkedTime = rep.checked_at ? new Date(rep.checked_at * 1000).toLocaleTimeString() : '-';
+    const modelsRows = (rep.models && rep.models.length)
+      ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:8px;">` +
+        rep.models.map(m => {
+          const name = (m.label || m.name || m.model_id || '未知模型').trim();
+          const st = m.status || 'available';
+          const badge = st === 'available'
+            ? '<span class="badge pass">可用</span>'
+            : (st === 'upgrade_required' ? '<span class="badge idle">需升级</span>' : '<span class="badge fail">已达限额</span>');
+          return `<div style="padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);">` +
+            `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong>${esc(name)}</strong>${badge}</div>` +
+            `<div class="mono muted" style="font-size:11px;margin-top:2px;">${esc(m.model_id || '')}</div>` +
+            (m.note ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">${esc(m.note)}</div>` : '') +
+          `</div>`;
+        }).join('') + `</div>`
+      : `<div class="muted" style="margin-top:6px;">${rep.logged_in ? '页面未展开模型下拉列表（当前处于可用就绪态）' : '该槽位尚未登录 Google 账号'}</div>`;
+
+    const bannerLine = (rep.banners && rep.banners.length)
+      ? `<div style="margin-top:8px;color:#fcd34d;">网页提示横幅: ${rep.banners.map(b => esc(b)).join(' | ')}</div>`
+      : (rep.logged_in ? `<div style="margin-top:8px;color:#34d399;">✓ 页面未检测到限额或冷却告警横幅，当前可正常发起请求</div>` : '');
+
+    return `
+      <div style="padding-bottom:8px;margin-bottom:8px;border-bottom:1px dashed rgba(255,255,255,0.08);">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong>限额探测报告 · ${esc(rep.email || a.email || a.label)}</strong>
+            <span class="badge idle" style="margin-left:6px;">u/${a.authuser} · ${esc(rep.plan_tier || a.plan_tier || 'Standard')}</span>
+            ${rep.active_model ? `<span class="badge running" style="margin-left:4px;">当前模型: ${esc(rep.active_model)}</span>` : ''}
+          </div>
+          <span class="mono muted" style="font-size:11.5px;">探测时间 ${checkedTime} · 本机累计 ${a.requests} 次 (${a.input_tokens} in / ${a.output_tokens} out)</span>
+        </div>
+        ${modelsRows}
+        ${bannerLine}
+      </div>
+    `;
+  }).join('') +
+  `<div class="muted" style="font-size:11.5px;">注：Google Gemini 网页端不公开精确剩余次数百分比，仅在某模型接近/达到上限时在模型菜单与页面横幅下发限制提示；触发限额后网关将自动按优先级接力切换至下一可用账号。</div>`;
+}
+
 async function refreshAccounts() {
   try {
     const r = await gwFetch('GET', '/api/accounts');
     const d = JSON.parse(r.body);
     const list = d.accounts || [];
+    lastAccountsSnapshot = list;
     lastAutoRelay = Boolean(d.auto_relay);
     const readyCount = list.filter(a => a.enabled && a.status === 'ready').length;
     const activeAcc = list.find(a => a.active) || list[0];
@@ -1663,12 +1794,16 @@ async function refreshAccounts() {
     if (!body) return;
     if (!list.length) {
       body.innerHTML = '<tr><td colspan="6" class="muted">暂无已配置账号，请点击「扫描已登录账号」或手动添加槽位</td></tr>';
+      renderQuotaDetailPanel([], null);
       return;
     }
     body.innerHTML = list.map(a => {
       const report = a.quota_report;
       const modelsHtml = (report && report.models && report.models.length)
-        ? report.models.map(m => `<span class="badge ${m.available ? 'pass' : 'fail'}" style="margin:2px 4px 2px 0;" title="${esc(m.note || '')}">${esc(m.name)}${m.available ? '' : ' (限额)'}</span>`).join('')
+        ? `<div>${report.models.map(formatModelQuotaBadge).join('')}</div>`
+        : '';
+      const probedMetaHtml = (report && report.checked_at)
+        ? `<div class="muted" style="font-size:11px;margin-top:3px;">${report.logged_in ? (report.banners && report.banners.length ? '' : '<span style="color:#34d399;">✓ 无网页限额告警</span> · ') : '<span style="color:#fca5a5;">未登录</span> · '}${report.active_model ? '当前 ' + esc(report.active_model) + ' · ' : ''}探测于 ${new Date(report.checked_at * 1000).toLocaleTimeString()}</div>`
         : '';
       const bannersHtml = (report && report.banners && report.banners.length)
         ? `<div class="muted" style="font-size:11.5px;margin-top:3px;color:#fcd34d;">${esc(report.banners[0].slice(0, 110))}</div>`
@@ -1682,8 +1817,8 @@ async function refreshAccounts() {
       const errHtml = a.last_error
         ? `<div style="font-size:11.5px;color:#fca5a5;margin-top:2px;">${esc(a.last_error.slice(0, 90))}</div>`
         : '';
-      const quotaCell = (modelsHtml || bannersHtml || exhaustedHtml || hintHtml || errHtml)
-        ? `${modelsHtml}${exhaustedHtml}${bannersHtml}${hintHtml}${errHtml}`
+      const quotaCell = (modelsHtml || probedMetaHtml || bannersHtml || exhaustedHtml || hintHtml || errHtml)
+        ? `${modelsHtml}${exhaustedHtml}${bannersHtml}${hintHtml}${errHtml}${probedMetaHtml}`
         : '<span class="muted">尚未探测（点击「查限额」）</span>';
       const cdStr = a.cooldown_remaining_secs > 0 ? `<div class="mono muted" style="font-size:11.5px;margin-top:3px;">剩余 ${formatDurationShort(a.cooldown_remaining_secs)}</div>` : '';
       return `
@@ -1701,11 +1836,11 @@ async function refreshAccounts() {
             <div>${a.requests} 次 / ${a.errors} 错</div>
             <div class="muted" style="font-size:11px;">${a.input_tokens} in · ${a.output_tokens} out</div>
           </td>
-          <td>${quotaCell}</td>
+          <td style="cursor:pointer;" onclick="focusedQuotaAccountId='${esc(a.id)}';renderQuotaDetailPanel(lastAccountsSnapshot, focusedQuotaAccountId);" title="点击展开查看该账号详细模型探测报告">${quotaCell}</td>
           <td>
             <div class="row" style="gap:5px;flex-wrap:wrap;">
               <button class="${a.active ? 'secondary' : 'ok'}" style="padding:3px 8px;font-size:11.5px;" ${a.active ? 'disabled' : ''} onclick="switchAccount('${esc(a.id)}')">${a.active ? '使用中' : '切换'}</button>
-              <button class="secondary" style="padding:3px 8px;font-size:11.5px;" onclick="checkAccountQuota('${esc(a.id)}')">查限额</button>
+              <button class="secondary" id="btnQuota-${esc(a.id)}" style="padding:3px 8px;font-size:11.5px;" onclick="checkAccountQuota('${esc(a.id)}', this)">查限额</button>
               ${a.status !== 'ready' ? `<button class="secondary" style="padding:3px 8px;font-size:11.5px;" onclick="resetAccountQuota('${esc(a.id)}')">重置</button>` : ''}
               ${list.length > 1 ? `<button class="danger" style="padding:3px 8px;font-size:11.5px;" onclick="deleteAccount('${esc(a.id)}')">删除</button>` : ''}
             </div>
@@ -1713,6 +1848,7 @@ async function refreshAccounts() {
         </tr>
       `;
     }).join('');
+    renderQuotaDetailPanel(list, focusedQuotaAccountId);
   } catch (_) {}
 }
 
@@ -1796,29 +1932,46 @@ async function discoverAccounts() {
   finally { if (btn) { btn.disabled = false; btn.textContent = '扫描已登录账号'; } }
 }
 
-async function checkAccountQuota(id) {
-  showToast(`正在探测 ${id} 账号限额与模型状态...`, 'ok');
+async function checkAccountQuota(id, btnEl = null) {
+  const btn = btnEl || document.getElementById('btnQuota-' + id);
+  if (btn) { btn.disabled = true; btn.textContent = '探测中...'; }
+  showToast(`正在后台静默探测 ${id} 模型可用性与限额状态...`, 'ok');
   try {
     const r = await gwFetch('POST', '/api/quota/check', { account_id: id });
     if (r.ok) {
-      showToast(`已完成 ${id} 限额探测`, 'ok');
-      refreshAccounts();
+      focusedQuotaAccountId = id;
+      const d = JSON.parse(r.body || '{}');
+      const rep = (d.reports && d.reports[0]) || null;
+      const availCount = rep && Array.isArray(rep.models) ? rep.models.filter(m => m.status === 'available').length : 0;
+      const limCount = rep && Array.isArray(rep.models) ? rep.models.filter(m => m.status === 'limited' || m.status === 'disabled').length : 0;
+      await refreshAccounts();
       refreshStatus();
+      showToast(
+        rep
+          ? `${rep.email || id} 探测完成：${availCount} 个模型可用${limCount > 0 ? '，' + limCount + ' 个触发限额' : '，无配额受限'}`
+          : `已完成 ${id} 限额探测`,
+        limCount > 0 ? 'warn' : 'ok'
+      );
     } else {
       showToast('探测限额失败: ' + r.body, 'err');
     }
   } catch (e) { showToast('探测限额失败: ' + e, 'err'); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '查限额'; } }
 }
 
 async function checkAllQuota() {
   const btn = document.getElementById('checkAllQuotaBtn');
   if (btn) { btn.disabled = true; btn.textContent = '探测中...'; }
+  showToast('正在后台静默探测全部账号模型与限额状态...', 'ok');
   try {
     const r = await gwFetch('POST', '/api/quota/check', {});
     if (r.ok) {
-      showToast('已完成全部账号限额探测', 'ok');
-      refreshAccounts();
+      focusedQuotaAccountId = null;
+      const d = JSON.parse(r.body || '{}');
+      const reps = d.reports || [];
+      await refreshAccounts();
       refreshStatus();
+      showToast(`已完成 ${reps.length} 个账号限额探测（详情见表格下方报告）`, 'ok');
     } else {
       showToast('探测失败: ' + r.body, 'err');
     }
@@ -2093,6 +2246,7 @@ async function sendPlayground() {
 
   const proto = document.getElementById('pgProto').value;
   const model = document.getElementById('pgModel').value;
+  const pgThink = document.getElementById('pgThinking')?.value || '';
   const stream = document.getElementById('pgStream').checked;
   const withTools = document.getElementById('pgTools').checked;
   const sys = document.getElementById('pgSystem').value.trim();
@@ -2117,6 +2271,7 @@ async function sendPlayground() {
     if (proto === 'openai') {
       const msgs = sys ? [{ role: 'system', content: sys }, ...pgHistory] : [...pgHistory];
       payload = { model, stream, session_id: sid, messages: msgs };
+      if (pgThink) payload.reasoning_effort = pgThink;
       if (withTools) {
         payload.tools = [{
           type: 'function',
@@ -2130,6 +2285,7 @@ async function sendPlayground() {
     } else {
       payload = { model, stream, messages: pgHistory };
       if (sys) payload.system = sys;
+      if (pgThink) payload.thinking_level = pgThink;
       if (withTools) {
         payload.tools = [{
           name: 'run_shell',

@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bridge-harness"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Native Rust + Tauri v2 desktop Harness client for gemini-bridge"
 

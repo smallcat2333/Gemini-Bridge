@@ -97,6 +97,8 @@ pub struct AccountQuotaReport {
     pub authuser: u32,
     pub email: Option<String>,
     pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub active_model: Option<String>,
     pub logged_in: bool,
     pub models: Vec<ModelQuotaEntry>,
     pub banners: Vec<String>,

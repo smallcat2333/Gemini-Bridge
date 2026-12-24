@@ -121,6 +121,7 @@ async fn serve_command(args: ServeArgs) -> Result<(), BridgeError> {
         max_idle_tabs: args.max_idle_tabs,
         min_interval_ms: args.min_interval_ms,
         request_timeout_secs: args.timeout,
+        stall_timeout_secs: args.stall_timeout,
         default_task_mode: args.mode == ChatMode::Task,
         default_permission_mode: args.permission_mode,
         default_thinking_level: args
@@ -131,6 +132,7 @@ async fn serve_command(args: ServeArgs) -> Result<(), BridgeError> {
         initial_authusers,
         auto_relay: !args.no_relay,
         default_quota_cooldown_secs: args.quota_cooldown_secs,
+        temporary_chat: !args.no_temp_chat,
     };
 
     let pool = WebPool::start(pool_cfg).await?;
@@ -269,6 +271,7 @@ async fn run_web_cdp_command(
         max_concurrency: 1,
         max_idle_tabs: 1,
         request_timeout_secs: args.timeout,
+        stall_timeout_secs: args.stall_timeout,
         default_task_mode: task_mode,
         default_permission_mode: args.permission_mode,
         default_thinking_level: args

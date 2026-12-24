@@ -1,6 +1,6 @@
 # Gemini Bridge
 
-当前版本：**0.2.1**。
+当前版本：**0.2.2**。
 
 面向 Windows 的纯 Rust 本地 AI 网关与命令行桥接器：通过 CDP（Chrome DevTools Protocol）与 UIA 驱动 Gemini Web / `Gemini.exe` 桌面端，对外暴露标准 **OpenAI (`/v1/chat/completions`)** 与 **Anthropic (`/v1/messages`)** 协议接口，并配套原生 **Rust + Tauri v2 Desktop Harness** 控制台。
 
@@ -59,5 +59,6 @@ cargo test
 
 ## 版本记录
 
+- **0.2.2**：修复「查限额 / 查全部限额」与「扫描已登录账号」每次新建并秒关标签页导致的页面闪烁问题，改为优先原地复用空闲热标签页与已打开页面；修正 Gemini 4 模型选择器 DOM 定位（`.pill-ui-logo-container button.input-area-switch`）与 Harness 前端模型字段映射（`label` / `status`），解决探测后显示空白红色 `(限额)` 标签的问题，并在多账号面板下方新增结构化「限额探测报告」详情面板。
 - **0.2.1**：新增 `PermissionMode` 权限模式引擎（默认 `Bypass` 自动识别权限卡片并幂等代点允许，含流式防截断、双通道点击回退、单轮熔断、流水审计及 Harness 顶栏零重启热切换开关）；补齐 `Gemini.exe` / `Chrome` CDP 宿主识别与任务模式真实 DOM 切换校验；修复单轮 `[USER]` 前缀触发拒答与 UTF-8/Markdown 流式增量计算；支持有头/无头模式切换、多账号配额自动接力与 Magpie HUD 用量账本写入。
 - **0.2.0**：初始化仓库，建立 Gemini Web CDP 会话池、OpenAI/Anthropic 双协议本地网关、UIA 桌面驱动与 Tauri v2 Desktop Harness。

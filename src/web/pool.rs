@@ -14,12 +14,23 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+/// Hard upper bound on managed browser tabs to avoid triggering Google anti-bot (/sorry/).
+pub const MAX_MANAGED_TABS: usize = 3;
+const STARTUP_JITTER_MIN_MS: u64 = 1_000;
+const STARTUP_JITTER_MAX_MS: u64 = 3_000;
+const TAB_OPEN_JITTER_MIN_MS: u64 = 1_000;
+const TAB_OPEN_JITTER_MAX_MS: u64 = 3_000;
+const PATROL_INTERVAL_SECS: u64 = 15;
+const CAPTCHA_COOLDOWN_SECS: u64 = 60;
+const SESSION_IDLE_TTL_SECS: u64 = 30 * 60;
+const MAX_TRACKED_SESSIONS: usize = 64;
 
 pub const SUPPORTED_MODELS: &[(&str, &str)] = &[
     ("gemini-web-auto", "Keep current Gemini Web model selection"),
@@ -38,14 +49,16 @@ pub struct WebPoolConfig {
     pub app_url: Option<String>,
     /// Desired browser headless mode (`Some(true)` = headless, `Some(false)` = headed, `None` = attach any / default headed).
     pub headless: Option<bool>,
-    /// Maximum number of tabs generating concurrently.
+    /// Maximum number of tabs generating concurrently (capped at `MAX_MANAGED_TABS = 3`).
     pub max_concurrency: usize,
-    /// Maximum idle session tabs kept warm in the LRU pool.
+    /// Maximum reusable tabs kept warm in the pool (capped at `MAX_MANAGED_TABS = 3`).
     pub max_idle_tabs: usize,
     /// Minimum stagger interval between two tab send actions (ms).
     pub min_interval_ms: u64,
     /// Maximum time a request waits for a concurrency slot + turn completion (secs).
     pub request_timeout_secs: u64,
+    /// Maximum seconds with zero DOM progress (thoughts, status, text) before auto-stopping and retrying (0 disables).
+    pub stall_timeout_secs: u64,
     /// Default to Gemini Web Task mode (`任务`) for new chats.
     pub default_task_mode: bool,
     /// Default permission confirmation card strategy (`Bypass` auto-clicks `允许`).
@@ -62,6 +75,8 @@ pub struct WebPoolConfig {
     pub auto_relay: bool,
     /// Default cooldown seconds when Gemini Web doesn't state an exact reset time.
     pub default_quota_cooldown_secs: u64,
+    /// Prefer Gemini Web Temporary Chat (临时对话) for new chats so history isn't cluttered.
+    pub temporary_chat: bool,
 }
 
 impl Default for WebPoolConfig {
@@ -73,9 +88,10 @@ impl Default for WebPoolConfig {
             app_url: None,
             headless: None,
             max_concurrency: 2,
-            max_idle_tabs: 6,
-            min_interval_ms: 400,
+            max_idle_tabs: MAX_MANAGED_TABS,
+            min_interval_ms: 1000,
             request_timeout_secs: 180,
+            stall_timeout_secs: 15,
             default_task_mode: false,
             default_permission_mode: PermissionMode::Bypass,
             default_thinking_level: None,
@@ -84,6 +100,7 @@ impl Default for WebPoolConfig {
             initial_authusers: Vec::new(),
             auto_relay: true,
             default_quota_cooldown_secs: 1800,
+            temporary_chat: true,
         }
     }
 }
@@ -164,6 +181,9 @@ pub struct PoolStats {
     pub ready_accounts: usize,
     pub auto_relay: bool,
     pub relay_count: u64,
+    pub temporary_chat: bool,
+    pub stall_timeout_secs: u64,
+    pub stall_recoveries: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,7 +201,7 @@ pub struct SessionSnapshot {
 struct SessionBinding {
     account_id: Option<String>,
     chat_url: Option<String>,
-    tab: Option<CdpTab>,
+    slot_id: Option<usize>,
     task_mode_active: bool,
     last_used: Instant,
     turn_count: usize,
@@ -192,7 +212,7 @@ impl SessionBinding {
         Self {
             account_id: None,
             chat_url: None,
-            tab: None,
+            slot_id: None,
             task_mode_active: false,
             last_used: Instant::now(),
             turn_count: 0,
@@ -200,11 +220,40 @@ impl SessionBinding {
     }
 }
 
-/// 4-layer concurrency controller, multi-account relay scheduler & multiplexed CDP tab pool for Gemini Web:
-/// 1. Global concurrency semaphore (`max_concurrency`)
+struct ManagedTabSlot {
+    id: usize,
+    tab: CdpTab,
+    account_id: String,
+    current_session: Option<String>,
+    current_url: Option<String>,
+    in_use: bool,
+    is_blank: bool,
+    task_mode_active: bool,
+    last_used: Instant,
+}
+
+struct CheckedOutSlot {
+    slot_id: usize,
+    tab: CdpTab,
+    is_new_chat: bool,
+    used_reused_tab: bool,
+    composer_verified: bool,
+    prev_task_mode_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabHealth {
+    Healthy,
+    Captcha(String),
+    LoginRequired(String),
+    Dead,
+}
+
+/// 4-layer concurrency controller, multi-account relay scheduler & fixed-cap reusable CDP tab pool:
+/// 1. Global concurrency semaphore (`max_concurrency <= 3`)
 /// 2. Per-session strict serialization lock (`sessions`)
-/// 3. Multi-tab LRU pool (`max_idle_tabs`) + Pre-warmed Standby Blank Tab Pool (`standby_tabs`)
-/// 4. Send pacing (`min_interval_ms`) + adaptive error cooldown + A -> B -> C quota relay
+/// 3. Fixed-cap reusable tab slot pool (`max_tabs <= 3`) with in-page「新对话」SPA switching
+/// 4. Startup & tab-open 1~3s random jitter + send pacing + background patrol & `/sorry/` circuit-breaker
 pub struct WebPool {
     pub config: WebPoolConfig,
     browser: CdpBrowser,
@@ -212,12 +261,14 @@ pub struct WebPool {
     app_url: String,
     accounts: Arc<AccountManager>,
     permissions: Arc<PermissionBroker>,
+    default_thinking: RwLock<Option<String>>,
+    temporary_chat: AtomicBool,
+    max_concurrency_capped: usize,
+    max_tabs: usize,
     semaphore: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Arc<Mutex<SessionBinding>>>>,
-    standby_target: usize,
-    standby_tabs: Mutex<Vec<(String, CdpTab)>>,
-    standby_filling: AtomicUsize,
-    standby_notify: Notify,
+    tab_slots: Mutex<Vec<ManagedTabSlot>>,
+    next_slot_id: AtomicUsize,
     self_weak: OnceLock<Weak<Self>>,
     last_send_at: Mutex<Option<Instant>>,
     cooldown_until: Mutex<Option<Instant>>,
@@ -228,6 +279,7 @@ pub struct WebPool {
     total_errors: AtomicU64,
     verified_task_turns: AtomicU64,
     fallback_chat_turns: AtomicU64,
+    stall_recoveries: AtomicU64,
 }
 
 impl WebPool {
@@ -252,41 +304,55 @@ impl WebPool {
         .await?;
 
         let app_url = resolve_app_url(&browser, config.app_url.as_deref(), &fallback_url).await;
-        let max_conc = config.max_concurrency.max(1);
-        let standby_target = if config.max_idle_tabs > 1 {
-            max_conc.clamp(1, 2)
-        } else {
-            0
-        };
+        let max_conc = config.max_concurrency.clamp(1, MAX_MANAGED_TABS);
+        let max_tabs = config.max_idle_tabs.clamp(max_conc, MAX_MANAGED_TABS);
 
-        let adopted: Vec<(String, CdpTab)> = if standby_target > 0 {
-            adopt_existing_blank_tabs(
-                &browser,
-                &active_target.app_url,
-                standby_target,
-                config.default_task_mode,
-            )
-            .await
-            .into_iter()
-            .map(|t| (active_target.id.clone(), t))
-            .collect()
-        } else {
-            Vec::new()
-        };
+        // Startup 1~3s random delay to avoid robotic burst patterns immediately after launch.
+        let startup_delay_ms = random_jitter_ms(STARTUP_JITTER_MIN_MS, STARTUP_JITTER_MAX_MS);
+        info!(
+            "WebPool startup anti-bot jitter: waiting {startup_delay_ms}ms (max_concurrency={max_conc}, max_tabs={max_tabs})"
+        );
+        tokio::time::sleep(Duration::from_millis(startup_delay_ms)).await;
+
+        let adopted_raw = adopt_existing_blank_tabs(
+            &browser,
+            &active_target.app_url,
+            max_tabs,
+            config.default_task_mode,
+        )
+        .await;
+        let mut initial_slots = Vec::with_capacity(adopted_raw.len());
+        let mut next_id = 1usize;
+        for tab in adopted_raw {
+            let id = next_id;
+            next_id += 1;
+            initial_slots.push(ManagedTabSlot {
+                id,
+                tab,
+                account_id: active_target.id.clone(),
+                current_session: None,
+                current_url: Some(active_target.app_url.clone()),
+                in_use: false,
+                is_blank: true,
+                task_mode_active: config.default_task_mode,
+                last_used: Instant::now(),
+            });
+        }
 
         info!(
-            "WebPool ready (cdp_port={}, headless={}, active_account={}, accounts={}, auto_relay={}, max_concurrency={}, max_idle_tabs={}, standby_target={}, adopted_standby={})",
+            "WebPool ready (cdp_port={}, headless={}, active_account={}, accounts={}, auto_relay={}, max_concurrency={}, max_tabs={}, adopted_tabs={})",
             config.cdp_port,
             browser.is_headless(),
             active_target.display_name,
             accounts.list_snapshots().len(),
             accounts.auto_relay_enabled(),
-            config.max_concurrency,
-            config.max_idle_tabs,
-            standby_target,
-            adopted.len(),
+            max_conc,
+            max_tabs,
+            initial_slots.len(),
         );
 
+        let initial_thinking = normalize_thinking_level(config.default_thinking_level.as_deref());
+        let initial_temp_chat = config.temporary_chat;
         let permissions = Arc::new(PermissionBroker::new(config.default_permission_mode));
         let pool = Arc::new(Self {
             config,
@@ -294,12 +360,14 @@ impl WebPool {
             app_url,
             accounts,
             permissions,
+            default_thinking: RwLock::new(initial_thinking),
+            temporary_chat: AtomicBool::new(initial_temp_chat),
+            max_concurrency_capped: max_conc,
+            max_tabs,
             semaphore: Arc::new(Semaphore::new(max_conc)),
             sessions: Mutex::new(HashMap::new()),
-            standby_target,
-            standby_tabs: Mutex::new(adopted),
-            standby_filling: AtomicUsize::new(0),
-            standby_notify: Notify::new(),
+            tab_slots: Mutex::new(initial_slots),
+            next_slot_id: AtomicUsize::new(next_id),
             self_weak: OnceLock::new(),
             last_send_at: Mutex::new(None),
             cooldown_until: Mutex::new(None),
@@ -310,10 +378,11 @@ impl WebPool {
             total_errors: AtomicU64::new(0),
             verified_task_turns: AtomicU64::new(0),
             fallback_chat_turns: AtomicU64::new(0),
+            stall_recoveries: AtomicU64::new(0),
         });
 
         let _ = pool.self_weak.set(Arc::downgrade(&pool));
-        pool.spawn_standby_replenish();
+        pool.spawn_patrol_loop();
 
         Ok(pool)
     }
@@ -326,12 +395,59 @@ impl WebPool {
         &self.permissions
     }
 
-    pub async fn drain_standby_tabs(&self) {
-        let tabs: Vec<(String, CdpTab)> = {
-            let mut guard = self.standby_tabs.lock().await;
-            std::mem::take(&mut *guard)
+    pub fn temporary_chat_enabled(&self) -> bool {
+        self.temporary_chat.load(Ordering::Relaxed)
+    }
+
+    pub fn set_temporary_chat(&self, enabled: bool) -> bool {
+        self.temporary_chat.store(enabled, Ordering::Relaxed);
+        enabled
+    }
+
+    pub fn default_thinking_level(&self) -> Option<String> {
+        self.default_thinking
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn set_default_thinking_level(&self, raw: Option<&str>) -> Result<Option<String>, String> {
+        let trimmed = raw.map(str::trim).unwrap_or("");
+        let next = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(
+                normalize_thinking_level(Some(trimmed)).ok_or_else(|| {
+                    format!(
+                        "Unsupported thinking level '{}' (expected auto | low | medium | high)",
+                        trimmed
+                    )
+                })?,
+            )
         };
-        for (_, tab) in tabs {
+        if let Ok(mut guard) = self.default_thinking.write() {
+            *guard = next.clone();
+        }
+        Ok(next)
+    }
+
+    /// Close all currently idle managed tabs (used on account switch or explicit cleanup).
+    pub async fn drain_standby_tabs(&self) {
+        let to_close: Vec<CdpTab> = {
+            let mut slots = self.tab_slots.lock().await;
+            let mut kept = Vec::with_capacity(slots.len());
+            let mut closing = Vec::new();
+            for slot in slots.drain(..) {
+                if slot.in_use {
+                    kept.push(slot);
+                } else {
+                    closing.push(slot.tab);
+                }
+            }
+            *slots = kept;
+            closing
+        };
+        for tab in to_close {
             tab.close().await;
         }
     }
@@ -339,135 +455,490 @@ impl WebPool {
     pub async fn switch_account(&self, account_id: &str) -> Result<AccountSnapshot, BridgeError> {
         let snap = self.accounts.switch_active(account_id)?;
         self.drain_standby_tabs().await;
-        self.spawn_standby_replenish();
         Ok(snap)
     }
 
-    fn spawn_standby_replenish(&self) {
-        if self.standby_target == 0 {
-            return;
-        }
+    /// Periodic background patrol: inspects browser targets and idle tab slots for `/sorry/`
+    /// reCAPTCHA, signed-out sessions, crashed tabs, excess tabs (> 3), and stale session entries.
+    fn spawn_patrol_loop(&self) {
         let Some(weak) = self.self_weak.get() else {
             return;
         };
-        let Some(pool) = weak.upgrade() else {
-            return;
-        };
-
+        let weak = weak.clone();
         tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(PATROL_INTERVAL_SECS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate tick right at startup.
+            ticker.tick().await;
             loop {
-                let active_id = pool.accounts.active_target().id;
-                let current_ready = {
-                    let guard = pool.standby_tabs.lock().await;
-                    guard.iter().filter(|(id, _)| id == &active_id).count()
-                };
-                let inflight = pool.standby_filling.load(Ordering::Acquire);
-                if current_ready + inflight >= pool.standby_target {
+                ticker.tick().await;
+                let Some(pool) = weak.upgrade() else {
                     break;
-                }
-                pool.standby_filling.fetch_add(1, Ordering::AcqRel);
-                let p = Arc::clone(&pool);
-                tokio::spawn(async move {
-                    let warm_res = p.create_warmed_blank_tab().await;
-                    p.standby_filling.fetch_sub(1, Ordering::AcqRel);
-                    match warm_res {
-                        Ok((acc_id, tab)) => {
-                            let current_active = p.accounts.active_target().id;
-                            let mut guard = p.standby_tabs.lock().await;
-                            if acc_id == current_active && guard.len() < p.standby_target {
-                                debug!("Standby blank tab ready for account {}: {}", acc_id, tab.target_id);
-                                guard.push((acc_id, tab));
-                                drop(guard);
-                                p.standby_notify.notify_waiters();
-                            } else {
-                                drop(guard);
-                                tab.close().await;
-                            }
-                        }
-                        Err(e) => {
-                            debug!("Standby blank tab pre-warm failed: {e}");
-                            p.standby_notify.notify_waiters();
-                        }
-                    }
-                });
+                };
+                pool.run_patrol_tick().await;
             }
         });
     }
 
-    async fn create_warmed_blank_tab(&self) -> Result<(String, CdpTab), BridgeError> {
-        let target = self.accounts.active_target();
-        let tab = self.browser.create_tab(&target.app_url).await?;
-        let warm_deadline = Instant::now() + Duration::from_secs(25);
-        if let Err(e) = wait_for_composer(&tab, warm_deadline).await {
-            tab.close().await;
-            return Err(e);
+    async fn activate_captcha_cooldown(&self, reason: &str) {
+        warn!(
+            "Captcha/anti-bot triggered ({reason}); activating {CAPTCHA_COOLDOWN_SECS}s circuit-breaker cooldown"
+        );
+        let mut cd = self.cooldown_until.lock().await;
+        let next = Instant::now() + Duration::from_secs(CAPTCHA_COOLDOWN_SECS);
+        if cd.map(|cur| next > cur).unwrap_or(true) {
+            *cd = Some(next);
         }
-        if self.config.default_task_mode {
-            let is_desktop = self.browser.host_info().kind.is_gemini_desktop();
-            let _ = ensure_task_mode(&tab, is_desktop).await;
-        }
-        Ok((target.id, tab))
     }
 
-    async fn pop_ready_standby(&self, account_id: &str) -> Option<CdpTab> {
-        loop {
-            let candidate = {
-                let mut guard = self.standby_tabs.lock().await;
-                if let Some(pos) = guard.iter().position(|(id, _)| id == account_id) {
-                    Some(guard.remove(pos).1)
-                } else {
-                    None
-                }
-            }?;
-            if composer_is_ready(&candidate).await {
-                self.spawn_standby_replenish();
-                return Some(candidate);
+    async fn run_patrol_tick(&self) {
+        // 1. Check browser target list for any google.com/sorry page.
+        if let Ok(targets) = self.browser.list_targets().await {
+            if let Some(sorry) = targets
+                .iter()
+                .find(|t| t.target_type == "page" && is_sorry_url(&t.url))
+            {
+                self.activate_captcha_cooldown(&format!("patrol detected {}", sorry.url))
+                    .await;
             }
-            candidate.close().await;
         }
+
+        // 2. Inspect idle managed tab slots (never touch in_use tabs).
+        let idle_snapshots: Vec<(usize, String, CdpTab)> = {
+            let slots = self.tab_slots.lock().await;
+            slots
+                .iter()
+                .filter(|s| !s.in_use)
+                .map(|s| (s.id, s.account_id.clone(), s.tab.clone()))
+                .collect()
+        };
+
+        let mut dead_slot_ids: Vec<usize> = Vec::new();
+        for (slot_id, account_id, tab) in idle_snapshots {
+            match inspect_tab_health(&tab).await {
+                TabHealth::Healthy => {}
+                TabHealth::Captcha(detail) => {
+                    self.activate_captcha_cooldown(&detail).await;
+                }
+                TabHealth::LoginRequired(reason) => {
+                    warn!("[Patrol] Idle tab slot #{slot_id} (account {account_id}) requires login: {reason}");
+                    let _ = self.accounts.mark_login_required(&account_id, &reason);
+                }
+                TabHealth::Dead => {
+                    debug!("[Patrol] Removing dead idle tab slot #{slot_id} ({})", tab.target_id);
+                    dead_slot_ids.push(slot_id);
+                }
+            }
+        }
+
+        if !dead_slot_ids.is_empty() {
+            let mut to_close = Vec::new();
+            {
+                let mut slots = self.tab_slots.lock().await;
+                let mut kept = Vec::with_capacity(slots.len());
+                for slot in slots.drain(..) {
+                    if !slot.in_use && dead_slot_ids.contains(&slot.id) {
+                        to_close.push(slot.tab);
+                    } else {
+                        kept.push(slot);
+                    }
+                }
+                *slots = kept;
+            }
+            for tab in to_close {
+                tab.close().await;
+            }
+        }
+
+        // 3. Enforce max_tabs <= 3 cap and prune expired session bindings.
+        self.evict_excess_idle_tabs().await;
+        self.prune_stale_sessions().await;
     }
 
-    async fn acquire_blank_tab(
+    /// Checkout a reusable tab slot (strictly capped at `max_tabs <= 3`).
+    /// Prefers reusing an idle tab via in-page「新对话」SPA click instead of opening new tabs.
+    async fn checkout_tab_slot(
         &self,
         account: &AccountTarget,
+        session_key: Option<&str>,
+        saved_chat_url: Option<&str>,
         deadline: Instant,
-    ) -> Result<(CdpTab, bool), BridgeError> {
-        if let Some(tab) = self.pop_ready_standby(&account.id).await {
-            return Ok((tab, true));
+    ) -> Result<CheckedOutSlot, BridgeError> {
+        enum PickAction {
+            /// Exact same session already loaded in this idle tab (0ms hit).
+            ReuseSameSession {
+                slot_id: usize,
+                tab: CdpTab,
+                prev_task_mode: bool,
+            },
+            /// Idle blank tab for the same account (0ms hit for new chat).
+            ReuseBlank {
+                slot_id: usize,
+                tab: CdpTab,
+                prev_task_mode: bool,
+            },
+            /// Idle non-blank tab for the same account: click in-page「新对话」or navigate to `saved_chat_url`.
+            ReuseIdleSameAccount {
+                slot_id: usize,
+                tab: CdpTab,
+            },
+            /// Idle tab currently on another account (when already at `max_tabs` cap): navigate in-place.
+            ReuseIdleOtherAccount {
+                slot_id: usize,
+                tab: CdpTab,
+            },
+            /// Under `max_tabs <= 3` cap and no idle slot available: create a new tab after 1~3s jitter.
+            CreateNewSlot,
         }
 
-        let is_active = self.accounts.active_target().id == account.id;
-        if self.standby_target > 0 && is_active {
-            self.spawn_standby_replenish();
-            let wait_cap = Instant::now() + Duration::from_millis(3800);
-            let wait_until = if wait_cap < deadline {
-                wait_cap
-            } else {
-                deadline
-            };
+        let action = {
+            let mut slots = self.tab_slots.lock().await;
+            // Priority 1: Exact session match on the same account.
+            let exact_idx = session_key.and_then(|key| {
+                slots.iter().position(|s| {
+                    !s.in_use
+                        && s.account_id == account.id
+                        && s.current_session.as_deref() == Some(key)
+                })
+            });
 
-            while self.standby_filling.load(Ordering::Acquire) > 0 && Instant::now() < wait_until {
-                let notified = self.standby_notify.notified();
-                tokio::pin!(notified);
-                if let Some(tab) = self.pop_ready_standby(&account.id).await {
-                    return Ok((tab, true));
+            if let Some(idx) = exact_idx {
+                let s = &mut slots[idx];
+                s.in_use = true;
+                s.last_used = Instant::now();
+                PickAction::ReuseSameSession {
+                    slot_id: s.id,
+                    tab: s.tab.clone(),
+                    prev_task_mode: s.task_mode_active,
                 }
-                let rem = wait_until.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
+            } else if saved_chat_url.is_none() {
+                // Priority 2: Idle blank tab for the same account.
+                if let Some(idx) = slots
+                    .iter()
+                    .position(|s| !s.in_use && s.account_id == account.id && s.is_blank)
+                {
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseBlank {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                        prev_task_mode: s.task_mode_active,
+                    }
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use && s.account_id == account.id)
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    // Priority 3: Reuse LRU idle tab of the same account by clicking in-page「新对话」!
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleSameAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
+                } else if slots.len() < self.max_tabs {
+                    // Priority 4: Still below max_tabs (<= 3), open a new reusable slot.
+                    PickAction::CreateNewSlot
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use)
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    // Priority 5: At max_tabs cap, reuse LRU idle tab from another account in-place.
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleOtherAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
+                } else {
+                    PickAction::CreateNewSlot
                 }
-                let _ = tokio::time::timeout(rem, notified).await;
-                if let Some(tab) = self.pop_ready_standby(&account.id).await {
-                    return Ok((tab, true));
+            } else {
+                // Returning to a saved_chat_url whose tab was recycled: prefer an idle same-account tab.
+                if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use && s.account_id == account.id)
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleSameAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
+                } else if slots.len() < self.max_tabs {
+                    PickAction::CreateNewSlot
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use)
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleOtherAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
+                } else {
+                    PickAction::CreateNewSlot
+                }
+            }
+        };
+
+        match action {
+            PickAction::ReuseSameSession {
+                slot_id,
+                tab,
+                prev_task_mode,
+            } => {
+                if composer_is_ready(&tab).await {
+                    return Ok(CheckedOutSlot {
+                        slot_id,
+                        tab,
+                        is_new_chat: false,
+                        used_reused_tab: true,
+                        composer_verified: true,
+                        prev_task_mode_active: prev_task_mode,
+                    });
+                }
+                if tab_is_alive(&tab).await {
+                    return Ok(CheckedOutSlot {
+                        slot_id,
+                        tab,
+                        is_new_chat: false,
+                        used_reused_tab: true,
+                        composer_verified: false,
+                        prev_task_mode_active: prev_task_mode,
+                    });
+                }
+                // Dead tab: remove slot and replace with a fresh tab.
+                self.remove_slot(slot_id).await;
+                self.open_new_slot(account, saved_chat_url, deadline).await
+            }
+            PickAction::ReuseBlank {
+                slot_id,
+                tab,
+                prev_task_mode,
+            } => {
+                if composer_is_ready(&tab).await {
+                    return Ok(CheckedOutSlot {
+                        slot_id,
+                        tab,
+                        is_new_chat: true,
+                        used_reused_tab: true,
+                        composer_verified: true,
+                        prev_task_mode_active: prev_task_mode,
+                    });
+                }
+                if tab_is_alive(&tab).await {
+                    return Ok(CheckedOutSlot {
+                        slot_id,
+                        tab,
+                        is_new_chat: true,
+                        used_reused_tab: true,
+                        composer_verified: false,
+                        prev_task_mode_active: prev_task_mode,
+                    });
+                }
+                self.remove_slot(slot_id).await;
+                self.open_new_slot(account, None, deadline).await
+            }
+            PickAction::ReuseIdleSameAccount { slot_id, tab } => {
+                if !tab_is_alive(&tab).await {
+                    self.remove_slot(slot_id).await;
+                    return self.open_new_slot(account, saved_chat_url, deadline).await;
+                }
+                if let Some(url) = saved_chat_url {
+                    debug!("Reusing slot #{slot_id} in-place for saved chat {url}");
+                    if let Err(e) = tab.navigate(url).await {
+                        self.release_slot_idle(slot_id).await;
+                        return Err(e);
+                    }
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    Ok(CheckedOutSlot {
+                        slot_id,
+                        tab,
+                        is_new_chat: false,
+                        used_reused_tab: true,
+                        composer_verified: false,
+                        prev_task_mode_active: false,
+                    })
+                } else {
+                    // Click in-page「临时对话」or「新对话」SPA button instead of creating a new tab!
+                    let prefer_temp = self.temporary_chat_enabled();
+                    debug!("Reusing slot #{slot_id} via in-page New Chat button (temp_chat={prefer_temp})");
+                    match click_new_chat_button(&tab, &account.app_url, prefer_temp, deadline).await {
+                        Ok(composer_ready) => Ok(CheckedOutSlot {
+                            slot_id,
+                            tab,
+                            is_new_chat: true,
+                            used_reused_tab: true,
+                            composer_verified: composer_ready,
+                            prev_task_mode_active: false,
+                        }),
+                        Err(e) => {
+                            self.release_slot_idle(slot_id).await;
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            PickAction::ReuseIdleOtherAccount { slot_id, tab } => {
+                if !tab_is_alive(&tab).await {
+                    self.remove_slot(slot_id).await;
+                    return self.open_new_slot(account, saved_chat_url, deadline).await;
+                }
+                let jitter_ms = random_jitter_ms(TAB_OPEN_JITTER_MIN_MS, TAB_OPEN_JITTER_MAX_MS);
+                sleep_until_or_deadline(Duration::from_millis(jitter_ms), deadline).await?;
+                let target_url = saved_chat_url.unwrap_or(&account.app_url);
+                if let Err(e) = tab.navigate(target_url).await {
+                    self.release_slot_idle(slot_id).await;
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                {
+                    let mut slots = self.tab_slots.lock().await;
+                    if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                        s.account_id = account.id.clone();
+                        s.current_session = None;
+                        s.is_blank = saved_chat_url.is_none();
+                    }
+                }
+                Ok(CheckedOutSlot {
+                    slot_id,
+                    tab,
+                    is_new_chat: saved_chat_url.is_none(),
+                    used_reused_tab: true,
+                    composer_verified: false,
+                    prev_task_mode_active: false,
+                })
+            }
+            PickAction::CreateNewSlot => {
+                self.open_new_slot(account, saved_chat_url, deadline).await
+            }
+        }
+    }
+
+    async fn open_new_slot(
+        &self,
+        account: &AccountTarget,
+        saved_chat_url: Option<&str>,
+        deadline: Instant,
+    ) -> Result<CheckedOutSlot, BridgeError> {
+        // Stagger new tab creation with 1~3s random jitter to avoid anti-bot bursts.
+        let jitter_ms = random_jitter_ms(TAB_OPEN_JITTER_MIN_MS, TAB_OPEN_JITTER_MAX_MS);
+        debug!("Opening new managed tab slot after {jitter_ms}ms jitter");
+        sleep_until_or_deadline(Duration::from_millis(jitter_ms), deadline).await?;
+
+        let target_url = saved_chat_url.unwrap_or(&account.app_url);
+        let tab = self.browser.create_tab(target_url).await?;
+        let slot_id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slots = self.tab_slots.lock().await;
+            slots.push(ManagedTabSlot {
+                id: slot_id,
+                tab: tab.clone(),
+                account_id: account.id.clone(),
+                current_session: None,
+                current_url: Some(target_url.to_string()),
+                in_use: true,
+                is_blank: saved_chat_url.is_none(),
+                task_mode_active: false,
+                last_used: Instant::now(),
+            });
+        }
+        Ok(CheckedOutSlot {
+            slot_id,
+            tab,
+            is_new_chat: saved_chat_url.is_none(),
+            used_reused_tab: false,
+            composer_verified: false,
+            prev_task_mode_active: false,
+        })
+    }
+
+    async fn release_slot_idle(&self, slot_id: usize) {
+        let mut slots = self.tab_slots.lock().await;
+        if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+            s.in_use = false;
+            s.last_used = Instant::now();
+        }
+    }
+
+    async fn remove_slot(&self, slot_id: usize) {
+        let removed = {
+            let mut slots = self.tab_slots.lock().await;
+            if let Some(pos) = slots.iter().position(|s| s.id == slot_id) {
+                Some(slots.remove(pos).tab)
+            } else {
+                None
+            }
+        };
+        if let Some(tab) = removed {
+            tab.close().await;
+        }
+    }
+
+    async fn checkin_tab_slot(
+        &self,
+        slot_id: usize,
+        tab: &CdpTab,
+        account_id: &str,
+        session_key: Option<&str>,
+        exec_res: &Result<TurnResponse, BridgeError>,
+    ) {
+        match exec_res {
+            Ok(resp) => {
+                let mut slots = self.tab_slots.lock().await;
+                if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                    s.in_use = false;
+                    s.account_id = account_id.to_string();
+                    s.current_session = session_key.map(String::from);
+                    s.current_url = Some(resp.chat_url.clone());
+                    s.is_blank = false;
+                    s.task_mode_active = resp.task_mode_active;
+                    s.last_used = Instant::now();
+                }
+            }
+            Err(BridgeError::Blocked { reason, detail }) if reason == "CAPTCHA_REQUIRED" => {
+                self.activate_captcha_cooldown(detail).await;
+                let mut slots = self.tab_slots.lock().await;
+                if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                    s.in_use = false;
+                    s.current_session = None;
+                    s.is_blank = false;
+                    s.last_used = Instant::now();
+                }
+            }
+            Err(_) => {
+                // Keep the tab in the pool if still alive so we don't churn tabs; close only if dead.
+                if tab_is_alive(tab).await {
+                    let mut slots = self.tab_slots.lock().await;
+                    if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                        s.in_use = false;
+                        s.current_session = None;
+                        s.is_blank = false;
+                        s.last_used = Instant::now();
+                    }
+                } else {
+                    self.remove_slot(slot_id).await;
                 }
             }
         }
-
-        let fresh = self.browser.create_tab(&account.app_url).await?;
-        if is_active {
-            self.spawn_standby_replenish();
-        }
-        Ok((fresh, false))
     }
 
     pub async fn open_browser_window(&self) -> Result<String, BridgeError> {
@@ -481,21 +952,13 @@ impl WebPool {
     }
 
     pub async fn stats(&self) -> PoolStats {
-        let (pinned_sessions, idle_tabs) = {
-            let map = self.sessions.lock().await;
-            let pinned = map.len();
-            let mut warm = 0usize;
-            for entry in map.values() {
-                if let Ok(guard) = entry.try_lock() {
-                    if guard.tab.is_some() {
-                        warm += 1;
-                    }
-                }
-            }
-            (pinned, warm)
+        let pinned_sessions = self.sessions.lock().await.len();
+        let (idle_tabs, standby_tabs) = {
+            let slots = self.tab_slots.lock().await;
+            let total_warm = slots.len();
+            let blank_idle = slots.iter().filter(|s| !s.in_use && s.is_blank).count();
+            (total_warm, blank_idle)
         };
-
-        let standby_tabs = self.standby_tabs.lock().await.len();
 
         let cooldown_remaining_ms = {
             let guard = self.cooldown_until.lock().await;
@@ -535,7 +998,7 @@ impl WebPool {
             cdp_host_browser: host.browser_version,
             cdp_host_pid: host.pid,
             headless: host.headless,
-            max_concurrency: self.config.max_concurrency.max(1),
+            max_concurrency: self.max_concurrency_capped,
             active_slots: self.active_slots.load(Ordering::Relaxed),
             queued: self.queued_requests.load(Ordering::Relaxed),
             idle_tabs,
@@ -553,13 +1016,16 @@ impl WebPool {
             auto_approved_total: self.permissions.auto_approved_total.load(Ordering::Relaxed),
             auto_skipped_total: self.permissions.auto_skipped_total.load(Ordering::Relaxed),
             pending_permissions,
-            default_thinking_level: self.config.default_thinking_level.clone(),
+            default_thinking_level: self.default_thinking_level(),
             active_account_id: active.id,
             active_account_display: active.display_name,
             account_count: snapshots.len(),
             ready_accounts,
             auto_relay: self.accounts.auto_relay_enabled(),
             relay_count: self.accounts.relay_count(),
+            temporary_chat: self.temporary_chat_enabled(),
+            stall_timeout_secs: self.config.stall_timeout_secs,
+            stall_recoveries: self.stall_recoveries.load(Ordering::Relaxed),
         }
     }
 
@@ -751,7 +1217,6 @@ impl WebPool {
                             relayed_from = Some(account.display_name.clone());
                         }
                         self.drain_standby_tabs().await;
-                        self.spawn_standby_replenish();
                         warn!(
                             "Account '{}' hit quota limit before streaming started; automatically relaying to next account",
                             account.display_name
@@ -774,7 +1239,6 @@ impl WebPool {
                             relayed_from = Some(account.display_name.clone());
                         }
                         self.drain_standby_tabs().await;
-                        self.spawn_standby_replenish();
                         warn!(
                             "Account '{}' requires login; automatically relaying to next account",
                             account.display_name
@@ -802,59 +1266,48 @@ impl WebPool {
         delta_tx: Option<&mpsc::UnboundedSender<String>>,
         emitted_any: &mut bool,
     ) -> Result<TurnResponse, BridgeError> {
-        // Layer 3: Obtain a warm session tab, pop a pre-warmed blank standby tab, or create one.
+        // Layer 3: Checkout a reusable tab slot (max 3 tabs total), preferring in-page「新对话」SPA click.
         let task_mode = req.task_mode.unwrap_or(self.config.default_task_mode);
-        let (tab, is_new_chat, ephemeral, used_standby_tab, composer_verified) =
-            if let Some(b) = binding.as_deref_mut() {
-                // If this session was previously pinned to a different account (e.g. A -> B relay),
-                // detach the old tab & chat URL so Account B starts cleanly with `req.full_prompt`.
-                if b.account_id.as_deref() != Some(account.id.as_str()) {
-                    if let Some(old_tab) = b.tab.take() {
-                        old_tab.close().await;
-                    }
-                    b.chat_url = None;
-                    b.task_mode_active = false;
-                    b.account_id = Some(account.id.clone());
-                }
+        let saved_chat_url: Option<String> = if let Some(b) = binding.as_deref_mut() {
+            // If this session was previously pinned to a different account (e.g. A -> B relay),
+            // detach the old chat URL so Account B starts cleanly with `req.full_prompt`.
+            if b.account_id.as_deref() != Some(account.id.as_str()) {
+                b.chat_url = None;
+                b.slot_id = None;
+                b.task_mode_active = false;
+                b.account_id = Some(account.id.clone());
+            }
+            b.chat_url.clone()
+        } else {
+            None
+        };
 
-                if let Some(existing) = b.tab.clone() {
-                    if composer_is_ready(&existing).await {
-                        (existing, false, false, false, true)
-                    } else if tab_is_alive(&existing).await {
-                        (existing, false, false, false, false)
-                    } else {
-                        b.tab = None;
-                        if let Some(saved_url) = b.chat_url.as_deref() {
-                            let fresh = self.browser.create_tab(saved_url).await?;
-                            b.tab = Some(fresh.clone());
-                            (fresh, false, false, false, false)
-                        } else {
-                            let (fresh, from_standby) =
-                                self.acquire_blank_tab(account, deadline).await?;
-                            b.tab = Some(fresh.clone());
-                            (fresh, true, false, from_standby, from_standby)
-                        }
-                    }
-                } else if let Some(saved_url) = b.chat_url.as_deref() {
-                    let fresh = self.browser.create_tab(saved_url).await?;
-                    b.tab = Some(fresh.clone());
-                    (fresh, false, false, false, false)
-                } else {
-                    let (fresh, from_standby) = self.acquire_blank_tab(account, deadline).await?;
-                    b.tab = Some(fresh.clone());
-                    (fresh, true, false, from_standby, from_standby)
-                }
-            } else {
-                let (fresh, from_standby) = self.acquire_blank_tab(account, deadline).await?;
-                (fresh, true, true, from_standby, from_standby)
-            };
-
-        let prev_task_mode_active = binding.as_deref().map(|b| b.task_mode_active).unwrap_or(false);
+        let checked = self
+            .checkout_tab_slot(
+                account,
+                req.session_key.as_deref(),
+                saved_chat_url.as_deref(),
+                deadline,
+            )
+            .await?;
+        let slot_id = checked.slot_id;
+        let tab = checked.tab;
+        let is_new_chat = checked.is_new_chat;
+        let used_standby_tab = checked.used_reused_tab;
+        let composer_verified = checked.composer_verified;
+        let prev_task_mode_active = binding
+            .as_deref()
+            .map(|b| b.task_mode_active)
+            .unwrap_or(checked.prev_task_mode_active);
         let host = self.browser.host_info();
 
         let exec_res = async {
             if !composer_verified {
                 wait_for_composer(&tab, deadline).await?;
+            }
+
+            if is_new_chat && self.temporary_chat_enabled() {
+                let _ = ensure_temporary_chat(&tab, deadline).await;
             }
 
             let task_mode_active = if is_new_chat {
@@ -897,13 +1350,13 @@ impl WebPool {
                 false
             };
 
-            let effective_thinking = req
-                .thinking_level
-                .as_deref()
-                .or(self.config.default_thinking_level.as_deref());
-            if req.model != "gemini-web-auto" || effective_thinking.is_some() {
-                let _ = select_model_and_thinking(&tab, &req.model, effective_thinking).await;
+            let default_thinking = self.default_thinking_level();
+            let effective_thinking = normalize_thinking_level(req.thinking_level.as_deref())
+                .or(default_thinking);
+            if req.model != "gemini-web-auto" {
+                let _ = select_model_and_thinking(&tab, &req.model, None).await;
             }
+            let _ = apply_thinking_protocol_override(&tab, effective_thinking.as_deref()).await;
 
             let (prompt_to_send, used_incremental) = if !is_new_chat {
                 if let Some(delta) = req.delta_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -915,11 +1368,7 @@ impl WebPool {
                 (req.full_prompt.as_str(), false)
             };
 
-            let prev_reply_count = if is_new_chat && used_standby_tab {
-                0
-            } else {
-                count_model_responses(&tab).await.unwrap_or(0)
-            };
+            let prev_reply_count = count_model_responses(&tab).await.unwrap_or(0);
 
             // Layer 4b: Pacing stagger so concurrent tabs don't hit Send on the exact same millisecond.
             self.wait_for_pacing(deadline).await?;
@@ -971,9 +1420,16 @@ impl WebPool {
         }
         .await;
 
-        if ephemeral {
-            tab.close().await;
-        } else if let Some(b) = binding {
+        self.checkin_tab_slot(
+            slot_id,
+            &tab,
+            &account.id,
+            req.session_key.as_deref(),
+            &exec_res,
+        )
+        .await;
+
+        if let Some(b) = binding {
             b.last_used = Instant::now();
             match &exec_res {
                 Ok(resp) => {
@@ -981,14 +1437,12 @@ impl WebPool {
                         b.chat_url = Some(resp.chat_url.clone());
                     }
                     b.account_id = Some(account.id.clone());
+                    b.slot_id = Some(slot_id);
                     b.task_mode_active = resp.task_mode_active;
                     b.turn_count += 1;
                 }
                 Err(_) => {
-                    // Close unhealthy tab so next turn recreates cleanly.
-                    if let Some(bad_tab) = b.tab.take() {
-                        bad_tab.close().await;
-                    }
+                    b.slot_id = None;
                 }
             }
         }
@@ -997,7 +1451,7 @@ impl WebPool {
     }
 
     /// Actively probe a specific account's signed-in identity, subscription tier, active limit banners,
-    /// and model picker availability directly from Gemini Web DOM.
+    /// and model picker availability directly from Gemini Web DOM without flashing a popup window/tab.
     pub async fn probe_account_quota(
         &self,
         account_id: &str,
@@ -1007,9 +1461,188 @@ impl WebPool {
             .get_target(account_id)
             .ok_or_else(|| BridgeError::Other(anyhow::anyhow!("Account not found: {account_id}")))?;
 
-        let tab = self.browser.create_tab(&target.app_url).await?;
+        enum ProbeLease {
+            SameAccountSlot { slot_id: usize, tab: CdpTab },
+            BorrowedSlot {
+                slot_id: usize,
+                tab: CdpTab,
+                restore_url: Option<String>,
+                keep_for_target: bool,
+            },
+            ExistingTarget { tab: CdpTab },
+            FreshBackgroundTab { tab: CdpTab },
+        }
+
+        // 1. Prefer an already-warm idle slot for the exact same account (0ms tab open, 0 visual flash).
+        let mut lease: Option<ProbeLease> = {
+            let mut slots = self.tab_slots.lock().await;
+            if let Some(s) = slots
+                .iter_mut()
+                .find(|s| !s.in_use && s.account_id == target.id)
+            {
+                s.in_use = true;
+                s.last_used = Instant::now();
+                Some(ProbeLease::SameAccountSlot {
+                    slot_id: s.id,
+                    tab: s.tab.clone(),
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(ProbeLease::SameAccountSlot { slot_id, ref tab }) = lease {
+            if !tab_is_alive(tab).await {
+                self.remove_slot(slot_id).await;
+                lease = None;
+            }
+        }
+
+        // 2. Otherwise check if an unmanaged Gemini page target for this authuser is already open.
+        if lease.is_none() {
+            let busy_ids: std::collections::HashSet<String> = {
+                let slots = self.tab_slots.lock().await;
+                slots
+                    .iter()
+                    .filter(|s| s.in_use)
+                    .map(|s| s.tab.target_id.clone())
+                    .collect()
+            };
+            if let Ok(targets) = self.browser.list_targets().await {
+                for item in targets {
+                    if item.target_type != "page"
+                        || !item.url.contains("gemini.google.com")
+                        || item.url.contains("/sorry/")
+                        || busy_ids.contains(&item.id)
+                    {
+                        continue;
+                    }
+                    let item_slot =
+                        crate::web::accounts::extract_authuser_from_url(&item.url).unwrap_or(0);
+                    if item_slot == target.authuser {
+                        if let Ok(tab) = self.browser.attach_tab(&item.id).await {
+                            lease = Some(ProbeLease::ExistingTarget { tab });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. On single-window Gemini.exe desktop (where createTarget pops a visible OS window)
+        //    or when the pool is already at max_tabs, borrow an idle slot in-place.
+        let is_gemini_desktop = self.browser.host_info().kind.is_gemini_desktop();
+        if lease.is_none() {
+            let borrowed = {
+                let mut slots = self.tab_slots.lock().await;
+                let should_borrow = is_gemini_desktop || slots.len() >= self.max_tabs;
+                if should_borrow {
+                    if let Some(s) = slots.iter_mut().find(|s| !s.in_use) {
+                        s.in_use = true;
+                        s.last_used = Instant::now();
+                        let keep_for_target = s.current_session.is_none();
+                        let restore_url = if keep_for_target {
+                            None
+                        } else {
+                            s.current_url.clone()
+                        };
+                        Some((s.id, s.tab.clone(), restore_url, keep_for_target))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((slot_id, tab, restore_url, keep_for_target)) = borrowed {
+                if tab_is_alive(&tab).await && tab.navigate(&target.app_url).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    lease = Some(ProbeLease::BorrowedSlot {
+                        slot_id,
+                        tab,
+                        restore_url,
+                        keep_for_target,
+                    });
+                } else {
+                    self.remove_slot(slot_id).await;
+                }
+            }
+        }
+
+        // 4. Fallback: open a background tab and park it into tab_slots afterwards instead of flashing.
+        let lease = match lease {
+            Some(l) => l,
+            None => {
+                let tab = self.browser.create_tab(&target.app_url).await?;
+                ProbeLease::FreshBackgroundTab { tab }
+            }
+        };
+
+        let tab = match &lease {
+            ProbeLease::SameAccountSlot { tab, .. }
+            | ProbeLease::BorrowedSlot { tab, .. }
+            | ProbeLease::ExistingTarget { tab }
+            | ProbeLease::FreshBackgroundTab { tab } => tab,
+        };
+
         let deadline = Instant::now() + Duration::from_secs(20);
-        let composer_res = wait_for_composer(&tab, deadline).await;
+        let composer_res = if composer_is_ready(tab).await {
+            Ok(())
+        } else {
+            wait_for_composer(tab, deadline).await
+        };
+
+        let rel_target_id = target.id.clone();
+        let rel_target_url = target.app_url.clone();
+        let release_lease = |lease: ProbeLease, healthy_for_pool: bool| async move {
+            match lease {
+                ProbeLease::SameAccountSlot { slot_id, .. } => {
+                    self.release_slot_idle(slot_id).await;
+                }
+                ProbeLease::BorrowedSlot {
+                    slot_id,
+                    tab,
+                    restore_url,
+                    keep_for_target,
+                } => {
+                    if let Some(url) = restore_url {
+                        let _ = tab.navigate(&url).await;
+                    } else if keep_for_target && healthy_for_pool {
+                        let mut slots = self.tab_slots.lock().await;
+                        if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                            s.account_id = rel_target_id;
+                            s.current_url = Some(rel_target_url);
+                            s.is_blank = true;
+                        }
+                    }
+                    self.release_slot_idle(slot_id).await;
+                }
+                ProbeLease::ExistingTarget { .. } => {
+                    // Leave already-open browser tab untouched so nothing flashes or closes.
+                }
+                ProbeLease::FreshBackgroundTab { tab } => {
+                    if healthy_for_pool {
+                        let mut slots = self.tab_slots.lock().await;
+                        if slots.len() < self.max_tabs {
+                            let id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
+                            slots.push(ManagedTabSlot {
+                                id,
+                                tab,
+                                account_id: rel_target_id,
+                                current_session: None,
+                                current_url: Some(rel_target_url),
+                                in_use: false,
+                                is_blank: true,
+                                task_mode_active: false,
+                                last_used: Instant::now(),
+                            });
+                            return;
+                        }
+                    }
+                    tab.close().await;
+                }
+            }
+        };
 
         let report = match composer_res {
             Err(BridgeError::LoginRequired(reason)) => AccountQuotaReport {
@@ -1017,6 +1650,7 @@ impl WebPool {
                 authuser: target.authuser,
                 email: None,
                 plan_tier: None,
+                active_model: None,
                 logged_in: false,
                 models: Vec::new(),
                 banners: vec![reason],
@@ -1024,11 +1658,11 @@ impl WebPool {
                 checked_at: now_unix_ts(),
             },
             Err(e) => {
-                tab.close().await;
+                release_lease(lease, false).await;
                 return Err(e);
             }
             Ok(()) => {
-                let raw = probe_tab_quota_dom(&tab).await.unwrap_or(Value::Null);
+                let raw = probe_tab_quota_dom(tab).await.unwrap_or(Value::Null);
                 let email = raw
                     .get("email")
                     .and_then(|v| v.as_str())
@@ -1037,6 +1671,12 @@ impl WebPool {
                     .map(String::from);
                 let plan_tier = raw
                     .get("planTier")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let active_model = raw
+                    .get("activeModel")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1129,6 +1769,7 @@ impl WebPool {
                     authuser: target.authuser,
                     email,
                     plan_tier,
+                    active_model,
                     logged_in: true,
                     models,
                     banners,
@@ -1138,7 +1779,8 @@ impl WebPool {
             }
         };
 
-        tab.close().await;
+        let healthy = report.logged_in;
+        release_lease(lease, healthy).await;
         self.accounts.update_quota_report(&target.id, report.clone());
         Ok(report)
     }
@@ -1166,6 +1808,7 @@ impl WebPool {
                         authuser,
                         email: None,
                         plan_tier: None,
+                        active_model: None,
                         logged_in: false,
                         models: Vec::new(),
                         banners: vec![e.to_string()],
@@ -1178,20 +1821,55 @@ impl WebPool {
         reports
     }
 
-    /// Scan Chrome profile slots `/u/0/app` .. `/u/{max_slots-1}/app` to automatically discover
-    /// distinct signed-in Google accounts and register them into `AccountManager`.
+    /// Scan Chrome profile slots `/u/0/app` .. `/u/{max_slots-1}/app` using a single reusable
+    /// background tab (or idle slot) to avoid multi-window flashing.
     pub async fn discover_signed_in_accounts(&self, max_slots: u32) -> Vec<AccountSnapshot> {
         let mut seen_emails: std::collections::HashSet<String> = std::collections::HashSet::new();
         let slots = max_slots.clamp(1, 6);
 
+        // Borrow an idle unpinned slot if available, else open a single background tab once.
+        let borrowed_slot = {
+            let mut tab_slots = self.tab_slots.lock().await;
+            if let Some(s) = tab_slots
+                .iter_mut()
+                .find(|s| !s.in_use && s.current_session.is_none())
+            {
+                s.in_use = true;
+                s.last_used = Instant::now();
+                Some((s.id, s.tab.clone(), s.current_url.clone()))
+            } else {
+                None
+            }
+        };
+
+        let (probe_tab, restore_slot) = if let Some((sid, tab, orig_url)) = borrowed_slot {
+            if tab_is_alive(&tab).await {
+                (tab, Some((sid, orig_url)))
+            } else {
+                self.remove_slot(sid).await;
+                let Ok(fresh) = self.browser.create_tab("https://gemini.google.com/u/0/app").await else {
+                    return self.accounts.list_snapshots();
+                };
+                (fresh, None)
+            }
+        } else {
+            let Ok(fresh) = self.browser.create_tab("https://gemini.google.com/u/0/app").await else {
+                return self.accounts.list_snapshots();
+            };
+            (fresh, None)
+        };
+
         for slot in 0..slots {
             let url = format!("https://gemini.google.com/u/{slot}/app");
-            let Ok(tab) = self.browser.create_tab(&url).await else {
-                continue;
-            };
+            if slot > 0 || restore_slot.is_some() {
+                if probe_tab.navigate(&url).await.is_err() {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(320)).await;
+            }
             let deadline = Instant::now() + Duration::from_secs(12);
-            if wait_for_composer(&tab, deadline).await.is_ok() {
-                let raw = probe_tab_identity_dom(&tab).await.unwrap_or(Value::Null);
+            if wait_for_composer(&probe_tab, deadline).await.is_ok() {
+                let raw = probe_tab_identity_dom(&probe_tab).await.unwrap_or(Value::Null);
                 let email = raw
                     .get("email")
                     .and_then(|v| v.as_str())
@@ -1205,7 +1883,7 @@ impl WebPool {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
-                let final_url = get_current_url(&tab).await.unwrap_or_default();
+                let final_url = get_current_url(&probe_tab).await.unwrap_or_default();
                 let effective_slot = crate::web::accounts::extract_authuser_from_url(&final_url)
                     .unwrap_or(slot);
 
@@ -1235,7 +1913,14 @@ impl WebPool {
                     }
                 }
             }
-            tab.close().await;
+        }
+
+        if let Some((sid, orig_url)) = restore_slot {
+            let back_url = orig_url.unwrap_or_else(|| self.accounts.active_target().app_url);
+            let _ = probe_tab.navigate(&back_url).await;
+            self.release_slot_idle(sid).await;
+        } else {
+            probe_tab.close().await;
         }
 
         self.accounts.list_snapshots()
@@ -1262,7 +1947,8 @@ impl WebPool {
         if self.config.min_interval_ms == 0 {
             return Ok(());
         }
-        let min_gap = Duration::from_millis(self.config.min_interval_ms);
+        let jitter = random_jitter_ms(200, 700);
+        let min_gap = Duration::from_millis(self.config.min_interval_ms + jitter);
         let mut guard = self.last_send_at.lock().await;
         if let Some(prev) = *guard {
             let elapsed = prev.elapsed();
@@ -1281,33 +1967,68 @@ impl WebPool {
     }
 
     async fn evict_excess_idle_tabs(&self) {
-        let max_idle = self.config.max_idle_tabs;
-        let entries: Vec<(String, Arc<Mutex<SessionBinding>>)> = {
-            let map = self.sessions.lock().await;
-            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        let to_close: Vec<CdpTab> = {
+            let mut slots = self.tab_slots.lock().await;
+            if slots.len() <= self.max_tabs {
+                return;
+            }
+            let mut idle_indices: Vec<(usize, Instant)> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.in_use)
+                .map(|(i, s)| (i, s.last_used))
+                .collect();
+            idle_indices.sort_by_key(|(_, ts)| *ts);
+            let excess = slots.len().saturating_sub(self.max_tabs);
+            let mut remove_idx: Vec<usize> = idle_indices
+                .into_iter()
+                .take(excess)
+                .map(|(i, _)| i)
+                .collect();
+            remove_idx.sort_unstable_by(|a, b| b.cmp(a));
+            let mut closing = Vec::with_capacity(remove_idx.len());
+            for idx in remove_idx {
+                let s = slots.remove(idx);
+                debug!(
+                    "LRU evicting excess idle tab slot #{} ({})",
+                    s.id, s.tab.target_id
+                );
+                closing.push(s.tab);
+            }
+            closing
         };
+        for tab in to_close {
+            tab.close().await;
+        }
+    }
 
-        let mut warm_candidates: Vec<(Instant, Arc<Mutex<SessionBinding>>)> = Vec::new();
-        for (_, arc) in entries {
+    async fn prune_stale_sessions(&self) {
+        let ttl = Duration::from_secs(SESSION_IDLE_TTL_SECS);
+        let mut map = self.sessions.lock().await;
+        let mut removable: Vec<(String, Instant)> = Vec::new();
+        for (k, arc) in map.iter() {
             if let Ok(guard) = arc.try_lock() {
-                if guard.tab.is_some() {
-                    warm_candidates.push((guard.last_used, Arc::clone(&arc)));
-                }
+                removable.push((k.clone(), guard.last_used));
             }
         }
-
-        if warm_candidates.len() <= max_idle {
-            return;
+        let mut expired = Vec::new();
+        for (k, ts) in &removable {
+            if ts.elapsed() > ttl {
+                expired.push(k.clone());
+            }
         }
-
-        warm_candidates.sort_by_key(|(ts, _)| *ts);
-        let to_evict = warm_candidates.len() - max_idle;
-        for (_, arc) in warm_candidates.into_iter().take(to_evict) {
-            if let Ok(mut guard) = arc.try_lock() {
-                if let Some(tab) = guard.tab.take() {
-                    debug!("LRU evicting idle tab {}", tab.target_id);
-                    tab.close().await;
-                }
+        for k in expired {
+            map.remove(&k);
+        }
+        if map.len() > MAX_TRACKED_SESSIONS {
+            let mut remaining: Vec<(String, Instant)> = removable
+                .into_iter()
+                .filter(|(k, _)| map.contains_key(k))
+                .collect();
+            remaining.sort_by_key(|(_, ts)| *ts);
+            let excess = map.len().saturating_sub(MAX_TRACKED_SESSIONS);
+            for (k, _) in remaining.into_iter().take(excess) {
+                map.remove(&k);
             }
         }
     }
@@ -1318,16 +2039,24 @@ impl WebPool {
             let map = self.sessions.lock().await;
             map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
         };
+        let active_session_keys: std::collections::HashSet<String> = {
+            let slots = self.tab_slots.lock().await;
+            slots
+                .iter()
+                .filter_map(|s| s.current_session.clone())
+                .collect()
+        };
 
         let mut snapshots = Vec::with_capacity(entries.len());
         for (key, arc) in entries {
+            let has_warm = active_session_keys.contains(&key);
             match arc.try_lock() {
                 Ok(guard) => {
                     snapshots.push(SessionSnapshot {
                         session_key: key,
                         account_id: guard.account_id.clone(),
                         chat_url: guard.chat_url.clone(),
-                        has_warm_tab: guard.tab.is_some(),
+                        has_warm_tab: has_warm,
                         task_mode_active: guard.task_mode_active,
                         turn_count: guard.turn_count,
                         idle_secs: guard.last_used.elapsed().as_secs(),
@@ -1352,40 +2081,44 @@ impl WebPool {
         snapshots
     }
 
-    /// Close a warm tab (if any) and remove a pinned session by key.
+    /// Remove a pinned session by key (keeping reusable browser tab slots alive for SPA reuse).
     pub async fn close_session(&self, key: &str) -> bool {
         let removed = {
             let mut map = self.sessions.lock().await;
-            map.remove(key)
+            map.remove(key).is_some()
         };
-        if let Some(arc) = removed {
-            if let Ok(mut guard) = arc.try_lock() {
-                if let Some(tab) = guard.tab.take() {
-                    tab.close().await;
+        if removed {
+            let mut slots = self.tab_slots.lock().await;
+            for s in slots.iter_mut() {
+                if s.current_session.as_deref() == Some(key) {
+                    s.current_session = None;
                 }
             }
-            true
-        } else {
-            false
         }
+        removed
     }
 
-    /// Close all currently idle warm session tabs while keeping pinned chat URLs & standby pool intact.
+    /// Close all currently idle managed tabs while keeping pinned session chat URLs intact.
     pub async fn clear_idle_tabs(&self) -> usize {
-        let entries: Vec<Arc<Mutex<SessionBinding>>> = {
-            let map = self.sessions.lock().await;
-            map.values().cloned().collect()
-        };
-        let mut closed = 0usize;
-        for arc in entries {
-            if let Ok(mut guard) = arc.try_lock() {
-                if let Some(tab) = guard.tab.take() {
-                    tab.close().await;
-                    closed += 1;
+        let to_close: Vec<CdpTab> = {
+            let mut slots = self.tab_slots.lock().await;
+            let mut kept = Vec::with_capacity(slots.len());
+            let mut closing = Vec::new();
+            for slot in slots.drain(..) {
+                if slot.in_use {
+                    kept.push(slot);
+                } else {
+                    closing.push(slot.tab);
                 }
             }
+            *slots = kept;
+            closing
+        };
+        let count = to_close.len();
+        for tab in to_close {
+            tab.close().await;
         }
-        closed
+        count
     }
 }
 
@@ -1499,42 +2232,382 @@ async fn get_current_url(tab: &CdpTab) -> Result<String, BridgeError> {
     Ok(val.as_str().unwrap_or_default().to_string())
 }
 
-async fn wait_for_composer(tab: &CdpTab, deadline: Instant) -> Result<(), BridgeError> {
-    let probe_script = r#"(() => {
-        const sel = [
-            'div.ql-editor[contenteditable="true"]',
-            'rich-textarea [contenteditable="true"]',
-            '[role="textbox"][contenteditable="true"]',
-            'textarea'
-        ];
-        for (const s of sel) {
-            const el = document.querySelector(s);
-            if (el && el.offsetParent !== null) {
-                return { ready: true, loginRequired: false, reason: '' };
-            }
+fn random_jitter_ms(min_ms: u64, max_ms: u64) -> u64 {
+    if max_ms <= min_ms {
+        return min_ms;
+    }
+    let bytes = Uuid::new_v4().into_bytes();
+    let raw = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    min_ms + (raw % (max_ms - min_ms + 1))
+}
+
+async fn sleep_until_or_deadline(dur: Duration, deadline: Instant) -> Result<(), BridgeError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(BridgeError::Timeout(
+            "Operation timed out before jitter completed".into(),
+        ));
+    }
+    if dur >= remaining {
+        return Err(BridgeError::Timeout(
+            "Operation timed out during anti-bot jitter".into(),
+        ));
+    }
+    tokio::time::sleep(dur).await;
+    Ok(())
+}
+
+fn is_sorry_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("google.com/sorry") || lower.contains("/sorry/index")
+}
+
+const TAB_HEALTH_PROBE_JS: &str = r#"(() => {
+    const href = window.location.href || '';
+    const host = window.location.hostname || '';
+    const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 800);
+    if (
+        href.includes('/sorry/')
+        || href.includes('google.com/sorry')
+        || !!document.querySelector('iframe[src*="recaptcha"], #captcha-form, .g-recaptcha')
+        || bodyText.includes('计算机网络中存在异常流量')
+        || bodyText.toLowerCase().includes('unusual traffic from your computer network')
+    ) {
+        return {
+            ready: false,
+            captcha: true,
+            loginRequired: false,
+            reason: 'Google 触发人机验证 (' + href.slice(0, 96) + ')，已自动进入冷却，请点击「打开浏览器」完成一次验证。'
+        };
+    }
+    const sel = [
+        'div.ql-editor[contenteditable="true"]',
+        'rich-textarea [contenteditable="true"]',
+        '[role="textbox"][contenteditable="true"]',
+        'textarea'
+    ];
+    for (const s of sel) {
+        const el = document.querySelector(s);
+        if (el && el.offsetParent !== null) {
+            return { ready: true, captcha: false, loginRequired: false, reason: '' };
         }
-        const host = window.location.hostname || '';
-        const href = window.location.href || '';
-        if (host.includes('accounts.google.com') || href.includes('/ServiceLogin') || href.includes('/signin')) {
+    }
+    if (host.includes('accounts.google.com') || href.includes('/ServiceLogin') || href.includes('/signin')) {
+        return {
+            ready: false,
+            captcha: false,
+            loginRequired: true,
+            reason: 'Redirected to Google Sign-In (' + host + '). Click「打开浏览器」to sign in.'
+        };
+    }
+    if (document.readyState === 'complete') {
+        const signInLink = document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[aria-label*="Sign in"], a[aria-label*="登录"], a[aria-label*="登入"]');
+        if (signInLink && signInLink.offsetParent !== null) {
             return {
                 ready: false,
+                captcha: false,
                 loginRequired: true,
-                reason: 'Redirected to Google Sign-In (' + host + '). Click「打开浏览器」to sign in.'
+                reason: 'Gemini Web is signed out. Click「打开浏览器」to log into your Google account.'
             };
         }
-        if (document.readyState === 'complete') {
-            const signInLink = document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[aria-label*="Sign in"], a[aria-label*="登录"], a[aria-label*="登入"]');
-            if (signInLink && signInLink.offsetParent !== null) {
-                return {
-                    ready: false,
-                    loginRequired: true,
-                    reason: 'Gemini Web is signed out. Click「打开浏览器」to log into your Google account.'
-                };
+    }
+    return { ready: false, captcha: false, loginRequired: false, reason: '' };
+})()"#;
+
+async fn inspect_tab_health(tab: &CdpTab) -> TabHealth {
+    match tab.eval_json(TAB_HEALTH_PROBE_JS).await {
+        Ok(val) => {
+            if val.get("captcha").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let reason = val
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Google reCAPTCHA / sorry page detected")
+                    .to_string();
+                TabHealth::Captcha(reason)
+            } else if val
+                .get("loginRequired")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let reason = val
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Google account login required")
+                    .to_string();
+                TabHealth::LoginRequired(reason)
+            } else {
+                TabHealth::Healthy
             }
         }
-        return { ready: false, loginRequired: false, reason: '' };
+        Err(_) => TabHealth::Dead,
+    }
+}
+
+const TEMP_CHAT_ACTIVE_JS: &str = r#"(() => {
+    const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const btnSelectors = [
+        '[data-test-id="temp-chat-button"] button',
+        '[data-test-id="temp-chat-button"] a',
+        '[data-test-id="temp-chat-button"]',
+        'button.temp-chat-button',
+        'button[data-test-id*="temporary"]',
+        'button[aria-label*="Temporary chat"]',
+        'button[aria-label*="临时对话"]',
+        'button[aria-label*="临时聊天"]',
+        'button[aria-label*="臨時對話"]'
+    ];
+    for (const s of btnSelectors) {
+        const el = document.querySelector(s);
+        if (isVisible(el)) {
+            if (
+                el.getAttribute('aria-pressed') === 'true'
+                || el.getAttribute('aria-selected') === 'true'
+                || el.classList.contains('active')
+                || el.classList.contains('selected')
+            ) {
+                return true;
+            }
+        }
+    }
+    const main = document.querySelector('main, chat-window, .chat-container') || document.body;
+    const text = (main && main.innerText ? main.innerText : '').slice(0, 1200);
+    const lower = text.toLowerCase();
+    return (
+        text.includes('临时对话')
+        || text.includes('臨時對話')
+        || text.includes('不会显示在近期活动中')
+        || text.includes('不會顯示在近期活動中')
+        || lower.includes('temporary chat')
+        || lower.includes("won't appear in recent")
+    );
+})()"#;
+
+async fn is_temporary_chat_active(tab: &CdpTab) -> bool {
+    tab.eval_json(TEMP_CHAT_ACTIVE_JS)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+const CLICK_TEMP_CHAT_JS: &str = r#"(() => {
+    const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const clickTarget = (el) => {
+        const rect = el.getBoundingClientRect();
+        el.click();
+        return { clicked: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, w: rect.width, h: rect.height };
+    };
+
+    const directSelectors = [
+        '[data-test-id="temp-chat-button"] button',
+        '[data-test-id="temp-chat-button"] a',
+        '[data-test-id="temp-chat-button"]',
+        'button.temp-chat-button',
+        'a.temp-chat-button',
+        'button[data-test-id*="temporary"]',
+        'a[data-test-id*="temporary"]'
+    ];
+    for (const s of directSelectors) {
+        const el = document.querySelector(s);
+        if (isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
+            return clickTarget(el);
+        }
+    }
+
+    const keywords = ['temporary chat', 'temp chat', '临时对话', '临时聊天', '臨時對話', '臨時聊天', '无痕对话', '無痕對話'];
+    const candidates = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+    for (const el of candidates) {
+        if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const aria = (el.getAttribute('aria-label') || el.getAttribute('mattooltip') || el.getAttribute('title') || '').trim().toLowerCase();
+        if (aria && keywords.some(k => aria.includes(k))) {
+            return clickTarget(el);
+        }
+        const icon = el.querySelector('mat-icon[fonticon="chat_dashed"], mat-icon[data-mat-icon-name="chat_dashed"], mat-icon[fonticon="temp_chat"], mat-icon[data-mat-icon-name="temp_chat"]');
+        if (icon) {
+            return clickTarget(el);
+        }
+        const txt = (el.innerText || '').trim().toLowerCase();
+        if (txt && keywords.some(k => txt === k || txt.includes(k))) {
+            return clickTarget(el);
+        }
+    }
+    return { clicked: false };
+})()"#;
+
+const EXPAND_SIDEBAR_IF_COLLAPSED_JS: &str = r#"(() => {
+    const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+    const btn = document.querySelector(
+        'button[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu"], button[aria-label*="主菜单"], button[aria-label*="主選單"], button[aria-label*="Expand menu"], button[aria-label*="展开菜单"]'
+    );
+    if (isVisible(btn) && btn.getAttribute('aria-expanded') === 'false') {
+        btn.click();
+        return true;
+    }
+    return false;
+})()"#;
+
+/// Attempt to switch the current tab into Gemini Web's Temporary Chat (临时对话) mode
+/// so automated conversations do not clutter sidebar Recent history.
+/// Returns `true` if Temporary Chat is active (and composer is ready with 0 replies).
+async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
+    if count_model_responses(tab).await.unwrap_or(1) == 0 && is_temporary_chat_active(tab).await {
+        return true;
+    }
+
+    let mut res = tab.eval_json(CLICK_TEMP_CHAT_JS).await.unwrap_or(Value::Null);
+    if !res.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // Sidebar might be collapsed; try expanding it once and retry.
+        if tab
+            .eval_json(EXPAND_SIDEBAR_IF_COLLAPSED_JS)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            res = tab.eval_json(CLICK_TEMP_CHAT_JS).await.unwrap_or(Value::Null);
+        }
+    }
+
+    if !res.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+
+    let wait_until = (Instant::now() + Duration::from_secs(3)).min(deadline);
+    let mut tried_cdp_click = false;
+    while Instant::now() < wait_until {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let replies = count_model_responses(tab).await.unwrap_or(1);
+        if replies == 0 && composer_is_ready(tab).await && is_temporary_chat_active(tab).await {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            debug!("Temporary Chat (临时对话) activated on tab {}", tab.target_id);
+            return true;
+        }
+        if !tried_cdp_click {
+            tried_cdp_click = true;
+            let x = res.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = res.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let w = res.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let h = res.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if w > 2.0 && h > 2.0 {
+                let _ = tab.click_point(x, y).await;
+            }
+        }
+    }
+    count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await
+}
+
+/// Switch an existing Gemini Web tab to a fresh blank conversation by clicking the in-page
+///「临时对话 / Temporary chat」(when `prefer_temp_chat` is true) or「新对话 / New chat」SPA button.
+/// Falls back to in-tab navigation to `app_url` only if the button is absent or does not clear.
+async fn click_new_chat_button(
+    tab: &CdpTab,
+    app_url: &str,
+    prefer_temp_chat: bool,
+    deadline: Instant,
+) -> Result<bool, BridgeError> {
+    if prefer_temp_chat {
+        if ensure_temporary_chat(tab, deadline).await {
+            return Ok(true);
+        }
+        debug!(
+            "Temporary Chat button unavailable on tab {}; falling back to standard「新对话」",
+            tab.target_id
+        );
+    }
+
+    // Fast-path: if already on a clean blank chat with 0 replies and ready composer, skip clicking.
+    let already_blank =
+        count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await;
+    if already_blank {
+        return Ok(true);
+    }
+
+    let click_js = r#"(() => {
+        const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+        const clickTarget = (el) => {
+            const rect = el.getBoundingClientRect();
+            el.click();
+            return { clicked: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, w: rect.width, h: rect.height };
+        };
+
+        const directSelectors = [
+            '[data-test-id="new-chat-button"] button',
+            '[data-test-id="new-chat-button"] a',
+            '[data-test-id="new-chat-button"]',
+            'button.new-chat-button',
+            'a.new-chat-button'
+        ];
+        for (const s of directSelectors) {
+            const el = document.querySelector(s);
+            if (isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
+                return clickTarget(el);
+            }
+        }
+
+        const keywords = ['new chat', 'start new chat', '发起新对话', '新对话', '新建对话', '新增對話', '開啟新對話'];
+        const candidates = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+        for (const el of candidates) {
+            if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+            const aria = (el.getAttribute('aria-label') || el.getAttribute('mattooltip') || el.getAttribute('title') || '').trim().toLowerCase();
+            if (aria && keywords.some(k => aria.includes(k))) {
+                return clickTarget(el);
+            }
+            const icon = el.querySelector('mat-icon[fonticon="edit_square"], mat-icon[data-mat-icon-name="edit_square"]');
+            if (icon) {
+                return clickTarget(el);
+            }
+            const txt = (el.innerText || '').trim().toLowerCase();
+            if (txt && keywords.some(k => txt === k)) {
+                return clickTarget(el);
+            }
+        }
+        return { clicked: false };
     })()"#;
 
+    let res = tab.eval_json(click_js).await.unwrap_or(Value::Null);
+    let clicked = res.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false);
+    if clicked {
+        let wait_until = (Instant::now() + Duration::from_secs(4)).min(deadline);
+        let mut tried_cdp_click = false;
+        while Instant::now() < wait_until {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await {
+                // Brief settle so Angular finishes binding the fresh composer before submit_prompt.
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                debug!(
+                    "In-page「新对话」SPA switch succeeded on tab {}",
+                    tab.target_id
+                );
+                return Ok(true);
+            }
+            if !tried_cdp_click {
+                tried_cdp_click = true;
+                let x = res.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = res.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let w = res.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let h = res.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if w > 2.0 && h > 2.0 {
+                    let _ = tab.click_point(x, y).await;
+                }
+            }
+        }
+    }
+
+    // Fallback: navigate the SAME existing tab to `app_url` (still zero new tabs created).
+    debug!(
+        "In-page New Chat button unavailable or slow; navigating existing tab {} to {app_url}",
+        tab.target_id
+    );
+    tab.navigate(app_url).await?;
+    // Allow Chrome to unload the old page DOM before `wait_for_composer` probes.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    Ok(false)
+}
+
+async fn wait_for_composer(tab: &CdpTab, deadline: Instant) -> Result<(), BridgeError> {
     let mut login_hits = 0usize;
     loop {
         if Instant::now() >= deadline {
@@ -1542,12 +2615,27 @@ async fn wait_for_composer(tab: &CdpTab, deadline: Instant) -> Result<(), Bridge
                 "Timed out waiting for Gemini Web composer (check Chrome login)".into(),
             ));
         }
-        match tab.eval_json(probe_script).await {
+        match tab.eval_json(TAB_HEALTH_PROBE_JS).await {
             Ok(val) => {
+                if val.get("captcha").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let detail = val
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Google reCAPTCHA / sorry page detected")
+                        .to_string();
+                    return Err(BridgeError::Blocked {
+                        reason: "CAPTCHA_REQUIRED".into(),
+                        detail,
+                    });
+                }
                 if val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false) {
                     return Ok(());
                 }
-                if val.get("loginRequired").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if val
+                    .get("loginRequired")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     login_hits += 1;
                     if login_hits >= 5 {
                         let reason = val
@@ -1742,6 +2830,179 @@ async fn ensure_task_mode(tab: &CdpTab, is_gemini_desktop: bool) -> Result<bool,
     Ok(check_task_mode_verified(tab).await)
 }
 
+pub fn normalize_thinking_level(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "low" | "minimal" | "低" => Some("low".to_string()),
+        "medium" | "med" | "中" => Some("medium".to_string()),
+        "high" | "max" | "xhigh" | "ultrathink" | "高" => Some("high".to_string()),
+        _ => None,
+    }
+}
+
+/// Map normalized thinking level to Gemini Web `/v1/processSession` Protobuf enum:
+/// - `0`: auto / untouched
+/// - `1`: Low (`低` — hardcoded by Task mode UI)
+/// - `4`: Medium (`中`)
+/// - `2`: High (`高 超级详尽`)
+pub fn thinking_level_to_proto_enum(level: Option<&str>) -> u8 {
+    match normalize_thinking_level(level).as_deref() {
+        Some("low") => 1,
+        Some("medium") => 4,
+        Some("high") => 2,
+        _ => 0,
+    }
+}
+
+/// Install or update an idempotent in-page XHR/fetch Protobuf hook that forces the target
+/// thinking level across BOTH Chat (`对话`) and Task (`任务`, `f50=40`) modes without opening DOM menus.
+/// Rewrites:
+/// 1. `/v1/processSession` URL `$httpHeaders` -> `x-goog-ext-525001261-bin` field `f16` (`1|4|2`)
+/// 2. `/v1/processSession` POST body `reqN___data__` nested field `f1.f8.f5.f1.f81` (`1|4|2`)
+/// 3. `batchexecute` `fetch` header `x-goog-ext-525001261-jspb` index `[15]` (`1|4|2`)
+async fn apply_thinking_protocol_override(
+    tab: &CdpTab,
+    thinking_level: Option<&str>,
+) -> Result<(), BridgeError> {
+    let target_enum = thinking_level_to_proto_enum(thinking_level);
+    let script = format!(
+        r#"(() => {{
+            window.__gbTargetThinkingEnum = {target_enum};
+            if (window.__gbThinkingHookInstalled || ({target_enum} === 0)) {{
+                return window.__gbTargetThinkingEnum;
+            }}
+            window.__gbThinkingHookInstalled = true;
+
+            const b64ToBytes = (b64) => {{
+                const std = b64.replace(/-/g, '+').replace(/_/g, '/');
+                const pad = std.length % 4 === 0 ? std : std + '='.repeat(4 - (std.length % 4));
+                const bin = atob(pad);
+                const arr = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                return arr;
+            }};
+            const bytesToB64 = (bytes) => {{
+                let s = '';
+                for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+                return btoa(s);
+            }};
+            const patchVarintAtPath = (bytes, start, end, path, idx, newVal) => {{
+                let i = start, count = 0;
+                while (i < end) {{
+                    let tag = 0, shift = 0;
+                    while (i < end) {{
+                        const b = bytes[i++];
+                        tag |= (b & 0x7f) << shift;
+                        if ((b & 0x80) === 0) break;
+                        shift += 7;
+                    }}
+                    const fn = tag >>> 3, wt = tag & 7;
+                    if (fn === 0) break;
+                    if (wt === 0) {{
+                        const valStart = i;
+                        while (i < end && (bytes[i++] & 0x80) !== 0) {{}}
+                        if (idx === path.length - 1 && fn === path[idx] && (i - valStart) === 1) {{
+                            bytes[valStart] = newVal & 0x7f;
+                            count++;
+                        }}
+                    }} else if (wt === 2) {{
+                        let len = 0, lShift = 0;
+                        while (i < end) {{
+                            const b = bytes[i++];
+                            len |= (b & 0x7f) << lShift;
+                            if ((b & 0x80) === 0) break;
+                            lShift += 7;
+                        }}
+                        const subEnd = Math.min(end, i + len);
+                        if (idx < path.length - 1 && fn === path[idx]) {{
+                            count += patchVarintAtPath(bytes, i, subEnd, path, idx + 1, newVal);
+                        }}
+                        i = subEnd;
+                    }} else if (wt === 5) {{ i += 4; }}
+                    else if (wt === 1) {{ i += 8; }}
+                    else {{ break; }}
+                }}
+                return count;
+            }};
+
+            const origOpen = XMLHttpRequest.prototype.open;
+            const origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url, ...rest) {{
+                let finalUrl = String(url);
+                const lvl = Number(window.__gbTargetThinkingEnum || 0);
+                if (lvl > 0 && finalUrl.includes('processSession') && finalUrl.includes('httpHeaders=')) {{
+                    try {{
+                        finalUrl = finalUrl.replace(/(\$httpHeaders|httpHeaders)=([^&]+)/, (full, key, enc) => {{
+                            let dec = decodeURIComponent(enc);
+                            dec = dec.replace(/(x-goog-ext-525001261-bin:)([^\r\n]+)/i, (_, prefix, b64) => {{
+                                const bytes = b64ToBytes(b64.trim());
+                                if (patchVarintAtPath(bytes, 0, bytes.length, [16], 0, lvl) > 0) {{
+                                    return prefix + bytesToB64(bytes);
+                                }}
+                                const ext = new Uint8Array(bytes.length + 3);
+                                ext.set(bytes, 0);
+                                ext[bytes.length] = 0x80;
+                                ext[bytes.length + 1] = 0x01;
+                                ext[bytes.length + 2] = lvl & 0x7f;
+                                return prefix + bytesToB64(ext);
+                            }});
+                            return key + '=' + encodeURIComponent(dec);
+                        }});
+                    }} catch (_) {{}}
+                }}
+                this.__gbProcSession = finalUrl.includes('processSession');
+                return origOpen.call(this, method, finalUrl, ...rest);
+            }};
+            XMLHttpRequest.prototype.send = function(body) {{
+                let finalBody = body;
+                const lvl = Number(window.__gbTargetThinkingEnum || 0);
+                if (lvl > 0 && this.__gbProcSession && typeof body === 'string' && body.includes('___data__=')) {{
+                    try {{
+                        finalBody = body.replace(/(req\d+___data__)=([^&]+)/g, (full, key, enc) => {{
+                            const bytes = b64ToBytes(decodeURIComponent(enc));
+                            if (bytes.length > 200 && patchVarintAtPath(bytes, 0, bytes.length, [1, 8, 5, 1, 81], 0, lvl) > 0) {{
+                                return key + '=' + encodeURIComponent(bytesToB64(bytes));
+                            }}
+                            return full;
+                        }});
+                    }} catch (_) {{}}
+                }}
+                return origSend.call(this, finalBody);
+            }};
+
+            const origFetch = window.fetch;
+            window.fetch = function(input, init) {{
+                const lvl = Number(window.__gbTargetThinkingEnum || 0);
+                if (lvl > 0 && init && init.headers) {{
+                    try {{
+                        const patchJspb = (raw) => {{
+                            const arr = JSON.parse(raw);
+                            if (Array.isArray(arr) && arr.length > 15) {{
+                                arr[15] = lvl;
+                                return JSON.stringify(arr);
+                            }}
+                            return raw;
+                        }};
+                        if (init.headers instanceof Headers && init.headers.has('x-goog-ext-525001261-jspb')) {{
+                            init.headers.set('x-goog-ext-525001261-jspb', patchJspb(init.headers.get('x-goog-ext-525001261-jspb')));
+                        }} else if (typeof init.headers === 'object') {{
+                            for (const k of Object.keys(init.headers)) {{
+                                if (k.toLowerCase() === 'x-goog-ext-525001261-jspb') {{
+                                    init.headers[k] = patchJspb(init.headers[k]);
+                                }}
+                            }}
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return origFetch.apply(this, arguments);
+            }};
+            return lvl;
+        }})()"#
+    );
+    let _ = tab.eval_json(&script).await;
+    Ok(())
+}
+
 /// Best-effort model tier & thinking-level sync in Gemini Web's mode picker.
 /// Skips opening the menu completely (`0ms`) if the active picker label already matches.
 async fn select_model_and_thinking(
@@ -1779,7 +3040,7 @@ async fn select_model_and_thinking(
                     await sleep(25);
                 }}
             }};
-            const picker = document.querySelector('[data-test-id="bard-mode-menu-button"], bard-mode-switcher button[aria-haspopup="menu"], .input-area-container button[aria-haspopup="menu"], input-container button[aria-haspopup="menu"]');
+            const picker = document.querySelector('[data-test-id="bard-mode-menu-button"], .pill-ui-logo-container button.input-area-switch, .trailing-actions-wrapper.with-model-picker button.input-area-switch, button.input-area-switch[aria-label*="模式"], button.input-area-switch[aria-label*="mode" i], bard-mode-switcher button, button[aria-label*="模式选择器"], button[aria-label*="mode picker" i]');
             if (!picker) return false;
 
             const currentLabel = (picker.innerText || picker.getAttribute('aria-label') || '').trim().toLowerCase();
@@ -2729,11 +3990,18 @@ async fn probe_tab_identity_dom(tab: &CdpTab) -> Result<Value, BridgeError> {
             const m = raw.match(emailRegex);
             if (m) { email = m[0]; break; }
         }
-        let planTier = '';
-        const bodyText = (document.body?.innerText || '').slice(0, 4000);
-        if (/\bGemini\s+Ultra\b|\bAI\s+Ultra\b/i.test(bodyText)) planTier = 'Ultra';
-        else if (/\bGemini\s+Advanced\b|\bGemini\s+Pro\b|\bAI\s+Pro\b/i.test(bodyText)) planTier = 'Pro';
-        else planTier = 'Standard';
+        if (!email && window.WIZ_global_data) {
+            const wizEmail = String(window.WIZ_global_data.oPEP7c || '');
+            const m = wizEmail.match(emailRegex) || JSON.stringify(window.WIZ_global_data).match(emailRegex);
+            if (m) email = m[0];
+        }
+        let planTier = 'Standard';
+        const pillText = Array.from(document.querySelectorAll('.remy-plan-pill, [data-test-id*="plan-pill"], .plan-badge'))
+            .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim())
+            .join(' ');
+        const bodyText = pillText + ' ' + (document.body?.innerText || '').slice(0, 3500);
+        if (/\bUltra\b/i.test(pillText) || /\bGemini\s+Ultra\b|\bAI\s+Ultra\b/i.test(bodyText)) planTier = 'Ultra';
+        else if (/\b(Pro|Advanced)\b/i.test(pillText) || /\bGemini\s+Advanced\b|\bGemini\s+Pro\b|\bAI\s+Pro\b/i.test(bodyText)) planTier = 'Pro';
         return { email, planTier };
     })()"#;
     tab.eval_json(script).await
@@ -2752,68 +4020,145 @@ async fn probe_tab_quota_dom(tab: &CdpTab) -> Result<Value, BridgeError> {
             const m = raw.match(emailRegex);
             if (m) { email = m[0]; break; }
         }
-
-        let planTier = 'Standard';
-        const headerText = (document.body?.innerText || '').slice(0, 5000);
-        if (/\bGemini\s+Ultra\b|\bAI\s+Ultra\b/i.test(headerText)) planTier = 'Ultra';
-        else if (/\bGemini\s+Advanced\b|\bGemini\s+Pro\b|\bAI\s+Pro\b/i.test(headerText)) planTier = 'Pro';
-
-        const banners = [];
-        const alertNodes = Array.from(document.querySelectorAll(
-            '[role="alert"], .mat-mdc-snack-bar-container, .gem-banner-container, .limit-banner, .upsell-banner'
-        ));
-        for (const n of alertNodes) {
-            if (n.offsetParent === null && n.getClientRects().length === 0) continue;
-            const t = (n.innerText || n.textContent || '').trim();
-            if (t.length > 0 && t.length < 300) banners.push(t);
+        if (!email && window.WIZ_global_data) {
+            const wizEmail = String(window.WIZ_global_data.oPEP7c || '');
+            const m = wizEmail.match(emailRegex) || JSON.stringify(window.WIZ_global_data).match(emailRegex);
+            if (m) email = m[0];
         }
 
-        const models = [];
+        let planTier = 'Standard';
+        const pillText = Array.from(document.querySelectorAll('.remy-plan-pill, [data-test-id*="plan-pill"], .plan-badge'))
+            .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim())
+            .join(' ');
+        const headerText = pillText + ' ' + (document.body?.innerText || '').slice(0, 4000);
+        if (/\bUltra\b/i.test(pillText) || /\bGemini\s+Ultra\b|\bAI\s+Ultra\b/i.test(headerText)) planTier = 'Ultra';
+        else if (/\b(Pro|Advanced)\b/i.test(pillText) || /\bGemini\s+Advanced\b|\bGemini\s+Pro\b|\bAI\s+Pro\b/i.test(headerText)) planTier = 'Pro';
+
+        const banners = [];
+        const quotaHintRe = /上限|限额|额度|配额|用尽|用完|恢复|重置|稍后再试|limit|quota|exhaust|cap\s+reached|try\s+again/i;
+        const alertNodes = Array.from(document.querySelectorAll(
+            '[role="alert"], .mat-mdc-snack-bar-container, .limit-banner, .upsell-banner, .quota-banner, .gem-banner-container'
+        ));
+        for (const n of alertNodes) {
+            if (n.classList.contains('cdk-visually-hidden') || n.closest('.cdk-visually-hidden')) continue;
+            if (n.offsetParent === null && n.getClientRects().length === 0) continue;
+            const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!t || t.length >= 300) continue;
+            // Ignore permission confirmation banners (e.g. 关联文件夹)
+            if (t.includes('关联文件夹') || t.includes('允许访问以下文件夹')) continue;
+            if (quotaHintRe.test(t) || n.classList.contains('limit-banner') || n.classList.contains('mat-mdc-snack-bar-container')) {
+                if (!banners.includes(t)) banners.push(t);
+            }
+        }
+
         const mapModelId = (txt) => {
             const low = txt.toLowerCase();
             if (low.includes('carbon') || low.includes('ultra')) return 'gemini-4-carbon';
             if (low.includes('hydrogen') || txt.includes('氢')) return 'gemini-4-hydrogen';
             if (low.includes('neon') || low.includes('thinking') || low.includes('pro') || txt.includes('思考')) return 'gemini-4-neon';
             if (low.includes('helium') || low.includes('fast') || low.includes('flash') || txt.includes('快速') || txt.includes('氦')) return 'gemini-4-helium';
-            return 'unknown';
+            return 'gemini-web-auto';
         };
 
-        const picker = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-haspopup="menu"]');
+        const closeOverlays = async () => {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+            document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing').forEach(b => b.click());
+            await sleep(25);
+        };
+
+        let activeModel = '';
+        const picker = document.querySelector(
+            '[data-test-id="bard-mode-menu-button"], ' +
+            '.pill-ui-logo-container button.input-area-switch, ' +
+            '.trailing-actions-wrapper.with-model-picker button.input-area-switch, ' +
+            'button.input-area-switch[aria-label*="模式"], ' +
+            'button.input-area-switch[aria-label*="mode" i], ' +
+            'bard-mode-switcher button, ' +
+            'button[aria-label*="模式选择器"], ' +
+            'button[aria-label*="mode picker" i]'
+        );
+
+        const models = [];
         if (picker) {
+            const pickerAria = (picker.getAttribute('aria-label') || '').trim();
+            const pickerText = (picker.innerText || '').replace(/\s+/g, ' ').trim();
+            const mCn = pickerAria.match(/当前模式为[“"']?([^”"']+)[”"']?/);
+            const mEn = pickerAria.match(/current mode is ["'“]?([^"'”]+)["'”]?/i);
+            activeModel = (mCn && mCn[1]) ? mCn[1].trim() : ((mEn && mEn[1]) ? mEn[1].trim() : pickerText);
+
+            await closeOverlays();
             picker.click();
             let items = [];
-            for (let i = 0; i < 8; i++) {
-                await sleep(40);
-                items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], [role="menuitemradio"]'));
+            for (let i = 0; i < 10; i++) {
+                await sleep(45);
+                items = Array.from(document.querySelectorAll(
+                    '.cdk-overlay-container [role="menuitem"], ' +
+                    '.cdk-overlay-container [role="menuitemradio"], ' +
+                    '.cdk-overlay-container [role="option"], ' +
+                    '.cdk-overlay-container button.mat-mdc-menu-item, ' +
+                    '.cdk-overlay-container .bard-mode-list-button'
+                )).filter(el => el.offsetParent !== null || el.getClientRects().length > 0);
                 if (items.length > 0) break;
             }
+
+            const pureCtaRe = /^(升级|开始使用|试用|了解详情|管理订阅|upgrade|try\s+now|get\s+started|learn\s+more|manage)$/i;
+            const seenLabels = new Set();
             for (const item of items) {
                 const raw = (item.innerText || item.getAttribute('aria-label') || '').trim();
                 if (!raw) continue;
                 const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-                const label = lines[0] || raw;
-                const note = lines.slice(1).join(' · ');
-                const disabled = item.disabled || item.getAttribute('aria-disabled') === 'true' || item.classList.contains('mat-mdc-menu-item-disabled');
-                const lowFull = raw.toLowerCase();
-                const limited = disabled
-                    || lowFull.includes('limit')
-                    || lowFull.includes('quota')
-                    || lowFull.includes('upgrade')
-                    || raw.includes('上限')
-                    || raw.includes('限额')
-                    || raw.includes('升级');
+                const label = (lines[0] || raw).replace(/\s+/g, ' ').trim();
+                if (!label || pureCtaRe.test(label) || seenLabels.has(label)) continue;
+                // Skip pure promotional banner rows that contain no model identifier and only upsell text
+                if (lines.length === 1 && /^(升级到|upgrade\s+to)/i.test(label)) continue;
+                seenLabels.add(label);
+
+                const restLines = lines.slice(1).filter(l => !pureCtaRe.test(l));
+                let note = restLines.join(' · ');
+                const isSelected = item.getAttribute('aria-checked') === 'true'
+                    || item.getAttribute('aria-selected') === 'true'
+                    || item.classList.contains('is-selected')
+                    || (activeModel && label.toLowerCase() === activeModel.toLowerCase());
+                if (isSelected && !activeModel) activeModel = label;
+
+                const disabled = Boolean(
+                    item.disabled
+                    || item.getAttribute('aria-disabled') === 'true'
+                    || item.classList.contains('mat-mdc-menu-item-disabled')
+                );
+                const hasQuotaWords = /已达|上限|限额|额度|配额|用完|用尽|恢复|重置|明天|稍后再试|limit|quota|reached|exhaust|reset|try\s+again/i.test(raw);
+                const hasUpgradeWords = /升级|订阅|upgrade|subscribe|plus|ultra\s+only/i.test(raw);
+
+                let status = 'available';
+                if (hasQuotaWords || (disabled && !hasUpgradeWords)) {
+                    status = 'limited';
+                } else if (hasUpgradeWords && (disabled || !isSelected)) {
+                    status = 'upgrade_required';
+                }
+                if (isSelected && !note) {
+                    note = '当前选中模型';
+                }
+
                 models.push({
-                    modelId: mapModelId(raw),
+                    modelId: mapModelId(label + ' ' + note),
                     label,
-                    status: disabled ? 'disabled' : (limited ? 'limited' : 'available'),
+                    status,
                     note: note || ''
                 });
             }
-            // Close menu cleanly
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            await closeOverlays();
         }
 
-        return { email, planTier, banners, models };
+        if (models.length === 0 && activeModel) {
+            models.push({
+                modelId: mapModelId(activeModel),
+                label: activeModel,
+                status: 'available',
+                note: '当前页面激活模型（菜单未展开或处于锁定态）'
+            });
+        }
+
+        return { email, planTier, activeModel, banners, models };
     })()"#;
     tab.eval_json(script).await
 }

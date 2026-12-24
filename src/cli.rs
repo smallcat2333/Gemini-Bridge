@@ -73,6 +73,10 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 180)]
     pub timeout: u64,
 
+    /// DOM-progress stall watchdog timeout in seconds before auto-stopping and retrying (0 disables)
+    #[arg(long, default_value_t = 15)]
+    pub stall_timeout: u64,
+
     /// Default Gemini Web mode for new chats (defaults to chat / 对话模式 for low latency)
     #[arg(long, value_enum, default_value_t = ChatMode::Chat)]
     pub mode: ChatMode,
@@ -124,6 +128,10 @@ pub struct ServeArgs {
     /// Override path to Magpie HUD usage.jsonl ledger
     #[arg(long)]
     pub magpie_usage_path: Option<PathBuf>,
+
+    /// Disable Temporary Chat (临时对话) mode and save conversations to Gemini Web sidebar history
+    #[arg(long)]
+    pub no_temp_chat: bool,
 }
 
 #[derive(Debug, Args)]
@@ -206,6 +214,10 @@ pub struct RunArgs {
     /// Timeout in seconds for waiting on completion (including queue wait)
     #[arg(long, default_value_t = 180)]
     pub timeout: u64,
+
+    /// DOM-progress stall watchdog timeout in seconds before auto-stopping and retrying (0 disables)
+    #[arg(long, default_value_t = 15)]
+    pub stall_timeout: u64,
 
     /// Output format on stdout
     #[arg(long, value_enum, default_value_t = OutputFormat::StreamJson)]

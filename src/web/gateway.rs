@@ -117,6 +117,8 @@ pub async fn run_gateway_server(
         .route("/api/permissions", get(list_permissions_handler))
         .route("/api/permissions/mode", post(set_permission_mode_handler))
         .route("/api/permissions/:id/decision", post(decide_permission_handler))
+        .route("/api/thinking", post(set_thinking_level_handler))
+        .route("/api/temp-chat", post(set_temp_chat_handler))
         .route("/api/sessions", get(list_sessions_handler))
         .route("/api/sessions/clear", post(clear_idle_tabs_handler))
         .route("/api/sessions/:key", delete(close_session_handler))
@@ -509,6 +511,57 @@ async fn set_permission_mode_handler(
 }
 
 #[derive(Debug, Deserialize)]
+struct SetThinkingLevelBody {
+    thinking: Option<String>,
+}
+
+async fn set_thinking_level_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetThinkingLevelBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.set_default_thinking_level(body.thinking.as_deref()) {
+        Ok(applied) => Json(json!({
+            "status": "ok",
+            "default_thinking_level": applied,
+            "effective": applied.as_deref().unwrap_or("auto"),
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SetTempChatBody {
+    enabled: bool,
+}
+
+async fn set_temp_chat_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetTempChatBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let applied = state.pool.set_temporary_chat(body.enabled);
+    Json(json!({
+        "status": "ok",
+        "temporary_chat": applied,
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
 struct DecidePermissionBody {
     decision: String,
 }
@@ -645,7 +698,7 @@ enum TurnStreamItem {
 
 fn error_http_status_code(err: &BridgeError) -> u16 {
     match err {
-        BridgeError::QuotaExhausted { .. } => 429,
+        BridgeError::QuotaExhausted { .. } | BridgeError::Blocked { .. } => 429,
         BridgeError::Timeout(_) => 504,
         BridgeError::DriverUnavailable(_) => 503,
         BridgeError::LoginRequired(_) => 403,
@@ -730,19 +783,25 @@ fn spawn_streaming_turn(
             }
         };
 
+        let mut raw_closed = false;
         let turn_res = loop {
             tokio::select! {
                 biased;
-                maybe_delta = raw_rx.recv() => {
-                    if let Some(d) = maybe_delta {
-                        forward_delta(
-                            d,
-                            &mut accumulated,
-                            &mut streamed_prose,
-                            &mut hold_for_tool_fence,
-                            &mut emitted_any_plain,
-                            &item_tx,
-                        );
+                maybe_delta = raw_rx.recv(), if !raw_closed => {
+                    match maybe_delta {
+                        Some(d) => {
+                            forward_delta(
+                                d,
+                                &mut accumulated,
+                                &mut streamed_prose,
+                                &mut hold_for_tool_fence,
+                                &mut emitted_any_plain,
+                                &item_tx,
+                            );
+                        }
+                        None => {
+                            raw_closed = true;
+                        }
                     }
                 }
                 join_res = &mut turn_handle => {
@@ -922,6 +981,8 @@ struct OpenAiChatRequest {
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
+    thinking_level: Option<String>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     task_mode: Option<bool>,
@@ -1017,11 +1078,19 @@ async fn openai_chat_completions(
         .as_str()
         .to_string();
     let account_id = resolve_account_id(&headers, req.account_id.as_deref());
+    let resolved_thinking = resolve_thinking_level(
+        &headers,
+        req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()),
+        None,
+    );
+    let effective_effort = resolved_thinking
+        .clone()
+        .or_else(|| state.pool.default_thinking_level());
     let (harness, user_agent) = infer_harness_from_headers(&headers);
     let turn_req = TurnRequest {
         session_key: session_key.clone(),
         model: req.model.clone(),
-        thinking_level: req.reasoning_effort.clone(),
+        thinking_level: resolved_thinking,
         full_prompt,
         delta_prompt,
         task_mode,
@@ -1064,7 +1133,7 @@ async fn openai_chat_completions(
                 provider_account: resp.account_display.clone(),
                 requested_model: req.model.clone(),
                 served_model: resp.model_used.clone(),
-                effort: req.reasoning_effort.clone(),
+                effort: effective_effort.clone(),
                 status: 200,
                 error: None,
                 tries: resp.tries,
@@ -1121,7 +1190,7 @@ async fn openai_chat_completions(
                 provider_account: active_display.clone(),
                 requested_model: req.model.clone(),
                 served_model: req.model.clone(),
-                effort: req.reasoning_effort.clone(),
+                effort: effective_effort,
                 status: error_http_status_code(&err),
                 error: Some(err.to_string()),
                 tries: 1,
@@ -1465,6 +1534,12 @@ struct AnthropicRequest {
     #[serde(default)]
     tools: Vec<Value>,
     #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     task_mode: Option<bool>,
     #[serde(default)]
     permission_mode: Option<String>,
@@ -1542,12 +1617,20 @@ async fn anthropic_messages(
         .unwrap_or_else(|| state.pool.permission_broker().current_mode())
         .as_str()
         .to_string();
+    let resolved_thinking = resolve_thinking_level(
+        &headers,
+        req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()),
+        req.thinking.as_ref(),
+    );
+    let effective_effort = resolved_thinking
+        .clone()
+        .or_else(|| state.pool.default_thinking_level());
     let account_id = resolve_account_id(&headers, req.account_id.as_deref());
     let (harness, user_agent) = infer_harness_from_headers(&headers);
     let turn_req = TurnRequest {
         session_key: session_key.clone(),
         model: req.model.clone(),
-        thinking_level: None,
+        thinking_level: resolved_thinking,
         full_prompt,
         delta_prompt,
         task_mode,
@@ -1590,7 +1673,7 @@ async fn anthropic_messages(
                 provider_account: resp.account_display.clone(),
                 requested_model: req.model.clone(),
                 served_model: resp.model_used.clone(),
-                effort: None,
+                effort: effective_effort.clone(),
                 status: 200,
                 error: None,
                 tries: resp.tries,
@@ -1647,7 +1730,7 @@ async fn anthropic_messages(
                 provider_account: active_display.clone(),
                 requested_model: req.model.clone(),
                 served_model: req.model.clone(),
-                effort: None,
+                effort: effective_effort,
                 status: error_http_status_code(&err),
                 error: Some(err.to_string()),
                 tries: 1,
@@ -2071,6 +2154,52 @@ fn resolve_permission_mode(headers: &HeaderMap, explicit: Option<&str>) -> Optio
         .and_then(PermissionMode::parse_str)
 }
 
+fn resolve_thinking_level(
+    headers: &HeaderMap,
+    explicit: Option<&str>,
+    anthropic_thinking: Option<&Value>,
+) -> Option<String> {
+    if let Some(norm) = crate::web::pool::normalize_thinking_level(explicit) {
+        return Some(norm);
+    }
+    if let Some(th) = anthropic_thinking {
+        if let Some(s) = th.as_str() {
+            if let Some(norm) = crate::web::pool::normalize_thinking_level(Some(s)) {
+                return Some(norm);
+            }
+        } else if let Some(obj) = th.as_object() {
+            if let Some(eff) = obj.get("effort").and_then(|v| v.as_str()) {
+                if let Some(norm) = crate::web::pool::normalize_thinking_level(Some(eff)) {
+                    return Some(norm);
+                }
+            }
+            let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind.eq_ignore_ascii_case("enabled") || kind.eq_ignore_ascii_case("adaptive") {
+                let budget = obj
+                    .get("budget_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(16_000);
+                let mapped = if budget >= 16_000 {
+                    "high"
+                } else if budget >= 4_000 {
+                    "medium"
+                } else {
+                    "low"
+                };
+                return Some(mapped.to_string());
+            }
+        }
+    }
+    for key in ["x-gemini-thinking", "x-thinking-level", "x-reasoning-effort"] {
+        if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            if let Some(norm) = crate::web::pool::normalize_thinking_level(Some(val)) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_account_id(headers: &HeaderMap, explicit: Option<&str>) -> Option<String> {
     if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(id.to_string());
@@ -2249,7 +2378,9 @@ fn resolve_session_key(
 
 fn map_bridge_error_http(err: BridgeError) -> Response {
     let status = match &err {
-        BridgeError::QuotaExhausted { .. } => StatusCode::TOO_MANY_REQUESTS,
+        BridgeError::QuotaExhausted { .. } | BridgeError::Blocked { .. } => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
         BridgeError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         BridgeError::DriverUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         BridgeError::LoginRequired(_) => StatusCode::FORBIDDEN,
@@ -2384,6 +2515,43 @@ mod tests {
         assert_eq!(
             resolve_permission_mode(&headers, Some("deny")),
             Some(PermissionMode::Deny)
+        );
+    }
+
+    #[test]
+    fn resolves_thinking_level_and_proto_enum() {
+        use crate::web::pool::thinking_level_to_proto_enum;
+
+        assert_eq!(thinking_level_to_proto_enum(None), 0);
+        assert_eq!(thinking_level_to_proto_enum(Some("auto")), 0);
+        assert_eq!(thinking_level_to_proto_enum(Some("low")), 1);
+        assert_eq!(thinking_level_to_proto_enum(Some("medium")), 4);
+        assert_eq!(thinking_level_to_proto_enum(Some("high")), 2);
+        assert_eq!(thinking_level_to_proto_enum(Some("ultrathink")), 2);
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(resolve_thinking_level(&headers, None, None), None);
+
+        let anth_high = json!({ "type": "enabled", "budget_tokens": 16000 });
+        assert_eq!(
+            resolve_thinking_level(&headers, None, Some(&anth_high)).as_deref(),
+            Some("high")
+        );
+
+        let anth_med = json!({ "type": "enabled", "budget_tokens": 8000 });
+        assert_eq!(
+            resolve_thinking_level(&headers, None, Some(&anth_med)).as_deref(),
+            Some("medium")
+        );
+
+        headers.insert("x-gemini-thinking", "high".parse().unwrap());
+        assert_eq!(
+            resolve_thinking_level(&headers, None, None).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            resolve_thinking_level(&headers, Some("low"), None).as_deref(),
+            Some("low")
         );
     }
 }
