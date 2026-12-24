@@ -11,6 +11,18 @@ pub enum BridgeError {
     #[error("User confirmation required ({reason}): {detail}")]
     Blocked { reason: String, detail: String },
 
+    #[error("Gemini Web login required: {0}")]
+    LoginRequired(String),
+
+    #[error("Account '{account_id}' quota exhausted for {model}: {reason}")]
+    QuotaExhausted {
+        account_id: String,
+        model: String,
+        reason: String,
+        reset_hint: Option<String>,
+        cooldown_secs: u64,
+    },
+
     #[error("Failed to capture reply: {0}")]
     CaptureFailed(String),
 
@@ -29,7 +41,8 @@ impl BridgeError {
     pub fn exit_code(&self) -> i32 {
         match self {
             BridgeError::Timeout(_) => 2,
-            BridgeError::Blocked { .. } => 3,
+            BridgeError::Blocked { .. } | BridgeError::LoginRequired(_) => 3,
+            BridgeError::QuotaExhausted { .. } => 4,
             _ => 1,
         }
     }
@@ -39,6 +52,8 @@ impl BridgeError {
             BridgeError::WindowNotFound(_) => "WINDOW_NOT_FOUND",
             BridgeError::Timeout(_) => "TIMEOUT",
             BridgeError::Blocked { .. } => "BLOCKED",
+            BridgeError::LoginRequired(_) => "LOGIN_REQUIRED",
+            BridgeError::QuotaExhausted { .. } => "QUOTA_EXHAUSTED",
             BridgeError::CaptureFailed(_) => "CAPTURE_FAILED",
             BridgeError::DriverUnavailable(_) => "DRIVER_UNAVAILABLE",
             BridgeError::NotImplemented(_) => "NOT_IMPLEMENTED",

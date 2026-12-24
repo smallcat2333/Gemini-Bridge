@@ -4,6 +4,155 @@
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
+        <mxCell id="callers" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;本地调用方&lt;/b&gt;&lt;br&gt;编码助手 · 命令行用户" vertex="1">
+          <mxGeometry height="76" width="190" x="40" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="gateway" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;本地网关接入&lt;/b&gt;&lt;br&gt;双协议 · 密钥校验 · 标题直答" vertex="1">
+          <mxGeometry height="76" width="190" x="265" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="context" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;对话上下文整理&lt;/b&gt;&lt;br&gt;系统与工具说明 · 增量消息" vertex="1">
+          <mxGeometry height="76" width="190" x="490" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="schedule" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;会话调度与并发控制&lt;/b&gt;&lt;br&gt;同会话串行 · 限流排队 · 节奏冷却" vertex="1">
+          <mxGeometry height="76" width="190" x="715" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="webexec" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;网页端对话执行&lt;/b&gt;&lt;br&gt;选模式模型 · 发送 · 等待新回复" vertex="1">
+          <mxGeometry height="76" width="190" x="940" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="format" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;回复解析与回写&lt;/b&gt;&lt;br&gt;正文 · 工具调用 · 流式或同步" vertex="1">
+          <mxGeometry height="76" width="190" x="1165" y="70" as="geometry" />
+        </mxCell>
+        <mxCell id="cli" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;命令行单次运行&lt;/b&gt;&lt;br&gt;默认网页 · 可选桌面 · 可开执行代理" vertex="1">
+          <mxGeometry height="76" width="190" x="265" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="legacy" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;桌面窗口存量路径&lt;/b&gt;&lt;br&gt;操作窗口发送 · 采集 · 互斥串行" vertex="1">
+          <mxGeometry height="76" width="190" x="490" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="execproxy" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;本地执行代理闭环&lt;/b&gt;&lt;br&gt;本机执行任务块 · 结果回喂续聊" vertex="1">
+          <mxGeometry height="76" width="190" x="940" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="toolloop" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;工具调用回交执行&lt;/b&gt;&lt;br&gt;调用方在本地执行并回传结果" vertex="1">
+          <mxGeometry height="76" width="190" x="1165" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="harness" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;桌面控制台&lt;/b&gt;&lt;br&gt;启停网关 · 浏览器 · 会话流水 · 自检" vertex="1">
+          <mxGeometry height="76" width="210" x="40" y="470" as="geometry" />
+        </mxCell>
+        <mxCell id="probe" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;环境探测与状态检查&lt;/b&gt;&lt;br&gt;进程窗口 · 调试端口 · 界面结构" vertex="1">
+          <mxGeometry height="76" width="190" x="490" y="470" as="geometry" />
+        </mxCell>
+        <mxCell id="browser-ready" parent="1" style="rhombus;whiteSpace=wrap;html=1;strokeColor=#666666;fontSize=13;spacing=8;verticalAlign=middle;" value="&lt;b&gt;浏览器可调试&lt;/b&gt;&lt;br&gt;且已登录？" vertex="1">
+          <mxGeometry height="96" width="180" x="715" y="460" as="geometry" />
+        </mxCell>
+        <mxCell id="e1" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" value="" edge="1" source="callers" target="gateway">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e2" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" value="" edge="1" source="gateway" target="context">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e3" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" value="" edge="1" source="context" target="schedule">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e4" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.75;exitY=1;entryX=0.8;entryY=0;" value="取页前确认" edge="1" source="schedule" target="browser-ready">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e5" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.3;exitY=0;entryX=0.5;entryY=1;" value="是" edge="1" source="browser-ready" target="webexec">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="769" y="178" />
+              <mxPoint x="1035" y="178" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e6" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" value="" edge="1" source="webexec" target="format">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e7" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.5;exitY=0;entryX=0.5;entryY=0;" value="响应返回调用方" edge="1" source="format" target="callers">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1260" y="35" />
+              <mxPoint x="135" y="35" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e8" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="识别出工具调用" edge="1" source="format" target="toolloop">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e9" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.4;exitY=0;entryX=0.8;entryY=1;" value="工具结果回传为新请求" edge="1" source="toolloop" target="gateway">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1241" y="162" />
+              <mxPoint x="417" y="162" />
+            </Array>
+            <mxPoint x="0" y="-12" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e10" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.5;exitY=0;entryX=0.5;entryY=1;" value="默认网页路径" edge="1" source="cli" target="schedule">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="360" y="210" />
+              <mxPoint x="810" y="210" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e11" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" value="选桌面路径时" edge="1" source="cli" target="legacy">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="360" y="358" />
+              <mxPoint x="585" y="358" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e12" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.75;exitY=1;entryX=0.5;entryY=1;" value="开启本地执行代理时" edge="1" source="cli" target="execproxy">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="398" y="378" />
+              <mxPoint x="1035" y="378" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e13" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.65;exitY=1;entryX=0.65;entryY=0;" value="回复要求本地执行时" edge="1" source="webexec" target="execproxy">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="0" y="-22" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e14" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.45;exitY=0;entryX=0.45;entryY=1;" value="执行结果回喂续聊" edge="1" source="execproxy" target="webexec">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="0" y="22" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e15" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;orthogonalLoop=1;exitX=1;exitY=0.35;entryX=1;entryY=0.65;" value="否 · 拉起专用浏览器等待登录后重试" edge="1" source="browser-ready" target="browser-ready">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e16" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.5;exitY=0;entryX=0.95;entryY=1;" value="启动网关" edge="1" source="harness" target="gateway">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="145" y="194" />
+              <mxPoint x="446" y="194" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e17" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.8;exitY=0;entryX=0.95;entryY=0;" value="打开浏览器供登录" edge="1" source="harness" target="browser-ready">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="208" y="405" />
+              <mxPoint x="886" y="405" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e18" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.2;exitY=0;entryX=0.2;entryY=1;" value="桌面端核查依据" edge="1" source="probe" target="legacy">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e19" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" value="" edge="1" source="probe" target="browser-ready">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e20" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;rounded=0;exitX=0.8;exitY=1;entryX=0.75;entryY=1;" value="输出流式事件与最终文本" edge="1" source="legacy" target="callers">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="642" y="430" />
+              <mxPoint x="183" y="430" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>

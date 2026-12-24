@@ -5,7 +5,10 @@ use crate::platform::{
     send_enter, ClipboardGuard,
 };
 use crate::probe::process::collect_target_processes_and_windows;
-use std::collections::HashSet;
+use crate::web::permissions::{
+    compute_card_fingerprint, PermissionMode, FINGERPRINT_COOLDOWN_MS, MAX_AUTO_APPROVALS_PER_TURN,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -32,6 +35,8 @@ struct PollTracker {
     last_text_fingerprint: String,
     last_change_at: Instant,
     sent_at: Instant,
+    handled_fingerprints: HashMap<u64, Instant>,
+    auto_handled_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -51,12 +56,19 @@ struct DomSnapshot {
 pub struct UiaDriver {
     pub hwnd: isize,
     pub window_title: String,
+    pub permission_mode: PermissionMode,
     tracker: Arc<Mutex<Option<PollTracker>>>,
 }
 
 impl UiaDriver {
     /// Locate the visible official `Gemini.exe` window and construct a `UiaDriver`.
     pub fn attach_default() -> Result<Self, BridgeError> {
+        Self::attach_with_permission_mode(PermissionMode::Bypass)
+    }
+
+    pub fn attach_with_permission_mode(
+        permission_mode: PermissionMode,
+    ) -> Result<Self, BridgeError> {
         let (_procs, windows) = collect_target_processes_and_windows("gemini")
             .map_err(BridgeError::Other)?;
 
@@ -79,12 +91,14 @@ impl UiaDriver {
         info!(
             hwnd = %target.hwnd_hex,
             title = %target.title,
+            permission_mode = %permission_mode.as_str(),
             "attached UIA driver to Gemini.exe"
         );
 
         Ok(Self {
             hwnd: target.hwnd,
             window_title: target.title,
+            permission_mode,
             tracker: Arc::new(Mutex::new(None)),
         })
     }
@@ -226,6 +240,8 @@ impl Driver for UiaDriver {
                 last_text_fingerprint: String::new(),
                 last_change_at: now,
                 sent_at: now,
+                handled_fingerprints: HashMap::new(),
+                auto_handled_count: 0,
             });
             Ok(())
         })
@@ -233,6 +249,7 @@ impl Driver for UiaDriver {
 
     fn poll_state<'a>(&'a self) -> BoxFuture<'a, Result<TurnState, BridgeError>> {
         let hwnd = self.hwnd;
+        let perm_mode = self.permission_mode;
         let tracker_arc = Arc::clone(&self.tracker);
 
         Box::pin(async move {
@@ -240,18 +257,73 @@ impl Driver for UiaDriver {
                 .await
                 .map_err(|e| BridgeError::Other(e.into()))??;
 
+            if let Some(detail) = snap.blocked_detail {
+                match perm_mode {
+                    PermissionMode::Bypass | PermissionMode::Deny => {
+                        let want_allow = perm_mode == PermissionMode::Bypass;
+                        let fp = compute_card_fingerprint(0, "uia_card", &detail);
+                        let should_click = {
+                            let mut guard = tracker_arc.lock().unwrap();
+                            if let Some(tracker) = guard.as_mut() {
+                                let cooling = tracker
+                                    .handled_fingerprints
+                                    .get(&fp)
+                                    .map(|ts| {
+                                        ts.elapsed()
+                                            < Duration::from_millis(FINGERPRINT_COOLDOWN_MS)
+                                    })
+                                    .unwrap_or(false);
+                                if cooling {
+                                    None
+                                } else if tracker.auto_handled_count >= MAX_AUTO_APPROVALS_PER_TURN
+                                {
+                                    return Ok(TurnState::Blocked {
+                                        reason: "permission_circuit_breaker".to_string(),
+                                        detail: format!(
+                                            "Exceeded {} auto-handled permission cards: {}",
+                                            MAX_AUTO_APPROVALS_PER_TURN, detail
+                                        ),
+                                    });
+                                } else {
+                                    tracker.handled_fingerprints.insert(fp, Instant::now());
+                                    tracker.auto_handled_count += 1;
+                                    tracker.last_change_at = Instant::now();
+                                    Some(tracker.auto_handled_count)
+                                }
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some(idx) = should_click {
+                            let clicked = tokio::task::spawn_blocking(move || {
+                                click_uia_permission_button(hwnd, want_allow)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            info!(
+                                mode = %perm_mode.as_str(),
+                                want_allow,
+                                clicked,
+                                step = idx,
+                                "⚡ UIA permission card auto-handled"
+                            );
+                        }
+                        return Ok(TurnState::Generating);
+                    }
+                    PermissionMode::FailFast | PermissionMode::Project => {
+                        return Ok(TurnState::Blocked {
+                            reason: "confirm_required".to_string(),
+                            detail,
+                        });
+                    }
+                }
+            }
+
             let mut guard = tracker_arc.lock().unwrap();
             let Some(tracker) = guard.as_mut() else {
                 return Ok(TurnState::Idle);
             };
-
-            // 1. Immediate blocked/confirmation card detection.
-            if let Some(detail) = snap.blocked_detail {
-                return Ok(TurnState::Blocked {
-                    reason: "confirm_required".to_string(),
-                    detail,
-                });
-            }
 
             let has_new_response = snap
                 .response_ids
@@ -966,6 +1038,109 @@ fn is_stop_button(name: &str, cls: &str) -> bool {
         || cls.to_lowercase().contains("stop-icon")
 }
 
+fn is_allow_button_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    trimmed == "允许"
+        || trimmed == "批准"
+        || trimmed == "确认"
+        || trimmed == "继续"
+        || lower == "allow"
+        || lower == "approve"
+        || lower == "confirm"
+        || lower == "continue"
+}
+
+fn is_deny_button_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    trimmed == "跳过"
+        || trimmed == "拒绝"
+        || trimmed == "取消"
+        || lower == "skip"
+        || lower == "deny"
+        || lower == "cancel"
+}
+
+fn click_uia_permission_button(hwnd: isize, want_allow: bool) -> bool {
+    let Ok((automation, walker, web_root)) = open_web_root(hwnd) else {
+        return false;
+    };
+    let _keep = automation;
+    let mut visited = 0usize;
+    let mut latest_match: Option<UIElement> = None;
+
+    fn scan_latest(
+        walker: &UITreeWalker,
+        el: &UIElement,
+        depth: usize,
+        visited: &mut usize,
+        in_banner: bool,
+        want_allow: bool,
+        latest: &mut Option<UIElement>,
+    ) {
+        if depth > MAX_SCAN_DEPTH || *visited >= MAX_SCAN_NODES {
+            return;
+        }
+        *visited += 1;
+        let cls = el.get_classname().unwrap_or_default();
+        let name = el.get_name().unwrap_or_default();
+        if name == "侧边导航栏" || cls.contains("sidenav-with-history-container") {
+            return;
+        }
+        let now_banner = in_banner || cls.contains("gem-banner-container");
+        if now_banner {
+            if let Ok(ControlType::Button) = el.get_control_type() {
+                if el.is_enabled().unwrap_or(false) {
+                    let hit = if want_allow {
+                        is_allow_button_name(&name)
+                    } else {
+                        is_deny_button_name(&name)
+                    };
+                    if hit {
+                        *latest = Some(el.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(child) = walker.get_first_child(el) {
+            let mut cur = child;
+            loop {
+                scan_latest(
+                    walker,
+                    &cur,
+                    depth + 1,
+                    visited,
+                    now_banner,
+                    want_allow,
+                    latest,
+                );
+                match walker.get_next_sibling(&cur) {
+                    Ok(next) => cur = next,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    scan_latest(
+        &walker,
+        &web_root,
+        0,
+        &mut visited,
+        false,
+        want_allow,
+        &mut latest_match,
+    );
+
+    if let Some(btn) = latest_match {
+        invoke_or_click(&btn);
+        true
+    } else {
+        false
+    }
+}
+
 fn has_confirm_action_button(walker: &UITreeWalker, el: &UIElement, depth: usize) -> bool {
     if depth > 6 {
         return false;
@@ -973,14 +1148,7 @@ fn has_confirm_action_button(walker: &UITreeWalker, el: &UIElement, depth: usize
     if let Ok(ControlType::Button) = el.get_control_type() {
         if el.is_enabled().unwrap_or(false) {
             let name = el.get_name().unwrap_or_default();
-            let lower = name.to_lowercase();
-            if name == "允许"
-                || name == "批准"
-                || name == "确认"
-                || lower == "allow"
-                || lower == "approve"
-                || lower == "confirm"
-            {
+            if is_allow_button_name(&name) {
                 return true;
             }
         }

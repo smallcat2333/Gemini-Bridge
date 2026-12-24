@@ -14,4 +14,4 @@ if errorlevel 1 (
 )
 echo.
 echo Done. This window closes in 5 seconds.
-timeout /t 5 >nul
+timeout /t 5 >nul 2>nul || ver >nul

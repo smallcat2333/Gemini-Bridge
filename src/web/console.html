@@ -285,6 +285,8 @@
     <div class="pills">
       <span class="pill"><span class="dot" id="healthDot"></span><span id="healthText">连接中...</span></span>
       <span class="pill" id="modePill">Task Mode</span>
+      <span class="pill" id="permPill">权限: Bypass</span>
+      <span class="pill" id="headlessPill">有头模式</span>
       <span class="pill" id="bridgePill">Tool Bridge: -</span>
       <span class="pill mono" id="endpointPill">-</span>
     </div>
@@ -524,8 +526,16 @@ async function refreshStatus() {
     const d = await r.json();
     const s = d.stats;
     document.getElementById('healthDot').className = 'dot';
-    document.getElementById('healthText').textContent = `在线 · CDP :${s.cdp_port}`;
-    document.getElementById('modePill').textContent = s.default_task_mode ? 'Task Mode (任务)' : 'Chat Mode (对话)';
+    const hostTag = s.cdp_host_label ? ` (${s.cdp_host_label})` : '';
+    document.getElementById('healthText').textContent = `在线 · CDP :${s.cdp_port}${hostTag}`;
+    document.getElementById('modePill').textContent = s.effective_mode === 'task_verified'
+      ? 'Task Mode (任务·已校验)'
+      : (s.effective_mode === 'chat_fallback' ? 'Chat Mode (自动降级)' : (s.default_task_mode ? 'Task Mode (任务)' : 'Chat Mode (对话)'));
+    if (s.permission_mode) {
+      const approved = s.auto_approved_total ?? 0;
+      document.getElementById('permPill').textContent = `权限: ${s.permission_mode}${approved > 0 ? ' · ⚡' + approved : ''}`;
+    }
+    document.getElementById('headlessPill').textContent = s.headless ? '无头模式 (Headless)' : '有头模式';
     document.getElementById('bridgePill').textContent = 'Tool Bridge: ' + (d.tool_bridge ? 'ON' : 'OFF');
     document.getElementById('kpiSlots').textContent = `${s.active_slots} / ${s.max_concurrency}`;
     document.getElementById('kpiQueued').textContent = s.queued;

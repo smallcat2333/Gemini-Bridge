@@ -1,0 +1,63 @@
+# Gemini Bridge
+
+当前版本：**0.2.1**。
+
+面向 Windows 的纯 Rust 本地 AI 网关与命令行桥接器：通过 CDP（Chrome DevTools Protocol）与 UIA 驱动 Gemini Web / `Gemini.exe` 桌面端，对外暴露标准 **OpenAI (`/v1/chat/completions`)** 与 **Anthropic (`/v1/messages`)** 协议接口，并配套原生 **Rust + Tauri v2 Desktop Harness** 控制台。
+
+## 功能一览
+
+| 能力 | 说明 |
+| --- | --- |
+| 双协议本地网关 | 同时兼容 OpenAI Chat Completions 与 Anthropic Messages（含 Claude Code / Cursor / 通用 SDK），支持同步返回与真实增量 SSE 流式输出（含 `ttft_ms` 首字耗时统计）。 |
+| 会话池与并发隔离 | 全局信号量并发槽位控制、1:1 URL 会话绑定（Session Pinning）、LRU 空闲标签页回收与后台预热空白标签页（Standby Tabs）。 |
+| 任务模式校验与宿主识别 | 通过本地端口进程探测与 `/json/version` 自动区分 `Gemini.exe` 桌面客户端与 `Chrome` / `Edge` 宿主；在 `Gemini.exe` 下真实校验「任务模式」DOM 切换，在无任务开关的浏览器宿主下透明降级并如实上报 `effective_mode`。 |
+| 权限模式（Permission Mode） | 默认启用 **Bypass 模式**（自动识别当前轮次的关联文件夹、命令执行等确认卡片并幂等代点「允许」，内置流式防截断守卫、双通道点击回退、单轮 8 次熔断与流水审计），同时支持 `Deny`、`FailFast` 及面向二期权限投射的 `Project` 热切换接口。 |
+| 有头 / 无头热切换 | 支持 `--headless` 及 Harness 顶栏一键切换有头 / 无头（Headless Chrome）模式，无头下自动注入 `1440x900` 视口与标准 UA。 |
+| 多账号限额自动接力 | 支持扫描同一 Profile 下多个 Google 账号槽位（`u/0`、`u/1`...）、探测模型限额，并在触发配额限制时自动接力切换至可用账号。 |
+| Magpie HUD 用量同步 | 请求完成后自动按标准 JSONL 格式实时写入 Flow Coding Magpie HUD 账本（`usage.jsonl`），无需额外配置即可统计账号与模型调用量。 |
+| Tool Call 协议桥接与 CLI 代理 | 支持下发 OpenAI / Anthropic Tools Schema 并解析结构化工具调用；CLI `run` 子命令支持 `stream-json` 事件流与本地 PowerShell / `pi` 执行代理循环。 |
+| 零中断构建换轨 | `build.bat` / `build.ps1` 全程在 `target\build-stage` 独立目录增量编译双端产物，仅在两者均编译成功后秒级原子替换 `target\release\`。 |
+
+## 构建与运行
+
+```powershell
+# 一键增量编译 gemini-bridge.exe 与 gemini-bridge-harness.exe 并完成原子换轨与启动
+.\build.bat
+
+# 仅编译换轨、不自动拉起桌面 Harness 窗口
+.\build.bat -NoLaunch
+
+# 运行单元测试
+cargo test
+```
+
+发布产物位于：
+- 网关与 CLI：`target\release\gemini-bridge.exe`
+- 桌面控制台（Tauri v2）：`target\release\gemini-bridge-harness.exe`
+
+## 常用命令行示例
+
+```powershell
+# 启动本地网关（默认端口 14328，CDP 端口 9222，默认权限策略 bypass）
+.\target\release\gemini-bridge.exe serve --port 14328 --cdp-port 9222 --permission-mode bypass
+
+# 无头模式后台启动网关
+.\target\release\gemini-bridge.exe serve --headless --permission-mode bypass
+
+# 单次 CLI 流式调用（JSONL 事件流输出）
+.\target\release\gemini-bridge.exe run --format stream-json --prompt "总结当前目录结构"
+```
+
+## 关键管理接口
+
+- `GET /api/status`：网关运行指标、CDP 宿主类型、任务模式校验状态、权限模式统计与 Magpie 账本状态。
+- `GET /api/permissions`：查看当前权限策略、累计自动放行/跳过次数、待决投射队列与最近 100 条代点审计记录。
+- `POST /api/permissions/mode`：运行期 0ms 热切换权限策略（`bypass` | `deny` | `fail_fast` | `project`）。
+- `POST /api/permissions/:id/decision`：对 `project` 模式下挂起的权限请求提交远程审批（`allow` | `skip`）。
+- `GET /api/accounts` / `POST /api/quota/check`：多账号槽位管理、自动接力开关与模型配额探测。
+- `GET /api/sessions` / `GET /api/traces`：活跃会话标签页管理与最近 80 条请求全量输入/输出流水审计。
+
+## 版本记录
+
+- **0.2.1**：新增 `PermissionMode` 权限模式引擎（默认 `Bypass` 自动识别权限卡片并幂等代点允许，含流式防截断、双通道点击回退、单轮熔断、流水审计及 Harness 顶栏零重启热切换开关）；补齐 `Gemini.exe` / `Chrome` CDP 宿主识别与任务模式真实 DOM 切换校验；修复单轮 `[USER]` 前缀触发拒答与 UTF-8/Markdown 流式增量计算；支持有头/无头模式切换、多账号配额自动接力与 Magpie HUD 用量账本写入。
+- **0.2.0**：初始化仓库，建立 Gemini Web CDP 会话池、OpenAI/Anthropic 双协议本地网关、UIA 桌面驱动与 Tauri v2 Desktop Harness。

@@ -576,6 +576,11 @@
     color: var(--muted);
     opacity: 0.78;
   }
+  .pill.mode-headless {
+    background: rgba(88, 62, 146, 0.34) !important;
+    border-color: rgba(208, 181, 255, 0.48) !important;
+    color: #e9d5ff;
+  }
 
   button.btn-busy {
     position: relative;
@@ -659,6 +664,10 @@
   <button class="nav-btn" onclick="switchTab('cli', this)">
     <span>CLI / pi 代理实测</span>
   </button>
+  <button class="nav-btn" id="navAccountsBtn" onclick="switchTab('accounts', this)">
+    <span>多账号 & 限额</span>
+    <span class="nav-count" id="navAccCount">1</span>
+  </button>
   <button class="nav-btn" onclick="switchTab('sessions', this)">
     <span>会话池 & 标签页</span>
     <span class="nav-count" id="navSessCount">0</span>
@@ -668,38 +677,50 @@
     <span class="nav-count" id="navTraceCount">0</span>
   </button>
 
-  <div class="sidebar-box">
-    <div>
-      <div>gemini-bridge.exe 路径</div>
-      <input id="binPathInput" placeholder="gemini-bridge.exe" />
-    </div>
-    <div>
-      <div>API Key（可选）</div>
-      <input id="apiKeyInput" type="password" placeholder="Bearer / x-api-key" />
-    </div>
-  </div>
 </aside>
 
 <main>
   <header id="topHeader" data-gw-state="starting">
     <div class="pills">
       <span class="pill state-busy" id="gwPill"><span class="dot warn" id="gwDot"></span><span id="gwText">检测网关中...</span></span>
-      <span class="pill" id="modePill">Task Mode</span>
+      <span class="pill" id="accPill" style="cursor:pointer;" onclick="switchTab('accounts', document.getElementById('navAccountsBtn'))" title="当前活跃 Google 账号（点击管理多账号与限额）">账号: -</span>
+      <span class="pill" id="magpiePill" title="Flow Coding Magpie HUD 用量账本同步状态">HUD: -</span>
+      <span class="pill" id="modePill">Chat Mode</span>
+      <span class="pill" id="permPill" title="Gemini 权限确认卡片策略（支持运行中零延迟热切换）">权限: Bypass</span>
+      <span class="pill" id="headlessPill">有头模式</span>
       <span class="pill mono proc-stopped" id="procPill">未启动</span>
     </div>
     <div class="row">
       <label class="muted" style="font-size:12px;">Port</label>
-      <input id="gwPort" type="number" value="14328" style="width:74px;" />
+      <input id="gwPort" type="number" value="14328" style="width:74px;" onchange="markGatewayDirty()" />
       <label class="muted" style="font-size:12px;">CDP</label>
-      <input id="cdpPort" type="number" value="9222" style="width:70px;" />
+      <input id="cdpPort" type="number" value="9222" style="width:70px;" onchange="markGatewayDirty()" />
       <label class="muted" style="font-size:12px;">并发</label>
-      <input id="maxConc" type="number" value="2" style="width:54px;" />
-      <select id="gwMode">
+      <input id="maxConc" type="number" value="2" style="width:54px;" onchange="markGatewayDirty()" />
+      <select id="gwMode" onchange="markGatewayDirty()">
+        <option value="chat" selected>Chat 模式</option>
         <option value="task">Task 模式</option>
-        <option value="chat">Chat 模式</option>
+      </select>
+      <select id="gwPermMode" onchange="onPermModeChange()" title="Gemini 权限确认卡片策略（如关联文件夹/执行命令）：运行中切换立即热生效，无需重启网关">
+        <option value="bypass" selected>权限: Bypass (代点允许)</option>
+        <option value="deny">权限: Deny (代点跳过)</option>
+        <option value="fail_fast">权限: Fail-Fast (阻塞报错)</option>
+        <option value="project">权限: Project (投射审批)</option>
+      </select>
+      <select id="gwThinking" title="Gemini Web 思考等级" onchange="markGatewayDirty()">
+        <option value="auto" selected>思考: 网页默认</option>
+        <option value="low">思考: 低 (Low)</option>
+        <option value="medium">思考: 中 (Medium)</option>
+        <option value="high">思考: 高 (High)</option>
+      </select>
+      <select id="gwHeadless" onchange="onHeadlessChange()" title="Chrome CDP 运行方式：有头模式显示浏览器窗口（便于登录与观察），无头模式后台静默运行不占任务栏">
+        <option value="false">有头模式</option>
+        <option value="true">无头模式</option>
       </select>
       <button class="ok" id="startGwBtn" onclick="startGateway()">启动网关</button>
+      <button id="restartGwBtn" style="display:none;background:#7c4a12;border-color:#d97706;color:#fef3c7;" onclick="restartGateway()">重启生效</button>
       <button class="danger" id="stopGwBtn" onclick="stopGateway()" disabled>停止</button>
+      <button class="secondary" id="openBrowserBtn" onclick="openBrowserWindow()" title="打开或前置独立 Profile 的 Chrome 调试窗口">打开浏览器</button>
       <button class="secondary" id="glassBtn" onclick="toggleGlass()">磨砂: 开</button>
       <button class="secondary" onclick="refreshAll()">刷新</button>
     </div>
@@ -839,7 +860,7 @@
           </div>
           <div class="row">
             <button class="secondary" onclick="refreshSessions()">刷新</button>
-            <button class="danger" onclick="clearIdleTabs()">释放全部空闲标签页</button>
+            <button class="danger" onclick="clearIdleTabs()">释放空闲标签页 &amp; 回收会话</button>
           </div>
         </div>
         <table>
@@ -848,7 +869,7 @@
               <th>Session Key</th>
               <th>状态</th>
               <th>标签页</th>
-              <th>轮次</th>
+              <th>轮次 / 游标</th>
               <th>空闲</th>
               <th>绑定的 Gemini URL</th>
               <th style="width:84px;">操作</th>
@@ -861,11 +882,74 @@
       </div>
     </section>
 
+    <!-- TAB 4.5: Multi-Account Relay & Quota + Magpie HUD -->
+    <section id="tab-accounts" class="tab">
+      <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);margin-bottom:14px;">
+        <div class="card"><div class="label">当前活跃账号</div><div class="val" id="accKpiActive" style="font-size:15px;">-</div><div class="hint" id="accKpiActiveSub">等待网关同步</div></div>
+        <div class="card"><div class="label">可用 / 总账号</div><div class="val" id="accKpiCount">-</div><div class="hint">按优先级 A → B → C 排班</div></div>
+        <div class="card"><div class="label">自动接力次数</div><div class="val" id="accKpiRelays">0</div><div class="hint" id="accKpiRelayState">A 用完自动切 B</div></div>
+        <div class="card"><div class="label">Magpie HUD 同步</div><div class="val" id="accKpiMagpie">-</div><div class="hint" id="accKpiMagpieSub">FC 用量账本直写</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">多账号切换 & 限额探测（A → B 自动接力）</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">基于 Chrome 多账号槽位 <code>/u/0/app</code>、<code>/u/1/app</code>… 实时检测限额弹窗并自动切换至下一个可用账号重试</div>
+          </div>
+          <div class="row">
+            <button class="secondary" id="relayToggleBtn" onclick="toggleAutoRelay()">自动接力: 开</button>
+            <button class="secondary" id="discoverAccBtn" onclick="discoverAccounts()">扫描已登录账号</button>
+            <button class="ok" id="checkAllQuotaBtn" onclick="checkAllQuota()">查全部限额</button>
+            <button class="secondary" onclick="openAddAccountLogin()">登录新账号</button>
+            <button class="secondary" onclick="resetAccountQuota(null)">重置全部冷却</button>
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:12px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid var(--border);">
+          <span class="muted" style="font-size:12px;">手动添加账号槽位:</span>
+          <label class="muted" style="font-size:12px;">u/</label>
+          <input id="addAccAuthuser" type="number" min="0" max="20" value="1" style="width:62px;" />
+          <input id="addAccLabel" type="text" placeholder="备注名（如 账号 B / 备用）" style="width:190px;" />
+          <label class="muted" style="font-size:12px;">优先级</label>
+          <input id="addAccPriority" type="number" min="0" max="99" placeholder="默认=槽位" style="width:88px;" />
+          <button class="secondary" onclick="addAccountSlot()">添加 / 更新</button>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th style="width:150px;">账号 / 槽位</th>
+              <th style="width:180px;">邮箱 & 订阅等级</th>
+              <th style="width:120px;">状态 / 冷却</th>
+              <th style="width:120px;">累计请求 / Token</th>
+              <th>模型限额与提示</th>
+              <th style="width:210px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="accountsBody">
+            <tr><td colspan="6" class="muted">等待网关连接...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Flow Coding · Magpie HUD 用量接入</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">无需改动 FC 代码：Gemini Bridge 每次请求完成后直接追加标准 JSONL 记录到 Magpie 账本，FC 内置 HUD 自动统计 Token、首字耗时、账号与接力次数</div>
+          </div>
+          <button class="secondary" onclick="refreshAccounts()">刷新状态</button>
+        </div>
+        <div class="mono" id="magpieInfoBox" style="font-size:12px;padding:10px 12px;border-radius:10px;background:rgba(0,0,0,0.22);border:1px solid var(--border);line-height:1.7;">等待网关同步 Magpie HUD 路径...</div>
+      </div>
+    </section>
+
     <!-- TAB 5: Traces & Native Gateway Logs -->
     <section id="tab-logs" class="tab">
       <div class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">网关请求流水（最近 80 条）</h2>
+          <h2 class="panel-title">网关请求流水（最近 80 条 · 含 8KB 完整输入输出）</h2>
           <div class="row">
             <button class="secondary" onclick="refreshTraces()">刷新</button>
             <button class="danger" onclick="clearTraces()">清空流水</button>
@@ -877,19 +961,28 @@
               <th style="width:82px;">时间</th>
               <th style="width:92px;">协议</th>
               <th style="width:130px;">模型</th>
-              <th style="width:120px;">Session</th>
+              <th style="width:110px;">账号</th>
+              <th style="width:110px;">Session</th>
               <th style="width:74px;">模式</th>
-              <th style="width:60px;">Tools</th>
+              <th style="width:56px;">Tools</th>
               <th style="width:80px;">耗时</th>
               <th style="width:68px;">状态</th>
               <th>输入摘要</th>
             </tr>
           </thead>
           <tbody id="tracesBody">
-            <tr><td colspan="9" class="muted">暂无请求记录</td></tr>
+            <tr><td colspan="10" class="muted">暂无请求记录</td></tr>
           </tbody>
         </table>
-        <pre id="traceDetail">点击任意请求行查看详情...</pre>
+        <div class="row" style="margin-top:10px;justify-content:space-between;">
+          <div class="row">
+            <button class="secondary" id="trViewAll" onclick="setTraceView('all')" style="padding:4px 10px;font-size:12px;">全部详情</button>
+            <button class="secondary" id="trViewOut" onclick="setTraceView('out')" style="padding:4px 10px;font-size:12px;">完整输出</button>
+            <button class="secondary" id="trViewIn" onclick="setTraceView('in')" style="padding:4px 10px;font-size:12px;">完整输入</button>
+          </div>
+          <button class="secondary" onclick="copyTraceDetail()" style="padding:4px 10px;font-size:12px;">复制当前详情</button>
+        </div>
+        <pre id="traceDetail" style="max-height:340px;">点击任意请求行查看完整输入、输出与元数据...</pre>
       </div>
 
       <div class="panel">
@@ -907,15 +1000,36 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+const PERSIST_FIELDS = ['gwPort', 'cdpPort', 'maxConc', 'gwMode', 'gwThinking', 'suiteModel', 'pgProto', 'pgModel'];
+function initPersistedSettings() {
+  for (const id of PERSIST_FIELDS) {
+    const saved = localStorage.getItem('gb_cfg_' + id);
+    const el = document.getElementById(id);
+    if (saved !== null && el) el.value = saved;
+    if (el) {
+      const save = () => localStorage.setItem('gb_cfg_' + id, el.value);
+      el.addEventListener('change', save);
+      el.addEventListener('input', save);
+    }
+  }
+}
+
 function gatewayPort() {
   return Number(document.getElementById('gwPort').value || 14328);
 }
+let detectedBinaryPath = 'gemini-bridge.exe';
 function apiKey() {
-  return document.getElementById('apiKeyInput').value.trim() || null;
+  return null;
+}
+
+function checkLoginRequiredHint(bodyStr) {
+  if (typeof bodyStr === 'string' && bodyStr.includes('LOGIN_REQUIRED')) {
+    showToast('检测到 Chrome 尚未登录 Google 账号，请点击右上角「打开浏览器」完成登录', 'warn');
+  }
 }
 
 async function gwFetch(method, path, bodyObj = null, sessionId = null) {
-  return await invoke('gateway_http', {
+  const res = await invoke('gateway_http', {
     args: {
       port: gatewayPort(),
       method,
@@ -925,6 +1039,8 @@ async function gwFetch(method, path, bodyObj = null, sessionId = null) {
       session_id: sessionId,
     }
   });
+  if (!res.ok) checkLoginRequiredHint(res.body);
+  return res;
 }
 
 function switchTab(id, btn) {
@@ -932,6 +1048,7 @@ function switchTab(id, btn) {
   document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
   document.getElementById('tab-' + id).classList.add('active');
   if (btn) btn.classList.add('active');
+  if (id === 'accounts') refreshAccounts();
   if (id === 'sessions') refreshSessions();
   if (id === 'logs') refreshTraces();
 }
@@ -940,7 +1057,96 @@ function switchTab(id, btn) {
 // Gateway Lifecycle & Clear State Feedback
 // ============================================================================
 let gwTransition = null; // null | 'starting' | 'stopping'
+let gwRuntimeState = { online: false, managed: false, headless: null };
+let gwInitialSynced = false;
+let gwConfigDirty = false;
 let toastTimer = null;
+
+function isHeadlessSelected() {
+  return document.getElementById('gwHeadless').value === 'true';
+}
+
+function renderHeadlessPill(headless, isOnline = true) {
+  const pill = document.getElementById('headlessPill');
+  const openBtn = document.getElementById('openBrowserBtn');
+  if (!pill) return;
+  if (headless) {
+    pill.className = 'pill mode-headless';
+    pill.textContent = isOnline ? '无头模式 (Headless)' : '预设: 无头模式';
+    if (openBtn) {
+      openBtn.title = '当前为无头模式（无可见窗口），如需手动登录请先切换为「有头模式」';
+    }
+  } else {
+    pill.className = 'pill';
+    pill.textContent = isOnline ? '有头模式' : '预设: 有头模式';
+    if (openBtn) {
+      openBtn.title = '打开或前置独立 Profile 的 Chrome 调试窗口';
+    }
+  }
+}
+
+function formatPermShort(mode) {
+  if (mode === 'bypass') return 'Bypass (自动允许)';
+  if (mode === 'deny') return 'Deny (自动跳过)';
+  if (mode === 'fail_fast') return 'Fail-Fast (阻塞)';
+  if (mode === 'project') return 'Project (投射)';
+  return mode || 'Bypass';
+}
+
+function renderPermPill(mode, approved = 0, skipped = 0, pending = 0, isOnline = true) {
+  const pill = document.getElementById('permPill');
+  if (!pill) return;
+  const label = mode === 'bypass' ? 'Bypass' : (mode === 'deny' ? 'Deny' : (mode === 'fail_fast' ? 'Fail-Fast' : (mode === 'project' ? 'Project' : mode)));
+  const statSuffix = isOnline && (approved > 0 || skipped > 0 || pending > 0)
+    ? ` · ⚡${approved}${skipped > 0 ? '/' + skipped : ''}${pending > 0 ? ' (待审 ' + pending + ')' : ''}`
+    : '';
+  pill.textContent = `${isOnline ? '权限' : '预设权限'}: ${label}${statSuffix}`;
+  pill.title = `权限策略: ${formatPermShort(mode)} | 累计自动允许: ${approved} 次 | 自动跳过: ${skipped} 次 | 待投射审批: ${pending}`;
+}
+
+async function onPermModeChange() {
+  const mode = document.getElementById('gwPermMode').value || 'bypass';
+  localStorage.setItem('gb_perm_mode', mode);
+  if (!gwRuntimeState.online) {
+    renderPermPill(mode, 0, 0, 0, false);
+    showToast(`已预设权限模式为 ${formatPermShort(mode)}`, 'ok');
+    return;
+  }
+  try {
+    const r = await gwFetch('POST', '/api/permissions/mode', { mode });
+    if (r.ok) {
+      renderPermPill(mode, 0, 0, 0, true);
+      showToast(`已热切换权限策略为 ${formatPermShort(mode)}（零重启立即生效）`, 'ok');
+      refreshStatus();
+    } else {
+      showToast('切换权限模式失败: ' + r.body, 'err');
+    }
+  } catch (e) {
+    showToast('切换权限模式异常: ' + e, 'err');
+  }
+}
+
+function markGatewayDirty() {
+  if (gwRuntimeState.online) {
+    gwConfigDirty = true;
+    const restartBtn = document.getElementById('restartGwBtn');
+    if (restartBtn) restartBtn.style.display = 'inline-block';
+  }
+}
+
+async function onHeadlessChange() {
+  const wantHeadless = isHeadlessSelected();
+  localStorage.setItem('gb_headless', String(wantHeadless));
+  if (!gwRuntimeState.online) {
+    renderHeadlessPill(wantHeadless, false);
+    showToast(wantHeadless ? '已设为无头模式，点击「启动网关」即可后台静默运行' : '已设为有头模式，启动网关时将显示浏览器窗口', 'ok');
+    return;
+  }
+  if (gwRuntimeState.headless === wantHeadless) {
+    return;
+  }
+  await restartGateway(wantHeadless ? '正在切换为无头模式并重启网关...' : '正在切换为有头模式并恢复浏览器窗口...');
+}
 
 function showToast(msg, kind = 'ok') {
   let el = document.getElementById('appToast');
@@ -958,7 +1164,7 @@ function showToast(msg, kind = 'ok') {
   toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
 }
 
-function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, taskMode = null }) {
+function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, cdpHostLabel = null, taskMode = null, effectiveMode = null, headless = null, statusText = null }) {
   const header = document.getElementById('topHeader');
   const gwPill = document.getElementById('gwPill');
   const gwDot = document.getElementById('gwDot');
@@ -966,6 +1172,7 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, ta
   const procPill = document.getElementById('procPill');
   const modePill = document.getElementById('modePill');
   const startBtn = document.getElementById('startGwBtn');
+  const restartBtn = document.getElementById('restartGwBtn');
   const stopBtn = document.getElementById('stopGwBtn');
   const kpiGrid = document.getElementById('kpiGrid');
 
@@ -976,12 +1183,13 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, ta
   if (phase === 'starting') {
     gwPill.className = 'pill state-busy';
     gwDot.className = 'dot warn';
-    gwText.textContent = '正在启动网关...';
+    gwText.textContent = statusText || '正在启动网关...';
     procPill.className = 'pill mono proc-external';
     procPill.textContent = pid ? `启动中 · PID ${pid}` : '启动中...';
     startBtn.disabled = true;
     startBtn.classList.add('btn-busy');
     startBtn.textContent = '启动中...';
+    if (restartBtn) restartBtn.style.display = 'none';
     stopBtn.disabled = true;
     stopBtn.textContent = '停止';
     return;
@@ -990,11 +1198,12 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, ta
   if (phase === 'stopping') {
     gwPill.className = 'pill state-busy';
     gwDot.className = 'dot warn';
-    gwText.textContent = '正在停止网关...';
+    gwText.textContent = statusText || '正在停止网关...';
     procPill.className = 'pill mono proc-stopped';
     procPill.textContent = '停止中...';
     startBtn.disabled = true;
     startBtn.textContent = '启动网关';
+    if (restartBtn) restartBtn.style.display = 'none';
     stopBtn.disabled = true;
     stopBtn.classList.add('btn-busy');
     stopBtn.textContent = '停止中...';
@@ -1002,11 +1211,20 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, ta
   }
 
   if (phase === 'online') {
+    gwRuntimeState = { online: true, managed, headless: Boolean(headless) };
     gwPill.className = 'pill state-online';
     gwDot.className = 'dot';
-    gwText.textContent = `运行中 · :${gatewayPort()} · CDP :${cdpPort ?? '-'}`;
-    if (taskMode !== null) {
+    const hostTag = cdpHostLabel ? ` (${cdpHostLabel})` : '';
+    gwText.textContent = `运行中 · :${gatewayPort()} · CDP :${cdpPort ?? '-'}${hostTag}`;
+    if (effectiveMode === 'task_verified') {
+      modePill.textContent = 'Task Mode (任务·已校验)';
+    } else if (effectiveMode === 'chat_fallback') {
+      modePill.textContent = 'Chat Mode (Chrome无任务开关·自动降级)';
+    } else if (taskMode !== null) {
       modePill.textContent = taskMode ? 'Task Mode (任务)' : 'Chat Mode (对话)';
+    }
+    if (headless !== null) {
+      renderHeadlessPill(Boolean(headless), true);
     }
     if (managed) {
       procPill.className = 'pill mono proc-managed';
@@ -1016,61 +1234,80 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, ta
     } else {
       procPill.className = 'pill mono proc-external';
       procPill.textContent = '外部运行中（非托管）';
-      stopBtn.disabled = true;
-      stopBtn.title = '当前端口由外部进程启动，请在原终端中停止';
+      stopBtn.disabled = false;
+      stopBtn.title = '停止当前本机外部运行的 gemini-bridge 网关进程';
     }
     startBtn.disabled = true;
     startBtn.classList.add('is-running');
     startBtn.textContent = '运行中';
+    if (restartBtn) restartBtn.style.display = gwConfigDirty ? 'inline-block' : 'none';
     stopBtn.textContent = '停止';
     kpiGrid.classList.remove('is-offline');
     return;
   }
 
   // offline
+  gwRuntimeState = { online: false, managed: false, headless: null };
+  gwConfigDirty = false;
   gwPill.className = 'pill state-offline';
   gwDot.className = 'dot err';
   gwText.textContent = '网关已停止';
   procPill.className = 'pill mono proc-stopped';
   procPill.textContent = '未运行';
+  renderHeadlessPill(isHeadlessSelected(), false);
+  renderPermPill(document.getElementById('gwPermMode')?.value || 'bypass', 0, 0, 0, false);
   startBtn.disabled = false;
   startBtn.textContent = '启动网关';
+  if (restartBtn) restartBtn.style.display = 'none';
   stopBtn.disabled = !managed;
   stopBtn.title = managed ? '强制终止托管进程' : '网关未运行';
   stopBtn.textContent = '停止';
   kpiGrid.classList.add('is-offline');
 }
 
+async function launchGatewayInternal(customStatusText = null) {
+  const wantHeadless = isHeadlessSelected();
+  const permMode = document.getElementById('gwPermMode')?.value || 'bypass';
+  localStorage.setItem('gb_headless', String(wantHeadless));
+  localStorage.setItem('gb_perm_mode', permMode);
+  applyGatewayUi({ phase: 'starting', statusText: customStatusText });
+  const res = await invoke('start_gateway', {
+    args: {
+      binary_path: detectedBinaryPath,
+      host: '127.0.0.1',
+      port: gatewayPort(),
+      cdp_port: Number(document.getElementById('cdpPort').value || 9222),
+      max_concurrency: Number(document.getElementById('maxConc').value || 2),
+      mode: document.getElementById('gwMode').value,
+      permission_mode: permMode,
+      thinking: document.getElementById('gwThinking').value,
+      headless: wantHeadless,
+      api_key: apiKey(),
+    }
+  });
+  applyGatewayUi({ phase: 'starting', pid: res.pid ?? null, statusText: customStatusText });
+  let online = false;
+  for (let i = 0; i < 35; i++) {
+    await new Promise(r => setTimeout(r, 400));
+    try {
+      await gwFetch('GET', '/api/status');
+      online = true;
+      break;
+    } catch (_) {}
+  }
+  gwConfigDirty = false;
+  return { res, online, wantHeadless };
+}
+
 async function startGateway() {
   if (gwTransition) return;
   gwTransition = 'starting';
-  applyGatewayUi({ phase: 'starting' });
   try {
-    const res = await invoke('start_gateway', {
-      args: {
-        binary_path: document.getElementById('binPathInput').value.trim() || 'gemini-bridge.exe',
-        host: '127.0.0.1',
-        port: gatewayPort(),
-        cdp_port: Number(document.getElementById('cdpPort').value || 9222),
-        max_concurrency: Number(document.getElementById('maxConc').value || 2),
-        mode: document.getElementById('gwMode').value,
-        api_key: apiKey(),
-      }
-    });
-    applyGatewayUi({ phase: 'starting', pid: res.pid ?? null });
-    let online = false;
-    for (let i = 0; i < 20; i++) {
-      await new Promise(r => setTimeout(r, 400));
-      try {
-        await gwFetch('GET', '/api/status');
-        online = true;
-        break;
-      } catch (_) {}
-    }
+    const { res, online, wantHeadless } = await launchGatewayInternal();
     gwTransition = null;
     await refreshAll();
     if (online) {
-      showToast(`网关已启动 (PID ${res.pid ?? '?'})`, 'ok');
+      showToast(`网关已启动 (PID ${res.pid ?? '?'} · ${wantHeadless ? '无头模式' : '有头模式'})`, 'ok');
     } else {
       showToast('网关进程已拉起，但端口尚未就绪，请查看「请求流水 & 日志」', 'warn');
     }
@@ -1078,6 +1315,29 @@ async function startGateway() {
     gwTransition = null;
     appendGwLog('[error] ' + e);
     showToast('启动失败：' + e, 'err');
+    await refreshStatus();
+  }
+}
+
+async function restartGateway(customMsg = null) {
+  if (gwTransition) return;
+  gwTransition = 'starting';
+  applyGatewayUi({ phase: 'stopping', statusText: customMsg || '正在重启网关以应用新配置...' });
+  try {
+    await invoke('stop_gateway');
+    await new Promise(r => setTimeout(r, 380));
+    const { res, online, wantHeadless } = await launchGatewayInternal(customMsg || '正在重新拉起网关与 Chrome CDP...');
+    gwTransition = null;
+    await refreshAll();
+    if (online) {
+      showToast(`已切换生效 (PID ${res.pid ?? '?'} · ${wantHeadless ? '无头模式 Headless' : '有头模式'})`, 'ok');
+    } else {
+      showToast('网关重启中，端口尚未就绪，请查看日志', 'warn');
+    }
+  } catch (e) {
+    gwTransition = null;
+    appendGwLog('[error] ' + e);
+    showToast('重启失败：' + e, 'err');
     await refreshStatus();
   }
 }
@@ -1091,12 +1351,30 @@ async function stopGateway() {
     await new Promise(r => setTimeout(r, 450));
     gwTransition = null;
     await refreshAll();
-    showToast('托管网关已停止', 'ok');
+    showToast('网关已停止', 'ok');
   } catch (e) {
     gwTransition = null;
     appendGwLog('[error] ' + e);
     showToast('停止失败：' + e, 'err');
     await refreshStatus();
+  }
+}
+
+async function openBrowserWindow() {
+  if (gwRuntimeState.online && gwRuntimeState.headless) {
+    showToast('当前为无头模式（无可见窗口），如需登录或查看页面请先在顶栏切换为「有头模式」', 'warn');
+    return;
+  }
+  try {
+    const msg = await invoke('open_chrome_browser', {
+      args: {
+        gateway_port: gatewayPort(),
+        cdp_port: Number(document.getElementById('cdpPort').value || 9222),
+      }
+    });
+    showToast(msg, 'ok');
+  } catch (e) {
+    showToast(String(e), 'warn');
   }
 }
 
@@ -1141,12 +1419,44 @@ async function refreshStatus() {
     const r = await gwFetch('GET', '/api/status');
     const d = JSON.parse(r.body);
     const s = d.stats;
+    if (!gwInitialSynced) {
+      gwInitialSynced = true;
+      if (typeof s.headless === 'boolean') {
+        document.getElementById('gwHeadless').value = String(s.headless);
+        localStorage.setItem('gb_headless', String(s.headless));
+      }
+      if (typeof s.default_task_mode === 'boolean') {
+        document.getElementById('gwMode').value = s.default_task_mode ? 'task' : 'chat';
+      }
+      if (s.permission_mode) {
+        document.getElementById('gwPermMode').value = s.permission_mode;
+        localStorage.setItem('gb_perm_mode', s.permission_mode);
+      }
+      if (s.default_thinking_level) {
+        document.getElementById('gwThinking').value = s.default_thinking_level;
+      }
+    }
+    if (s.permission_mode) {
+      if (document.activeElement !== document.getElementById('gwPermMode')) {
+        document.getElementById('gwPermMode').value = s.permission_mode;
+      }
+      renderPermPill(
+        s.permission_mode,
+        s.auto_approved_total ?? 0,
+        s.auto_skipped_total ?? 0,
+        s.pending_permissions ?? 0,
+        true
+      );
+    }
     applyGatewayUi({
       phase: 'online',
       managed,
       pid,
       cdpPort: s.cdp_port,
+      cdpHostLabel: s.cdp_host_label || null,
       taskMode: s.default_task_mode,
+      effectiveMode: s.effective_mode || null,
+      headless: Boolean(s.headless),
     });
     setBumpText('kpiSlots', `${s.active_slots} / ${s.max_concurrency}`);
     setBumpText('kpiQueued', s.queued);
@@ -1156,6 +1466,21 @@ async function refreshStatus() {
     document.getElementById('kpiErrRate').textContent = `成功率 ${rate}%`;
     setBumpText('kpiCooldown', s.cooldown_remaining_ms > 0 ? `${Math.ceil(s.cooldown_remaining_ms/1000)}s` : '正常');
     setBumpText('navSessCount', s.pinned_sessions);
+    if (typeof s.account_count === 'number') {
+      setBumpText('navAccCount', `${s.ready_accounts ?? s.account_count}/${s.account_count}`);
+      const accName = s.active_account_display || s.active_account_id || '-';
+      const accPill = document.getElementById('accPill');
+      if (accPill) accPill.textContent = `账号: ${accName.length > 22 ? accName.slice(0, 22) + '…' : accName}`;
+    }
+    if (d.magpie_usage) {
+      lastMagpieStatus = d.magpie_usage;
+      const mp = document.getElementById('magpiePill');
+      if (mp) {
+        mp.textContent = d.magpie_usage.enabled ? `HUD: ${d.magpie_usage.records_written} 条` : 'HUD: 关闭';
+        mp.title = `Magpie HUD 账本: ${d.magpie_usage.path}` + (d.magpie_usage.last_error ? ` (错误: ${d.magpie_usage.last_error})` : '');
+      }
+      renderMagpieInfo(d.magpie_usage);
+    }
   } catch (e) {
     applyGatewayUi({ phase: 'offline', managed, pid });
     document.getElementById('kpiSlots').textContent = '-';
@@ -1164,6 +1489,10 @@ async function refreshStatus() {
     document.getElementById('kpiReqs').textContent = '-';
     document.getElementById('kpiErrRate').textContent = '网关未运行';
     document.getElementById('kpiCooldown').textContent = '离线';
+    const accPill = document.getElementById('accPill');
+    if (accPill) accPill.textContent = '账号: 离线';
+    const mp = document.getElementById('magpiePill');
+    if (mp) mp.textContent = 'HUD: 离线';
   }
 }
 
@@ -1183,7 +1512,7 @@ async function refreshSessions() {
         <td class="mono">${esc(s.session_key)}</td>
         <td><span class="badge ${s.busy ? 'running' : 'pass'}">${s.busy ? '执行中' : '空闲'}</span></td>
         <td>${s.has_warm_tab ? '热标签页' : '已回收'}</td>
-        <td>${s.turn_count}</td>
+        <td>${s.turn_count}${s.synced_messages !== undefined ? ' / ' + s.synced_messages : ''}</td>
         <td>${s.idle_secs}s</td>
         <td class="mono">${esc(s.chat_url || '-')}</td>
         <td><button class="danger" style="padding:3px 8px;font-size:11.5px;" onclick="closeSession('${esc(s.session_key)}')">关闭</button></td>
@@ -1205,6 +1534,28 @@ async function clearIdleTabs() {
 }
 
 let lastTraces = [];
+let selectedTraceIdx = -1;
+let traceViewMode = 'all';
+
+function formatTraceView(t) {
+  if (!t) return '点击任意请求行查看完整输入、输出与元数据...';
+  if (traceViewMode === 'out') return t.full_output || t.output_preview || '(空输出)';
+  if (traceViewMode === 'in') return t.full_input || t.input_preview || '(空输入)';
+  return JSON.stringify(t, null, 2);
+}
+
+function setTraceView(mode) {
+  traceViewMode = mode;
+  if (selectedTraceIdx >= 0 && lastTraces[selectedTraceIdx]) {
+    document.getElementById('traceDetail').textContent = formatTraceView(lastTraces[selectedTraceIdx]);
+  }
+}
+
+function copyTraceDetail() {
+  const txt = document.getElementById('traceDetail').textContent || '';
+  navigator.clipboard.writeText(txt).then(() => showToast('已复制流水详情', 'ok')).catch(() => {});
+}
+
 async function refreshTraces() {
   try {
     const r = await gwFetch('GET', '/api/traces');
@@ -1213,18 +1564,19 @@ async function refreshTraces() {
     setBumpText('navTraceCount', lastTraces.length);
     const body = document.getElementById('tracesBody');
     if (!lastTraces.length) {
-      body.innerHTML = '<tr><td colspan="9" class="muted">暂无请求记录</td></tr>';
+      body.innerHTML = '<tr><td colspan="10" class="muted">暂无请求记录</td></tr>';
       return;
     }
     body.innerHTML = lastTraces.map((t, i) => `
       <tr style="cursor:pointer;" onclick="showTrace(${i})">
         <td class="mono">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
-        <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span></td>
+        <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span>${(t.permissions_handled && t.permissions_handled.length) ? ` <span class="badge pass" title="自动处理权限确认卡 ${t.permissions_handled.length} 次 (${esc(t.permission_mode || 'bypass')})">⚡×${t.permissions_handled.length}</span>` : ''}</td>
         <td class="mono">${esc(t.model)}</td>
+        <td class="mono" title="${esc(t.account || '-')}">${esc((t.account || '-').slice(0, 14))}${t.tries > 1 ? ` <span class="badge running" title="自动接力重试次数">×${t.tries}</span>` : ''}</td>
         <td class="mono">${esc((t.session_key || '-').slice(0, 14))}</td>
-        <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : '<span class="badge idle">全量</span>'}</td>
+        <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : (t.used_standby_tab ? '<span class="badge pass">预热</span>' : '<span class="badge idle">全量</span>')}</td>
         <td>${t.tool_calls_count}</td>
-        <td class="mono">${t.duration_ms}ms</td>
+        <td class="mono" title="TTFT / 总耗时">${t.ttft_ms ? `${t.ttft_ms}/${t.duration_ms}ms` : `${t.duration_ms}ms`}</td>
         <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span></td>
         <td class="muted">${esc(t.input_preview)}</td>
       </tr>
@@ -1233,16 +1585,270 @@ async function refreshTraces() {
 }
 
 function showTrace(i) {
-  if (lastTraces[i]) document.getElementById('traceDetail').textContent = JSON.stringify(lastTraces[i], null, 2);
+  selectedTraceIdx = i;
+  if (lastTraces[i]) document.getElementById('traceDetail').textContent = formatTraceView(lastTraces[i]);
 }
 
 async function clearTraces() {
   await gwFetch('DELETE', '/api/traces');
+  selectedTraceIdx = -1;
   refreshTraces();
   document.getElementById('traceDetail').textContent = '已清空流水。';
 }
 
-function refreshAll() { refreshStatus(); refreshSessions(); refreshTraces(); }
+// ============================================================================
+// Multi-Account Relay, Quota Probing & Magpie HUD Status
+// ============================================================================
+let lastAutoRelay = true;
+let lastMagpieStatus = null;
+
+function renderMagpieInfo(m) {
+  const box = document.getElementById('magpieInfoBox');
+  const kpi = document.getElementById('accKpiMagpie');
+  const sub = document.getElementById('accKpiMagpieSub');
+  if (!m) return;
+  if (kpi) kpi.textContent = m.enabled ? `${m.records_written} 条` : '已关闭';
+  if (sub) sub.textContent = m.last_error ? '写入异常' : (m.enabled ? '实时写入 usage.jsonl' : '已通过参数禁用');
+  if (box) {
+    box.innerHTML = [
+      `状态: <span class="badge ${m.enabled ? 'pass' : 'idle'}">${m.enabled ? '已启用 (直写 Magpie 账本)' : '已禁用'}</span>`,
+      `账本路径: <strong>${esc(m.path || '-')}</strong>`,
+      `本次会话已写入记录: <strong>${m.records_written ?? 0}</strong> 条`,
+      m.last_error ? `<span style="color:#fca5a5;">最近错误: ${esc(m.last_error)}</span>` : '说明: provider 标记为 <code>gemini-bridge</code>，providerAccount 自动写入当前 Google 账号，Flow Coding Magpie HUD 无需任何修改即可自动读取统计。'
+    ].join('<br/>');
+  }
+}
+
+function formatAccountStatusBadge(st) {
+  if (st === 'ready') return '<span class="badge pass">可用</span>';
+  if (st === 'exhausted') return '<span class="badge fail">限额用尽</span>';
+  if (st === 'cooldown') return '<span class="badge running">冷却中</span>';
+  if (st === 'login_required') return '<span class="badge fail">需登录</span>';
+  if (st === 'disabled') return '<span class="badge idle">已禁用</span>';
+  return `<span class="badge idle">${esc(st || '-')}</span>`;
+}
+
+function formatDurationShort(secs) {
+  if (!secs || secs <= 0) return '';
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  const h = Math.floor(m / 60);
+  if (h > 0) return `${h}h ${m % 60}m`;
+  return `${m}m ${secs % 60}s`;
+}
+
+async function refreshAccounts() {
+  try {
+    const r = await gwFetch('GET', '/api/accounts');
+    const d = JSON.parse(r.body);
+    const list = d.accounts || [];
+    lastAutoRelay = Boolean(d.auto_relay);
+    const readyCount = list.filter(a => a.enabled && a.status === 'ready').length;
+    const activeAcc = list.find(a => a.active) || list[0];
+
+    setBumpText('navAccCount', `${readyCount}/${list.length}`);
+    const kpiActive = document.getElementById('accKpiActive');
+    const kpiActiveSub = document.getElementById('accKpiActiveSub');
+    if (kpiActive) kpiActive.textContent = activeAcc ? (activeAcc.email || activeAcc.label) : '-';
+    if (kpiActiveSub) kpiActiveSub.textContent = activeAcc ? `${activeAcc.id} · u/${activeAcc.authuser}${activeAcc.plan_tier ? ' · ' + activeAcc.plan_tier : ''}` : '无账号';
+    setBumpText('accKpiCount', `${readyCount} / ${list.length}`);
+    setBumpText('accKpiRelays', d.relay_count ?? 0);
+    const kpiRelayState = document.getElementById('accKpiRelayState');
+    if (kpiRelayState) kpiRelayState.textContent = lastAutoRelay ? '已开启：A 用完自动切 B' : '已关闭：仅使用当前账号';
+    const relayBtn = document.getElementById('relayToggleBtn');
+    if (relayBtn) relayBtn.textContent = `自动接力: ${lastAutoRelay ? '开' : '关'}`;
+    if (lastMagpieStatus) renderMagpieInfo(lastMagpieStatus);
+
+    const body = document.getElementById('accountsBody');
+    if (!body) return;
+    if (!list.length) {
+      body.innerHTML = '<tr><td colspan="6" class="muted">暂无已配置账号，请点击「扫描已登录账号」或手动添加槽位</td></tr>';
+      return;
+    }
+    body.innerHTML = list.map(a => {
+      const report = a.quota_report;
+      const modelsHtml = (report && report.models && report.models.length)
+        ? report.models.map(m => `<span class="badge ${m.available ? 'pass' : 'fail'}" style="margin:2px 4px 2px 0;" title="${esc(m.note || '')}">${esc(m.name)}${m.available ? '' : ' (限额)'}</span>`).join('')
+        : '';
+      const bannersHtml = (report && report.banners && report.banners.length)
+        ? `<div class="muted" style="font-size:11.5px;margin-top:3px;color:#fcd34d;">${esc(report.banners[0].slice(0, 110))}</div>`
+        : '';
+      const exhaustedHtml = (a.exhausted_models && a.exhausted_models.length)
+        ? `<div style="font-size:11.5px;color:#fca5a5;margin-top:2px;">受限模型: ${esc(a.exhausted_models.join(', '))}</div>`
+        : '';
+      const hintHtml = a.reset_hint
+        ? `<div class="muted" style="font-size:11.5px;margin-top:2px;">恢复提示: ${esc(a.reset_hint)}</div>`
+        : '';
+      const errHtml = a.last_error
+        ? `<div style="font-size:11.5px;color:#fca5a5;margin-top:2px;">${esc(a.last_error.slice(0, 90))}</div>`
+        : '';
+      const quotaCell = (modelsHtml || bannersHtml || exhaustedHtml || hintHtml || errHtml)
+        ? `${modelsHtml}${exhaustedHtml}${bannersHtml}${hintHtml}${errHtml}`
+        : '<span class="muted">尚未探测（点击「查限额」）</span>';
+      const cdStr = a.cooldown_remaining_secs > 0 ? `<div class="mono muted" style="font-size:11.5px;margin-top:3px;">剩余 ${formatDurationShort(a.cooldown_remaining_secs)}</div>` : '';
+      return `
+        <tr style="${a.active ? 'background:rgba(59,130,246,0.08);' : ''}">
+          <td>
+            <div><strong>${esc(a.label)}</strong> ${a.active ? '<span class="badge pass">当前</span>' : ''}</div>
+            <div class="mono muted" style="font-size:11.5px;">${esc(a.id)} · u/${a.authuser} · P${a.priority}</div>
+          </td>
+          <td>
+            <div class="mono" style="font-size:12px;">${esc(a.email || '未探测')}</div>
+            <div class="muted" style="font-size:11.5px;">${a.plan_tier ? `<span class="badge idle">${esc(a.plan_tier)}</span>` : '点击查限额识别'}</div>
+          </td>
+          <td>${formatAccountStatusBadge(a.status)}${cdStr}</td>
+          <td class="mono" style="font-size:12px;">
+            <div>${a.requests} 次 / ${a.errors} 错</div>
+            <div class="muted" style="font-size:11px;">${a.input_tokens} in · ${a.output_tokens} out</div>
+          </td>
+          <td>${quotaCell}</td>
+          <td>
+            <div class="row" style="gap:5px;flex-wrap:wrap;">
+              <button class="${a.active ? 'secondary' : 'ok'}" style="padding:3px 8px;font-size:11.5px;" ${a.active ? 'disabled' : ''} onclick="switchAccount('${esc(a.id)}')">${a.active ? '使用中' : '切换'}</button>
+              <button class="secondary" style="padding:3px 8px;font-size:11.5px;" onclick="checkAccountQuota('${esc(a.id)}')">查限额</button>
+              ${a.status !== 'ready' ? `<button class="secondary" style="padding:3px 8px;font-size:11.5px;" onclick="resetAccountQuota('${esc(a.id)}')">重置</button>` : ''}
+              ${list.length > 1 ? `<button class="danger" style="padding:3px 8px;font-size:11.5px;" onclick="deleteAccount('${esc(a.id)}')">删除</button>` : ''}
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  } catch (_) {}
+}
+
+async function toggleAutoRelay() {
+  try {
+    const next = !lastAutoRelay;
+    const r = await gwFetch('POST', '/api/accounts/relay', { enabled: next });
+    if (r.ok) {
+      showToast(next ? '已开启多账号自动接力 (A → B)' : '已关闭多账号自动接力', 'ok');
+      refreshAccounts();
+      refreshStatus();
+    }
+  } catch (e) { showToast('切换自动接力失败: ' + e, 'err'); }
+}
+
+async function switchAccount(id) {
+  try {
+    const r = await gwFetch('POST', '/api/accounts/switch', { account_id: id });
+    if (r.ok) {
+      showToast(`已切换活跃账号为 ${id}`, 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('切换账号失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('切换账号失败: ' + e, 'err'); }
+}
+
+async function addAccountSlot() {
+  const authuser = Number(document.getElementById('addAccAuthuser').value);
+  const label = (document.getElementById('addAccLabel').value || '').trim();
+  const prioRaw = (document.getElementById('addAccPriority').value || '').trim();
+  if (!Number.isInteger(authuser) || authuser < 0) {
+    showToast('请输入有效的槽位编号 (0, 1, 2...)', 'warn');
+    return;
+  }
+  const payload = { authuser };
+  if (label) payload.label = label;
+  if (prioRaw !== '' && Number.isInteger(Number(prioRaw))) payload.priority = Number(prioRaw);
+  try {
+    const r = await gwFetch('POST', '/api/accounts', payload);
+    if (r.ok) {
+      document.getElementById('addAccLabel').value = '';
+      document.getElementById('addAccPriority').value = '';
+      document.getElementById('addAccAuthuser').value = String(authuser + 1);
+      showToast(`已保存账号槽位 u/${authuser}`, 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('添加账号失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('添加账号失败: ' + e, 'err'); }
+}
+
+async function deleteAccount(id) {
+  try {
+    const r = await gwFetch('DELETE', '/api/accounts/' + encodeURIComponent(id));
+    if (r.ok) {
+      showToast(`已移除账号 ${id}`, 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('删除失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('删除失败: ' + e, 'err'); }
+}
+
+async function discoverAccounts() {
+  const btn = document.getElementById('discoverAccBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '扫描中...'; }
+  try {
+    const r = await gwFetch('POST', '/api/accounts/discover', { max_slots: 4 });
+    if (r.ok) {
+      showToast('已扫描 Chrome 多账号槽位 (u/0..u/3)', 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('扫描失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('扫描失败: ' + e, 'err'); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '扫描已登录账号'; } }
+}
+
+async function checkAccountQuota(id) {
+  showToast(`正在探测 ${id} 账号限额与模型状态...`, 'ok');
+  try {
+    const r = await gwFetch('POST', '/api/quota/check', { account_id: id });
+    if (r.ok) {
+      showToast(`已完成 ${id} 限额探测`, 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('探测限额失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('探测限额失败: ' + e, 'err'); }
+}
+
+async function checkAllQuota() {
+  const btn = document.getElementById('checkAllQuotaBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '探测中...'; }
+  try {
+    const r = await gwFetch('POST', '/api/quota/check', {});
+    if (r.ok) {
+      showToast('已完成全部账号限额探测', 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('探测失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('探测失败: ' + e, 'err'); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '查全部限额'; } }
+}
+
+async function openAddAccountLogin() {
+  try {
+    const r = await gwFetch('POST', '/api/accounts/add-login', {});
+    if (r.ok) {
+      showToast('已在 Chrome 打开 Google 添加账号页面，登录完成后点击「扫描已登录账号」', 'ok');
+    } else {
+      showToast('打开登录页失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('打开登录页失败: ' + e, 'err'); }
+}
+
+async function resetAccountQuota(id) {
+  try {
+    const r = await gwFetch('POST', '/api/accounts/reset-quota', id ? { account_id: id } : {});
+    if (r.ok) {
+      showToast(id ? `已重置 ${id} 冷却状态` : '已重置全部账号冷却状态', 'ok');
+      refreshAccounts();
+      refreshStatus();
+    }
+  } catch (e) { showToast('重置失败: ' + e, 'err'); }
+}
+
+function refreshAll() { refreshStatus(); refreshAccounts(); refreshSessions(); refreshTraces(); }
 
 // ============================================================================
 // 7-Item Harness Self-Test Suite
@@ -1372,15 +1978,50 @@ async function testOpenAiSync(model) {
   return { pass: r.ok && txt.includes('HARNESS_OK'), detail: d };
 }
 async function testOpenAiSse(model) {
-  const r = await gwFetch('POST', '/v1/chat/completions', {
-    model,
-    stream: true,
-    messages: [{ role: 'user', content: 'Reply with exactly: SSE_OK' }]
+  const reqId = 'sse_' + Math.random().toString(36).slice(2, 10);
+  const t0 = performance.now();
+  let ttftMs = null;
+  let dataLines = 0;
+  let assembled = '';
+  const unlisten = await listen('gateway-stream-line', (ev) => {
+    if (ev.payload?.req_id !== reqId) return;
+    const line = (ev.payload.line || '').trim();
+    if (line.startsWith('data:')) {
+      dataLines++;
+      if (ttftMs === null) ttftMs = Math.round(performance.now() - t0);
+      const payload = line.slice(5).trim();
+      if (payload && payload !== '[DONE]') {
+        try {
+          const obj = JSON.parse(payload);
+          if (obj.choices?.[0]?.delta?.content) assembled += obj.choices[0].delta.content;
+        } catch (_) {}
+      }
+    }
   });
-  return {
-    pass: r.ok && r.body.includes('[DONE]') && r.body.includes('SSE_OK'),
-    detail: { status: r.status, raw: r.body }
-  };
+  try {
+    const r = await invoke('gateway_http_stream', {
+      args: {
+        req_id: reqId,
+        port: gatewayPort(),
+        method: 'POST',
+        path: '/v1/chat/completions',
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages: [{ role: 'user', content: 'Reply with exactly: SSE_OK' }]
+        }),
+        api_key: apiKey(),
+        session_id: null,
+      }
+    });
+    checkLoginRequiredHint(r.body);
+    return {
+      pass: r.ok && r.body.includes('[DONE]') && (assembled.includes('SSE_OK') || r.body.includes('SSE_OK')),
+      detail: { status: r.status, ttft_ms: ttftMs, total_ms: r.duration_ms, sse_events: dataLines, assembled, raw: r.body }
+    };
+  } finally {
+    unlisten();
+  }
 }
 async function testAnthropic(model) {
   const r = await gwFetch('POST', '/v1/messages', {
@@ -1439,9 +2080,10 @@ function appendMsg(role, text, meta = '') {
   if (pgHistory.length === 0 && role === 'user') box.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'msg ' + role;
-  div.innerHTML = (meta ? `<div class="meta">${esc(meta)}</div>` : '') + esc(text);
+  div.innerHTML = (meta ? `<div class="meta">${esc(meta)}</div>` : '') + `<span class="msg-body">${esc(text)}</span>`;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
+  return div;
 }
 
 async function sendPlayground() {
@@ -1497,26 +2139,72 @@ async function sendPlayground() {
       }
     }
 
-    const r = await gwFetch('POST', path, payload, sid);
-    if (stream && r.ok) {
-      rawEl.textContent = `[${r.status} · ${r.duration_ms}ms · SSE]\n` + r.body;
-      let reply = '';
-      for (const line of r.body.split('\n')) {
-        if (!line.startsWith('data:')) continue;
+    if (stream) {
+      const reqId = 'pgs_' + Math.random().toString(36).slice(2, 10);
+      const t0 = performance.now();
+      let ttftMs = null;
+      let liveReply = '';
+      let liveRaw = '';
+      const msgEl = appendMsg('assistant', '...', `${proto} · ${model} · streaming...`);
+      const metaEl = msgEl.querySelector('.meta');
+      const bodyEl = msgEl.querySelector('.msg-body');
+      const box = document.getElementById('chatBox');
+      const unlisten = await listen('gateway-stream-line', (ev) => {
+        if (ev.payload?.req_id !== reqId) return;
+        const line = ev.payload.line || '';
+        liveRaw += line + '\n';
+        rawEl.textContent = liveRaw;
+        if (!line.startsWith('data:')) return;
         const body = line.slice(5).trim();
-        if (!body || body === '[DONE]') continue;
+        if (!body || body === '[DONE]') return;
         try {
-          const ev = JSON.parse(body);
-          if (ev.choices?.[0]?.delta?.content) reply += ev.choices[0].delta.content;
-          if (ev.choices?.[0]?.delta?.tool_calls) reply += '\n[tool_calls] ' + JSON.stringify(ev.choices[0].delta.tool_calls);
-          if (ev.delta?.text) reply += ev.delta.text;
-          if (ev.delta?.partial_json) reply += '\n[tool_use] ' + ev.delta.partial_json;
+          const obj = JSON.parse(body);
+          let piece = '';
+          if (obj.choices?.[0]?.delta?.content) piece += obj.choices[0].delta.content;
+          if (obj.choices?.[0]?.delta?.tool_calls) piece += '\n[tool_calls] ' + JSON.stringify(obj.choices[0].delta.tool_calls);
+          if (obj.delta?.text) piece += obj.delta.text;
+          if (obj.delta?.partial_json) piece += '\n[tool_use] ' + obj.delta.partial_json;
+          if (piece) {
+            if (ttftMs === null) {
+              ttftMs = Math.round(performance.now() - t0);
+              if (metaEl) metaEl.textContent = `${proto} · ${model} · TTFT ${ttftMs}ms · 输出中...`;
+            }
+            liveReply += piece;
+            if (bodyEl) bodyEl.textContent = liveReply;
+            box.scrollTop = box.scrollHeight;
+          }
         } catch (_) {}
+      });
+      let r;
+      try {
+        r = await invoke('gateway_http_stream', {
+          args: {
+            req_id: reqId,
+            port: gatewayPort(),
+            method: 'POST',
+            path,
+            body: JSON.stringify(payload),
+            api_key: apiKey(),
+            session_id: sid,
+          }
+        });
+      } finally {
+        unlisten();
       }
-      reply = reply.trim() || '(empty SSE reply)';
-      appendMsg('assistant', reply, `${proto} · ${model} · ${r.duration_ms}ms`);
-      pgHistory.push({ role: 'assistant', content: reply });
+      if (r.ok) {
+        const finalReply = liveReply.trim() || '(empty SSE reply)';
+        const timing = ttftMs !== null ? `TTFT ${ttftMs}ms · Total ${r.duration_ms}ms` : `${r.duration_ms}ms`;
+        if (metaEl) metaEl.textContent = `${proto} · ${model} · ${timing}`;
+        if (bodyEl) bodyEl.textContent = finalReply;
+        rawEl.textContent = `[${r.status} · ${timing} · SSE]\n` + r.body;
+        pgHistory.push({ role: 'assistant', content: finalReply });
+      } else {
+        if (metaEl) metaEl.textContent = `${proto} · error ${r.status}`;
+        if (bodyEl) bodyEl.textContent = r.body;
+        rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + r.body;
+      }
     } else {
+      const r = await gwFetch('POST', path, payload, sid);
       const data = JSON.parse(r.body);
       rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + JSON.stringify(data, null, 2);
       let reply = '';
@@ -1544,7 +2232,10 @@ async function sendPlayground() {
 // ============================================================================
 // Native CLI / pi Proxy Runner
 // ============================================================================
+let cliLiveDeltaPre = null;
+
 function clearCliEvents() {
+  cliLiveDeltaPre = null;
   document.getElementById('cliTimeline').innerHTML = '<div class="muted" style="font-size:12px;">已清空。</div>';
 }
 
@@ -1558,9 +2249,10 @@ function appendCliCard(title, badgeCls, badgeText, bodyText) {
       <strong>${esc(title)}</strong>
       <span class="badge ${badgeCls}">${esc(badgeText)}</span>
     </div>
-    ${bodyText ? `<pre style="margin-top:6px;">${esc(bodyText)}</pre>` : ''}
+    ${bodyText !== null && bodyText !== '' ? `<pre style="margin-top:6px;">${esc(bodyText)}</pre>` : (bodyText === '' ? `<pre style="margin-top:6px;"></pre>` : '')}
   `;
   tl.appendChild(div);
+  return div.querySelector('pre');
 }
 
 async function runCliTask() {
@@ -1568,16 +2260,19 @@ async function runCliTask() {
   if (!prompt) return;
   const btn = document.getElementById('cliRunBtn');
   btn.disabled = true;
+  cliLiveDeltaPre = null;
   document.getElementById('cliTimeline').innerHTML = '';
   appendCliCard('启动 gemini-bridge run', 'running', 'RUNNING', prompt);
   try {
     const code = await invoke('run_cli_task', {
       args: {
-        binary_path: document.getElementById('binPathInput').value.trim() || 'gemini-bridge.exe',
+        binary_path: detectedBinaryPath,
         workdir: document.getElementById('cliWorkdir').value.trim(),
         prompt,
         driver: document.getElementById('cliDriver').value,
         cdp_port: Number(document.getElementById('cdpPort').value || 9222),
+        headless: isHeadlessSelected(),
+        permission_mode: document.getElementById('gwPermMode')?.value || 'bypass',
         model: document.getElementById('suiteModel').value,
         exec_proxy: document.getElementById('cliExecProxy').checked,
         exec_backend: document.getElementById('cliBackend').value,
@@ -1624,11 +2319,22 @@ async function applyGlass(enabled) {
 function toggleGlass() { applyGlass(!glassEnabled); }
 
 async function init() {
+  initPersistedSettings();
+  const savedHeadless = localStorage.getItem('gb_headless');
+  if (savedHeadless === 'true' || savedHeadless === 'false') {
+    document.getElementById('gwHeadless').value = savedHeadless;
+  }
+  const savedPerm = localStorage.getItem('gb_perm_mode');
+  if (savedPerm && ['bypass', 'deny', 'fail_fast', 'project'].includes(savedPerm)) {
+    document.getElementById('gwPermMode').value = savedPerm;
+  }
+  renderHeadlessPill(isHeadlessSelected(), false);
+  renderPermPill(document.getElementById('gwPermMode').value, 0, 0, 0, false);
   renderSuite();
   await applyGlass(glassEnabled);
   try {
     const env = await invoke('get_env_info');
-    document.getElementById('binPathInput').value = env.default_binary;
+    if (env.default_binary) detectedBinaryPath = env.default_binary;
     document.getElementById('cliWorkdir').value = env.default_workdir;
     const logs = await invoke('get_gateway_logs');
     if (logs.length) document.getElementById('gwLogBox').textContent = logs.join('\n');
@@ -1646,15 +2352,28 @@ async function init() {
     try {
       const obj = JSON.parse(line);
       if (obj.type === 'init') {
-        appendCliCard(`init · driver=${obj.driver} · session=${obj.session}`, 'idle', 'INIT', '');
+        cliLiveDeltaPre = null;
+        appendCliCard(`init · driver=${obj.driver} · session=${obj.session}`, 'idle', 'INIT', null);
       } else if (obj.type === 'status') {
-        appendCliCard(`status: ${obj.state}`, 'running', obj.state.toUpperCase(), '');
+        appendCliCard(`status: ${obj.state}`, 'running', obj.state.toUpperCase(), null);
+      } else if (obj.type === 'delta') {
+        if (!cliLiveDeltaPre) {
+          cliLiveDeltaPre = appendCliCard('Gemini 实时生成流', 'running', 'STREAMING', '');
+        }
+        if (cliLiveDeltaPre) cliLiveDeltaPre.textContent += (obj.text || '');
+      } else if (obj.type === 'permission_handled') {
+        const targets = Array.isArray(obj.targets) && obj.targets.length ? `\n目标: ${obj.targets.join(', ')}` : '';
+        appendCliCard(`权限卡自动处理 · ${obj.title || obj.kind}`, obj.decision === 'allow' ? 'pass' : 'running', `${(obj.mode || '').toUpperCase()} -> ${(obj.decision || '').toUpperCase()}`, `类型: ${obj.kind}${targets}`);
       } else if (obj.type === 'exec') {
+        cliLiveDeltaPre = null;
         const out = `command: ${obj.command}\nexit_code: ${obj.exit_code} · duration: ${obj.duration_ms}ms\n\n--- stdout ---\n${obj.stdout || '(empty)'}${obj.stderr ? `\n\n--- stderr ---\n${obj.stderr}` : ''}`;
         appendCliCard(`exec #${obj.step}`, obj.exit_code === 0 ? 'pass' : 'fail', `EXIT ${obj.exit_code}`, out);
       } else if (obj.type === 'result') {
+        cliLiveDeltaPre = null;
         appendCliCard(`最终结果 (${obj.duration_ms}ms)`, 'pass', 'RESULT', obj.content);
       } else if (obj.type === 'error' || obj.type === 'blocked') {
+        cliLiveDeltaPre = null;
+        checkLoginRequiredHint(obj.code || obj.message || '');
         appendCliCard(obj.type.toUpperCase(), 'fail', obj.code || obj.reason || 'ERR', obj.message || obj.detail || line);
       } else {
         appendCliCard('event', 'idle', 'JSON', line);

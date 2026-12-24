@@ -1,8 +1,14 @@
 use crate::error::BridgeError;
 use crate::protocol::now_unix_ts;
+use crate::web::accounts::AccountConfig;
+use crate::web::magpie_usage::{
+    infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
+};
+use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
 use crate::web::pool::{TurnRequest, WebPool, SUPPORTED_MODELS};
 use crate::web::tool_bridge::{
-    build_tool_bridge_instructions, extract_tool_calls, maybe_generate_local_title, ToolSpec,
+    build_tool_bridge_instructions, extract_tool_calls, maybe_generate_local_title, ParsedToolCall,
+    ToolSpec,
 };
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,11 +26,12 @@ use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tracing::info;
 use uuid::Uuid;
 
 const MAX_TRACE_ENTRIES: usize = 80;
+const MAX_TRACE_BODY_CHARS: usize = 8192;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceEntry {
@@ -32,29 +39,47 @@ pub struct TraceEntry {
     pub ts: u64,
     pub protocol: String,
     pub model: String,
+    pub account: String,
+    pub tries: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
     pub session_key: Option<String>,
     pub stream: bool,
     pub used_incremental: bool,
+    pub used_standby_tab: bool,
+    pub task_mode_active: bool,
+    pub permission_mode: String,
+    pub permissions_handled: Vec<PermissionAuditEntry>,
     pub tool_calls_count: usize,
+    pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
     pub status: String,
     pub error: Option<String>,
     pub input_preview: String,
     pub output_preview: String,
+    pub full_input: String,
+    pub full_output: String,
 }
 
 #[derive(Clone)]
 pub struct GatewayState {
     pub pool: Arc<WebPool>,
+    pub magpie_usage: Arc<MagpieUsageWriter>,
     pub tool_bridge_enabled: bool,
     pub api_key: Option<String>,
     pub traces: Arc<Mutex<VecDeque<TraceEntry>>>,
 }
 
 impl GatewayState {
-    pub fn new(pool: Arc<WebPool>, tool_bridge_enabled: bool, api_key: Option<String>) -> Self {
+    pub fn new(
+        pool: Arc<WebPool>,
+        magpie_usage: Arc<MagpieUsageWriter>,
+        tool_bridge_enabled: bool,
+        api_key: Option<String>,
+    ) -> Self {
         Self {
             pool,
+            magpie_usage,
             tool_bridge_enabled,
             api_key,
             traces: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TRACE_ENTRIES))),
@@ -79,6 +104,19 @@ pub async fn run_gateway_server(
         .route("/", get(console_page))
         .route("/health", get(health_handler))
         .route("/api/status", get(health_handler))
+        .route("/api/browser/open", post(open_browser_handler))
+        .route("/api/accounts", get(list_accounts_handler).post(upsert_account_handler))
+        .route("/api/accounts/:id", delete(delete_account_handler))
+        .route("/api/accounts/switch", post(switch_account_handler))
+        .route("/api/accounts/discover", post(discover_accounts_handler))
+        .route("/api/accounts/add-login", post(add_account_login_handler))
+        .route("/api/accounts/reset-quota", post(reset_quota_handler))
+        .route("/api/accounts/relay", post(set_relay_handler))
+        .route("/api/quota", get(get_quota_handler))
+        .route("/api/quota/check", post(check_quota_handler))
+        .route("/api/permissions", get(list_permissions_handler))
+        .route("/api/permissions/mode", post(set_permission_mode_handler))
+        .route("/api/permissions/:id/decision", post(decide_permission_handler))
         .route("/api/sessions", get(list_sessions_handler))
         .route("/api/sessions/clear", post(clear_idle_tabs_handler))
         .route("/api/sessions/:key", delete(close_session_handler))
@@ -133,13 +171,378 @@ fn check_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Respons
 
 async fn health_handler(State(state): State<GatewayState>) -> impl IntoResponse {
     let stats = state.pool.stats().await;
+    let magpie_usage = state.magpie_usage.status();
     Json(json!({
         "status": "ok",
         "tool_bridge": state.tool_bridge_enabled,
         "stats": stats,
+        "magpie_usage": magpie_usage,
         "models": SUPPORTED_MODELS.iter().map(|(id, desc)| json!({"id": id, "description": desc})).collect::<Vec<_>>(),
         "ts": now_unix_ts()
     }))
+}
+
+async fn open_browser_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.open_browser_window().await {
+        Ok(url) => Json(json!({ "status": "ok", "url": url })).into_response(),
+        Err(err) => map_bridge_error_http(err),
+    }
+}
+
+// ============================================================================
+// Multi-Account & Quota Management APIs
+// ============================================================================
+
+async fn list_accounts_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let mgr = state.pool.accounts_manager();
+    let active = mgr.active_target();
+    let accounts = mgr.list_snapshots();
+    Json(json!({
+        "accounts": accounts,
+        "active_account_id": active.id,
+        "active_account_display": active.display_name,
+        "auto_relay": mgr.auto_relay_enabled(),
+        "relay_count": mgr.relay_count(),
+        "config_path": mgr.config_path(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertAccountBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    authuser: u32,
+    #[serde(default)]
+    app_url: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    plan_tier: Option<String>,
+    #[serde(default = "default_true_bool")]
+    enabled: bool,
+    #[serde(default)]
+    priority: Option<u32>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+async fn upsert_account_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertAccountBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("u{}", body.authuser));
+    let letter = (b'A' + (body.authuser.min(25) as u8)) as char;
+    let label = body
+        .label
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| body.email.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| format!("账号 {letter} (u/{})", body.authuser));
+    let cfg = AccountConfig {
+        id,
+        label,
+        authuser: body.authuser,
+        app_url: body.app_url.filter(|s| !s.trim().is_empty()),
+        email: body.email.filter(|s| !s.trim().is_empty()),
+        plan_tier: body.plan_tier.filter(|s| !s.trim().is_empty()),
+        enabled: body.enabled,
+        priority: body.priority.unwrap_or(body.authuser),
+    };
+    let snap = state.pool.accounts_manager().upsert_account(cfg);
+    Json(json!({ "status": "ok", "account": snap })).into_response()
+}
+
+async fn delete_account_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.accounts_manager().remove_account(&id) {
+        Ok(removed) => Json(json!({ "status": "ok", "removed": removed, "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": err.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SwitchAccountBody {
+    account_id: String,
+}
+
+async fn switch_account_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SwitchAccountBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.switch_account(&body.account_id).await {
+        Ok(snap) => Json(json!({ "status": "ok", "account": snap })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": err.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DiscoverAccountsBody {
+    #[serde(default)]
+    max_slots: Option<u32>,
+}
+
+async fn discover_accounts_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<DiscoverAccountsBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let max_slots = body.and_then(|b| b.0.max_slots).unwrap_or(4);
+    let accounts = state.pool.discover_signed_in_accounts(max_slots).await;
+    Json(json!({
+        "status": "ok",
+        "accounts": accounts,
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+async fn add_account_login_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.open_add_account_login().await {
+        Ok(url) => Json(json!({ "status": "ok", "url": url })).into_response(),
+        Err(err) => map_bridge_error_http(err),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ResetQuotaBody {
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+async fn reset_quota_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<ResetQuotaBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let target = body.and_then(|b| b.0.account_id);
+    let reset_count = state
+        .pool
+        .accounts_manager()
+        .reset_quota(target.as_deref());
+    Json(json!({
+        "status": "ok",
+        "reset_count": reset_count,
+        "accounts": state.pool.accounts_manager().list_snapshots()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SetRelayBody {
+    enabled: bool,
+}
+
+async fn set_relay_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetRelayBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    state.pool.accounts_manager().set_auto_relay(body.enabled);
+    Json(json!({ "status": "ok", "auto_relay": body.enabled })).into_response()
+}
+
+async fn get_quota_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let mgr = state.pool.accounts_manager();
+    Json(json!({
+        "status": "ok",
+        "active_account_id": mgr.active_target().id,
+        "auto_relay": mgr.auto_relay_enabled(),
+        "relay_count": mgr.relay_count(),
+        "accounts": mgr.list_snapshots(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CheckQuotaBody {
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+async fn check_quota_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<CheckQuotaBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let target = body
+        .and_then(|b| b.0.account_id)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(acc_id) = target {
+        match state.pool.probe_account_quota(&acc_id).await {
+            Ok(report) => Json(json!({
+                "status": "ok",
+                "reports": [report],
+                "accounts": state.pool.accounts_manager().list_snapshots(),
+                "ts": now_unix_ts()
+            }))
+            .into_response(),
+            Err(err) => map_bridge_error_http(err),
+        }
+    } else {
+        let reports = state.pool.probe_all_accounts_quota().await;
+        Json(json!({
+            "status": "ok",
+            "reports": reports,
+            "accounts": state.pool.accounts_manager().list_snapshots(),
+            "ts": now_unix_ts()
+        }))
+        .into_response()
+    }
+}
+
+async fn list_permissions_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let broker = state.pool.permission_broker();
+    let pending = broker.list_pending().await;
+    let audit = broker.list_audit().await;
+    Json(json!({
+        "status": "ok",
+        "permission_mode": broker.current_mode().as_str(),
+        "auto_approved_total": broker.auto_approved_total.load(std::sync::atomic::Ordering::Relaxed),
+        "auto_skipped_total": broker.auto_skipped_total.load(std::sync::atomic::Ordering::Relaxed),
+        "pending": pending,
+        "audit": audit,
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPermissionModeBody {
+    mode: String,
+}
+
+async fn set_permission_mode_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetPermissionModeBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let Some(parsed) = PermissionMode::parse_str(&body.mode) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": format!("Unsupported permission mode '{}' (expected bypass | deny | fail_fast | project)", body.mode) } })),
+        )
+            .into_response();
+    };
+    state.pool.permission_broker().set_mode(parsed);
+    Json(json!({
+        "status": "ok",
+        "permission_mode": parsed.as_str(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DecidePermissionBody {
+    decision: String,
+}
+
+async fn decide_permission_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<DecidePermissionBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let Some(dec) = PermissionDecision::parse_str(&body.decision) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": format!("Invalid decision '{}' (expected allow | skip)", body.decision) } })),
+        )
+            .into_response();
+    };
+    let accepted = state
+        .pool
+        .permission_broker()
+        .submit_projected_decision(&id, dec)
+        .await;
+    if accepted {
+        Json(json!({ "status": "ok", "id": id, "decision": dec.as_str() })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "message": format!("Pending permission '{}' not found or already resolved", id) } })),
+        )
+            .into_response()
+    }
 }
 
 async fn list_sessions_handler(
@@ -226,6 +629,284 @@ async fn list_models(
 }
 
 // ============================================================================
+// Shared Incremental Turn Stream Pipeline
+// ============================================================================
+
+#[derive(Debug)]
+enum TurnStreamItem {
+    TextDelta(String),
+    Completed {
+        remaining_text: String,
+        tool_calls: Vec<ParsedToolCall>,
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+}
+
+fn error_http_status_code(err: &BridgeError) -> u16 {
+    match err {
+        BridgeError::QuotaExhausted { .. } => 429,
+        BridgeError::Timeout(_) => 504,
+        BridgeError::DriverUnavailable(_) => 503,
+        BridgeError::LoginRequired(_) => 403,
+        _ => 502,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_streaming_turn(
+    state: GatewayState,
+    protocol: &'static str,
+    turn_req: TurnRequest,
+    has_tools: bool,
+    last_user_text: String,
+    harness: String,
+    user_agent: Option<String>,
+) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
+    let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
+    let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<String>();
+
+    let trace_model = turn_req.model.clone();
+    let trace_session = turn_req.session_key.clone();
+    let trace_effort = turn_req.thinking_level.clone();
+    let trace_perm_mode = turn_req.permission_mode.map(|m| m.as_str().to_string());
+    let full_input_trace = cap_text(&turn_req.full_prompt, MAX_TRACE_BODY_CHARS);
+
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let pool = Arc::clone(&state.pool);
+        let mut turn_handle =
+            tokio::spawn(async move { pool.execute_turn_with_stream(turn_req, Some(raw_tx)).await });
+
+        let mut accumulated = String::new();
+        let mut streamed_prose = String::new();
+        let mut hold_for_tool_fence = false;
+        let mut emitted_any_plain = false;
+
+        let forward_delta = |delta: String,
+                             accumulated: &mut String,
+                             streamed_prose: &mut String,
+                             hold_for_tool_fence: &mut bool,
+                             emitted_any_plain: &mut bool,
+                             tx: &mpsc::UnboundedSender<Result<TurnStreamItem, BridgeError>>| {
+            if !has_tools {
+                if !delta.is_empty() {
+                    *emitted_any_plain = true;
+                    let _ = tx.send(Ok(TurnStreamItem::TextDelta(delta)));
+                }
+                return;
+            }
+
+            accumulated.push_str(&delta);
+            if *hold_for_tool_fence {
+                return;
+            }
+
+            let trimmed = accumulated.trim_start();
+            if trimmed.is_empty() {
+                return;
+            }
+            if trimmed.starts_with('`') || trimmed.starts_with('{') {
+                *hold_for_tool_fence = true;
+                return;
+            }
+            // Wait briefly for at least 6 chars so partial opening ``` fences never leak.
+            if trimmed.len() < 6 {
+                return;
+            }
+
+            let unstreamed = &accumulated[streamed_prose.len()..];
+            if let Some(backtick_pos) = unstreamed.find('`') {
+                if backtick_pos > 0 {
+                    let safe = unstreamed[..backtick_pos].to_string();
+                    streamed_prose.push_str(&safe);
+                    let _ = tx.send(Ok(TurnStreamItem::TextDelta(safe)));
+                }
+                *hold_for_tool_fence = true;
+            } else if !unstreamed.is_empty() {
+                let safe = unstreamed.to_string();
+                streamed_prose.push_str(&safe);
+                let _ = tx.send(Ok(TurnStreamItem::TextDelta(safe)));
+            }
+        };
+
+        let turn_res = loop {
+            tokio::select! {
+                biased;
+                maybe_delta = raw_rx.recv() => {
+                    if let Some(d) = maybe_delta {
+                        forward_delta(
+                            d,
+                            &mut accumulated,
+                            &mut streamed_prose,
+                            &mut hold_for_tool_fence,
+                            &mut emitted_any_plain,
+                            &item_tx,
+                        );
+                    }
+                }
+                join_res = &mut turn_handle => {
+                    while let Ok(d) = raw_rx.try_recv() {
+                        forward_delta(
+                            d,
+                            &mut accumulated,
+                            &mut streamed_prose,
+                            &mut hold_for_tool_fence,
+                            &mut emitted_any_plain,
+                            &item_tx,
+                        );
+                    }
+                    break match join_res {
+                        Ok(r) => r,
+                        Err(e) => Err(BridgeError::Other(anyhow::anyhow!("Turn worker panicked: {e}"))),
+                    };
+                }
+            }
+        };
+
+        match turn_res {
+            Ok(resp) => {
+                let raw_reply = resp.content.clone();
+                let (clean_text, calls) = if has_tools {
+                    extract_tool_calls(&resp.content)
+                } else {
+                    (resp.content.clone(), Vec::new())
+                };
+
+                let remaining_text = if !has_tools {
+                    if !emitted_any_plain && !clean_text.is_empty() {
+                        clean_text.clone()
+                    } else {
+                        String::new()
+                    }
+                } else if streamed_prose.is_empty() {
+                    clean_text.clone()
+                } else {
+                    crate::web::pool::compute_stream_delta(&streamed_prose, &clean_text)
+                        .unwrap_or_default()
+                };
+
+                let stop_reason = match (protocol, calls.is_empty()) {
+                    ("anthropic", true) => "end_turn",
+                    ("anthropic", false) => "tool_use",
+                    (_, true) => "stop",
+                    (_, false) => "tool_calls",
+                };
+
+                state.magpie_usage.record(&MagpieUsageRecord {
+                    session: trace_session.clone().unwrap_or_default(),
+                    harness,
+                    provider_account: resp.account_display.clone(),
+                    requested_model: trace_model.clone(),
+                    served_model: resp.model_used.clone(),
+                    effort: trace_effort,
+                    status: 200,
+                    error: None,
+                    tries: resp.tries,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                    duration_ms: resp.duration_ms,
+                    ttft_ms: resp.ttft_ms,
+                    stop_reason: stop_reason.to_string(),
+                    user_agent,
+                });
+
+                state
+                    .push_trace(TraceEntry {
+                        id: format!("tr_{}", Uuid::new_v4().simple()),
+                        ts: now_unix_ts(),
+                        protocol: protocol.to_string(),
+                        model: trace_model,
+                        account: resp.account_display,
+                        tries: resp.tries,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        session_key: trace_session,
+                        stream: true,
+                        used_incremental: resp.used_incremental,
+                        used_standby_tab: resp.used_standby_tab,
+                        task_mode_active: resp.task_mode_active,
+                        permission_mode: resp.permission_mode_used,
+                        permissions_handled: resp.permissions_handled,
+                        tool_calls_count: calls.len(),
+                        ttft_ms: resp.ttft_ms,
+                        duration_ms: resp.duration_ms,
+                        status: "ok".to_string(),
+                        error: None,
+                        input_preview: preview_text(&last_user_text, 120),
+                        output_preview: preview_text(&clean_text, 220),
+                        full_input: full_input_trace,
+                        full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                    })
+                    .await;
+
+                let _ = item_tx.send(Ok(TurnStreamItem::Completed {
+                    remaining_text,
+                    tool_calls: calls,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                }));
+            }
+            Err(err) => {
+                let dur = started.elapsed().as_millis() as u64;
+                let active_display = state.pool.accounts_manager().active_target().display_name;
+                state.magpie_usage.record(&MagpieUsageRecord {
+                    session: trace_session.clone().unwrap_or_default(),
+                    harness,
+                    provider_account: active_display.clone(),
+                    requested_model: trace_model.clone(),
+                    served_model: trace_model.clone(),
+                    effort: trace_effort,
+                    status: error_http_status_code(&err),
+                    error: Some(err.to_string()),
+                    tries: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    duration_ms: dur,
+                    ttft_ms: None,
+                    stop_reason: String::new(),
+                    user_agent,
+                });
+
+                state
+                    .push_trace(TraceEntry {
+                        id: format!("tr_{}", Uuid::new_v4().simple()),
+                        ts: now_unix_ts(),
+                        protocol: protocol.to_string(),
+                        model: trace_model,
+                        account: active_display,
+                        tries: 1,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        session_key: trace_session,
+                        stream: true,
+                        used_incremental: false,
+                        used_standby_tab: false,
+                        task_mode_active: false,
+                        permission_mode: trace_perm_mode.unwrap_or_else(|| {
+                            state.pool.permission_broker().current_mode().as_str().to_string()
+                        }),
+                        permissions_handled: Vec::new(),
+                        tool_calls_count: 0,
+                        ttft_ms: None,
+                        duration_ms: dur,
+                        status: "error".to_string(),
+                        error: Some(err.to_string()),
+                        input_preview: preview_text(&last_user_text, 120),
+                        output_preview: String::new(),
+                        full_input: full_input_trace,
+                        full_output: String::new(),
+                    })
+                    .await;
+                let _ = item_tx.send(Err(err));
+            }
+        }
+    });
+
+    item_rx
+}
+
+// ============================================================================
 // OpenAI Compatible: POST /v1/chat/completions
 // ============================================================================
 
@@ -242,6 +923,12 @@ struct OpenAiChatRequest {
     reasoning_effort: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    task_mode: Option<bool>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,7 +973,14 @@ async fn openai_chat_completions(
 
     // Fast-path local title generation without consuming Gemini Web quota.
     if let Some(local_title) = maybe_generate_local_title(&system_text, &last_user_text) {
-        return build_openai_response(&req.model, req.stream, local_title, Vec::new());
+        return build_openai_sync_or_static_response(
+            &req.model,
+            req.stream,
+            local_title,
+            Vec::new(),
+            0,
+            0,
+        );
     }
 
     let tool_specs = if state.tool_bridge_enabled {
@@ -295,21 +989,16 @@ async fn openai_chat_completions(
         Vec::new()
     };
 
-    let mut full_prompt = String::new();
-    if !tool_specs.is_empty() {
-        full_prompt.push_str(&build_tool_bridge_instructions(&tool_specs));
-    }
-    if !system_text.is_empty() {
-        full_prompt.push_str(&format!("=== SYSTEM ===\n{system_text}\n=== END SYSTEM ===\n\n"));
-    }
-    for msg in &req.messages {
-        if msg.role == "system" || msg.role == "developer" {
-            continue;
-        }
-        full_prompt.push_str(&format_openai_message(msg));
-    }
+    let non_sys_msgs: Vec<&OpenAiMessage> = req
+        .messages
+        .iter()
+        .filter(|m| m.role != "system" && m.role != "developer")
+        .collect();
 
-    let delta_prompt = req.messages.last().map(format_openai_message);
+    let full_prompt = build_openai_full_prompt(&tool_specs, &system_text, &non_sys_msgs);
+    let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
+
+    let delta_prompt = build_openai_delta_prompt(&non_sys_msgs);
     let session_key = resolve_session_key(
         &headers,
         req.session_id.as_deref(),
@@ -321,59 +1010,154 @@ async fn openai_chat_completions(
             .as_deref(),
     );
 
-    let started = Instant::now();
-    let trace_session = session_key.clone();
+    let task_mode = resolve_task_mode(&headers, req.task_mode);
+    let permission_mode = resolve_permission_mode(&headers, req.permission_mode.as_deref());
+    let effective_perm_str = permission_mode
+        .unwrap_or_else(|| state.pool.permission_broker().current_mode())
+        .as_str()
+        .to_string();
+    let account_id = resolve_account_id(&headers, req.account_id.as_deref());
+    let (harness, user_agent) = infer_harness_from_headers(&headers);
     let turn_req = TurnRequest {
-        session_key,
+        session_key: session_key.clone(),
         model: req.model.clone(),
         thinking_level: req.reasoning_effort.clone(),
         full_prompt,
         delta_prompt,
-        task_mode: None,
+        task_mode,
+        permission_mode,
+        account_id,
     };
 
+    if req.stream {
+        let mut item_rx = spawn_streaming_turn(
+            state,
+            "openai",
+            turn_req,
+            !tool_specs.is_empty(),
+            last_user_text,
+            harness,
+            user_agent,
+        );
+        return match item_rx.recv().await {
+            Some(Ok(first_item)) => build_openai_live_sse(&req.model, first_item, item_rx),
+            Some(Err(err)) => map_bridge_error_http(err),
+            None => map_bridge_error_http(BridgeError::CaptureFailed(
+                "Streaming turn ended without producing output".into(),
+            )),
+        };
+    }
+
+    let started = Instant::now();
     match state.pool.execute_turn(turn_req).await {
         Ok(resp) => {
+            let raw_reply = resp.content.clone();
             let (clean_text, calls) = if !tool_specs.is_empty() {
                 extract_tool_calls(&resp.content)
             } else {
                 (resp.content, Vec::new())
             };
+            let stop_reason = if calls.is_empty() { "stop" } else { "tool_calls" };
+            state.magpie_usage.record(&MagpieUsageRecord {
+                session: session_key.clone().unwrap_or_default(),
+                harness,
+                provider_account: resp.account_display.clone(),
+                requested_model: req.model.clone(),
+                served_model: resp.model_used.clone(),
+                effort: req.reasoning_effort.clone(),
+                status: 200,
+                error: None,
+                tries: resp.tries,
+                input_tokens: resp.input_tokens,
+                output_tokens: resp.output_tokens,
+                duration_ms: resp.duration_ms,
+                ttft_ms: resp.ttft_ms,
+                stop_reason: stop_reason.to_string(),
+                user_agent,
+            });
             state
                 .push_trace(TraceEntry {
                     id: format!("tr_{}", Uuid::new_v4().simple()),
                     ts: now_unix_ts(),
                     protocol: "openai".to_string(),
                     model: req.model.clone(),
-                    session_key: trace_session,
-                    stream: req.stream,
+                    account: resp.account_display,
+                    tries: resp.tries,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                    session_key,
+                    stream: false,
                     used_incremental: resp.used_incremental,
+                    used_standby_tab: resp.used_standby_tab,
+                    task_mode_active: resp.task_mode_active,
+                    permission_mode: resp.permission_mode_used,
+                    permissions_handled: resp.permissions_handled,
                     tool_calls_count: calls.len(),
+                    ttft_ms: resp.ttft_ms,
                     duration_ms: resp.duration_ms,
                     status: "ok".to_string(),
                     error: None,
                     input_preview: preview_text(&last_user_text, 120),
                     output_preview: preview_text(&clean_text, 220),
+                    full_input: full_input_trace,
+                    full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
                 })
                 .await;
-            build_openai_response(&req.model, req.stream, clean_text, calls)
+            build_openai_sync_or_static_response(
+                &req.model,
+                false,
+                clean_text,
+                calls,
+                resp.input_tokens,
+                resp.output_tokens,
+            )
         }
         Err(err) => {
+            let dur = started.elapsed().as_millis() as u64;
+            let active_display = state.pool.accounts_manager().active_target().display_name;
+            state.magpie_usage.record(&MagpieUsageRecord {
+                session: session_key.clone().unwrap_or_default(),
+                harness,
+                provider_account: active_display.clone(),
+                requested_model: req.model.clone(),
+                served_model: req.model.clone(),
+                effort: req.reasoning_effort.clone(),
+                status: error_http_status_code(&err),
+                error: Some(err.to_string()),
+                tries: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+                duration_ms: dur,
+                ttft_ms: None,
+                stop_reason: String::new(),
+                user_agent,
+            });
             state
                 .push_trace(TraceEntry {
                     id: format!("tr_{}", Uuid::new_v4().simple()),
                     ts: now_unix_ts(),
                     protocol: "openai".to_string(),
                     model: req.model.clone(),
-                    session_key: trace_session,
-                    stream: req.stream,
+                    account: active_display,
+                    tries: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    session_key,
+                    stream: false,
                     used_incremental: false,
+                    used_standby_tab: false,
+                    task_mode_active: false,
+                    permission_mode: effective_perm_str,
+                    permissions_handled: Vec::new(),
                     tool_calls_count: 0,
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    ttft_ms: None,
+                    duration_ms: dur,
                     status: "error".to_string(),
                     error: Some(err.to_string()),
                     input_preview: preview_text(&last_user_text, 120),
                     output_preview: String::new(),
+                    full_input: full_input_trace,
+                    full_output: String::new(),
                 })
                 .await;
             map_bridge_error_http(err)
@@ -381,21 +1165,28 @@ async fn openai_chat_completions(
     }
 }
 
-fn build_openai_response(
-    model: &str,
-    stream_mode: bool,
-    text: String,
-    tool_calls: Vec<crate::web::tool_bridge::ParsedToolCall>,
-) -> Response {
-    let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-    let created = now_unix_ts();
-    let finish_reason = if tool_calls.is_empty() {
-        "stop"
-    } else {
-        "tool_calls"
-    };
+fn build_openai_delta_prompt(non_sys_msgs: &[&OpenAiMessage]) -> Option<String> {
+    let last = *non_sys_msgs.last()?;
+    if last.role == "user" {
+        return Some(extract_text_content(&last.content));
+    }
+    if last.role == "tool" {
+        let last_assistant_pos = non_sys_msgs
+            .iter()
+            .rposition(|m| m.role == "assistant")
+            .map(|idx| idx + 1)
+            .unwrap_or(non_sys_msgs.len().saturating_sub(1));
+        let mut out = String::new();
+        for m in &non_sys_msgs[last_assistant_pos..] {
+            out.push_str(&format_openai_message(m));
+        }
+        return Some(out);
+    }
+    Some(format_openai_message(last))
+}
 
-    let openai_calls: Vec<Value> = tool_calls
+fn format_openai_tool_calls(tool_calls: &[ParsedToolCall]) -> Vec<Value> {
+    tool_calls
         .iter()
         .enumerate()
         .map(|(idx, c)| {
@@ -410,7 +1201,185 @@ fn build_openai_response(
                 }
             })
         })
-        .collect();
+        .collect()
+}
+
+fn build_openai_live_sse(
+    model: &str,
+    first_item: TurnStreamItem,
+    rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
+) -> Response {
+    let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let created = now_unix_ts();
+    let model = model.to_string();
+
+    struct OpenAiSseState {
+        rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
+        pending: VecDeque<Event>,
+        first: Option<TurnStreamItem>,
+        sent_role: bool,
+        done: bool,
+        id: String,
+        created: u64,
+        model: String,
+    }
+
+    let push_item_events = |st: &mut OpenAiSseState, item: TurnStreamItem| {
+        match item {
+            TurnStreamItem::TextDelta(txt) => {
+                if txt.is_empty() {
+                    return;
+                }
+                let mut delta = json!({ "content": txt });
+                if !st.sent_role {
+                    delta["role"] = Value::String("assistant".into());
+                    st.sent_role = true;
+                }
+                let chunk = json!({
+                    "id": st.id,
+                    "object": "chat.completion.chunk",
+                    "created": st.created,
+                    "model": st.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": Value::Null
+                    }]
+                });
+                st.pending.push_back(Event::default().data(chunk.to_string()));
+            }
+            TurnStreamItem::Completed {
+                remaining_text,
+                tool_calls,
+                input_tokens,
+                output_tokens,
+            } => {
+                let openai_calls = format_openai_tool_calls(&tool_calls);
+                if !remaining_text.is_empty() || !openai_calls.is_empty() || !st.sent_role {
+                    let mut delta = json!({});
+                    if !st.sent_role {
+                        delta["role"] = Value::String("assistant".into());
+                        st.sent_role = true;
+                    }
+                    if !remaining_text.is_empty() {
+                        delta["content"] = Value::String(remaining_text);
+                    }
+                    if !openai_calls.is_empty() {
+                        delta["tool_calls"] = Value::Array(openai_calls.clone());
+                    }
+                    let chunk = json!({
+                        "id": st.id,
+                        "object": "chat.completion.chunk",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": delta,
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    st.pending.push_back(Event::default().data(chunk.to_string()));
+                }
+
+                let finish_reason = if tool_calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                };
+                let stop_chunk = json!({
+                    "id": st.id,
+                    "object": "chat.completion.chunk",
+                    "created": st.created,
+                    "model": st.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": finish_reason
+                    }],
+                    "usage": {
+                        "prompt_tokens": input_tokens,
+                        "completion_tokens": output_tokens,
+                        "total_tokens": input_tokens + output_tokens
+                    }
+                });
+                st.pending
+                    .push_back(Event::default().data(stop_chunk.to_string()));
+                st.pending.push_back(Event::default().data("[DONE]"));
+                st.done = true;
+            }
+        }
+    };
+
+    let init = OpenAiSseState {
+        rx,
+        pending: VecDeque::new(),
+        first: Some(first_item),
+        sent_role: false,
+        done: false,
+        id,
+        created,
+        model,
+    };
+
+    let event_stream = stream::unfold(init, move |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok::<Event, Infallible>(ev), st));
+            }
+            if st.done {
+                return None;
+            }
+            if let Some(first) = st.first.take() {
+                push_item_events(&mut st, first);
+                continue;
+            }
+            match st.rx.recv().await {
+                Some(Ok(item)) => {
+                    push_item_events(&mut st, item);
+                }
+                Some(Err(err)) => {
+                    let err_chunk = json!({
+                        "error": {
+                            "code": err.error_code(),
+                            "message": err.to_string()
+                        }
+                    });
+                    st.pending
+                        .push_back(Event::default().data(err_chunk.to_string()));
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                    st.done = true;
+                }
+                None => {
+                    if !st.done {
+                        st.pending.push_back(Event::default().data("[DONE]"));
+                        st.done = true;
+                    }
+                }
+            }
+        }
+    });
+
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn build_openai_sync_or_static_response(
+    model: &str,
+    stream_mode: bool,
+    text: String,
+    tool_calls: Vec<ParsedToolCall>,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Response {
+    let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let created = now_unix_ts();
+    let finish_reason = if tool_calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    let openai_calls = format_openai_tool_calls(&tool_calls);
 
     if !stream_mode {
         let mut message = json!({
@@ -429,7 +1398,12 @@ fn build_openai_response(
                 "index": 0,
                 "message": message,
                 "finish_reason": finish_reason
-            }]
+            }],
+            "usage": {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens
+            }
         }))
         .into_response();
     }
@@ -490,6 +1464,12 @@ struct AnthropicRequest {
     stream: bool,
     #[serde(default)]
     tools: Vec<Value>,
+    #[serde(default)]
+    task_mode: Option<bool>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -517,7 +1497,14 @@ async fn anthropic_messages(
         .unwrap_or_default();
 
     if let Some(local_title) = maybe_generate_local_title(&system_text, &last_user_text) {
-        return build_anthropic_response(&req.model, req.stream, local_title, Vec::new());
+        return build_anthropic_sync_or_static_response(
+            &req.model,
+            req.stream,
+            local_title,
+            Vec::new(),
+            0,
+            0,
+        );
     }
 
     let tool_specs = if state.tool_bridge_enabled {
@@ -526,18 +1513,18 @@ async fn anthropic_messages(
         Vec::new()
     };
 
-    let mut full_prompt = String::new();
-    if !tool_specs.is_empty() {
-        full_prompt.push_str(&build_tool_bridge_instructions(&tool_specs));
-    }
-    if !system_text.is_empty() {
-        full_prompt.push_str(&format!("=== CONTEXT ===\n{system_text}\n=== END CONTEXT ===\n\n"));
-    }
-    for msg in &req.messages {
-        full_prompt.push_str(&format_anthropic_message(msg));
-    }
+    let full_prompt = build_anthropic_full_prompt(&tool_specs, &system_text, &req.messages);
+    let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
 
-    let delta_prompt = req.messages.last().map(format_anthropic_message);
+    let delta_prompt = req.messages.last().map(|m| {
+        let raw = extract_text_content(&m.content);
+        if m.role == "user" && !raw.contains("[Tool Result ") {
+            raw
+        } else {
+            format_anthropic_message(m)
+        }
+    });
+
     let session_key = resolve_session_key(
         &headers,
         None,
@@ -549,59 +1536,154 @@ async fn anthropic_messages(
             .as_deref(),
     );
 
-    let started = Instant::now();
-    let trace_session = session_key.clone();
+    let task_mode = resolve_task_mode(&headers, req.task_mode);
+    let permission_mode = resolve_permission_mode(&headers, req.permission_mode.as_deref());
+    let effective_perm_str = permission_mode
+        .unwrap_or_else(|| state.pool.permission_broker().current_mode())
+        .as_str()
+        .to_string();
+    let account_id = resolve_account_id(&headers, req.account_id.as_deref());
+    let (harness, user_agent) = infer_harness_from_headers(&headers);
     let turn_req = TurnRequest {
-        session_key,
+        session_key: session_key.clone(),
         model: req.model.clone(),
         thinking_level: None,
         full_prompt,
         delta_prompt,
-        task_mode: None,
+        task_mode,
+        permission_mode,
+        account_id,
     };
 
+    if req.stream {
+        let mut item_rx = spawn_streaming_turn(
+            state,
+            "anthropic",
+            turn_req,
+            !tool_specs.is_empty(),
+            last_user_text,
+            harness,
+            user_agent,
+        );
+        return match item_rx.recv().await {
+            Some(Ok(first_item)) => build_anthropic_live_sse(&req.model, first_item, item_rx),
+            Some(Err(err)) => map_bridge_error_http(err),
+            None => map_bridge_error_http(BridgeError::CaptureFailed(
+                "Streaming turn ended without producing output".into(),
+            )),
+        };
+    }
+
+    let started = Instant::now();
     match state.pool.execute_turn(turn_req).await {
         Ok(resp) => {
+            let raw_reply = resp.content.clone();
             let (clean_text, calls) = if !tool_specs.is_empty() {
                 extract_tool_calls(&resp.content)
             } else {
                 (resp.content, Vec::new())
             };
+            let stop_reason = if calls.is_empty() { "end_turn" } else { "tool_use" };
+            state.magpie_usage.record(&MagpieUsageRecord {
+                session: session_key.clone().unwrap_or_default(),
+                harness,
+                provider_account: resp.account_display.clone(),
+                requested_model: req.model.clone(),
+                served_model: resp.model_used.clone(),
+                effort: None,
+                status: 200,
+                error: None,
+                tries: resp.tries,
+                input_tokens: resp.input_tokens,
+                output_tokens: resp.output_tokens,
+                duration_ms: resp.duration_ms,
+                ttft_ms: resp.ttft_ms,
+                stop_reason: stop_reason.to_string(),
+                user_agent,
+            });
             state
                 .push_trace(TraceEntry {
                     id: format!("tr_{}", Uuid::new_v4().simple()),
                     ts: now_unix_ts(),
                     protocol: "anthropic".to_string(),
                     model: req.model.clone(),
-                    session_key: trace_session,
-                    stream: req.stream,
+                    account: resp.account_display,
+                    tries: resp.tries,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                    session_key,
+                    stream: false,
                     used_incremental: resp.used_incremental,
+                    used_standby_tab: resp.used_standby_tab,
+                    task_mode_active: resp.task_mode_active,
+                    permission_mode: resp.permission_mode_used,
+                    permissions_handled: resp.permissions_handled,
                     tool_calls_count: calls.len(),
+                    ttft_ms: resp.ttft_ms,
                     duration_ms: resp.duration_ms,
                     status: "ok".to_string(),
                     error: None,
                     input_preview: preview_text(&last_user_text, 120),
                     output_preview: preview_text(&clean_text, 220),
+                    full_input: full_input_trace,
+                    full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
                 })
                 .await;
-            build_anthropic_response(&req.model, req.stream, clean_text, calls)
+            build_anthropic_sync_or_static_response(
+                &req.model,
+                false,
+                clean_text,
+                calls,
+                resp.input_tokens,
+                resp.output_tokens,
+            )
         }
         Err(err) => {
+            let dur = started.elapsed().as_millis() as u64;
+            let active_display = state.pool.accounts_manager().active_target().display_name;
+            state.magpie_usage.record(&MagpieUsageRecord {
+                session: session_key.clone().unwrap_or_default(),
+                harness,
+                provider_account: active_display.clone(),
+                requested_model: req.model.clone(),
+                served_model: req.model.clone(),
+                effort: None,
+                status: error_http_status_code(&err),
+                error: Some(err.to_string()),
+                tries: 1,
+                input_tokens: 0,
+                output_tokens: 0,
+                duration_ms: dur,
+                ttft_ms: None,
+                stop_reason: String::new(),
+                user_agent,
+            });
             state
                 .push_trace(TraceEntry {
                     id: format!("tr_{}", Uuid::new_v4().simple()),
                     ts: now_unix_ts(),
                     protocol: "anthropic".to_string(),
                     model: req.model.clone(),
-                    session_key: trace_session,
-                    stream: req.stream,
+                    account: active_display,
+                    tries: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    session_key,
+                    stream: false,
                     used_incremental: false,
+                    used_standby_tab: false,
+                    task_mode_active: false,
+                    permission_mode: effective_perm_str,
+                    permissions_handled: Vec::new(),
                     tool_calls_count: 0,
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    ttft_ms: None,
+                    duration_ms: dur,
                     status: "error".to_string(),
                     error: Some(err.to_string()),
                     input_preview: preview_text(&last_user_text, 120),
                     output_preview: String::new(),
+                    full_input: full_input_trace,
+                    full_output: String::new(),
                 })
                 .await;
             map_bridge_error_http(err)
@@ -609,11 +1691,238 @@ async fn anthropic_messages(
     }
 }
 
-fn build_anthropic_response(
+fn build_anthropic_live_sse(
+    model: &str,
+    first_item: TurnStreamItem,
+    rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
+) -> Response {
+    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+    let model = model.to_string();
+
+    struct AnthropicSseState {
+        rx: mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>>,
+        pending: VecDeque<Event>,
+        first: Option<TurnStreamItem>,
+        started_msg: bool,
+        text_block_open: bool,
+        next_block_idx: usize,
+        done: bool,
+        msg_id: String,
+        model: String,
+    }
+
+    let ensure_msg_started = |st: &mut AnthropicSseState| {
+        if !st.started_msg {
+            st.started_msg = true;
+            st.pending
+                .push_back(Event::default().event("message_start").data(
+                    json!({
+                        "type": "message_start",
+                        "message": {
+                            "id": st.msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": st.model,
+                            "content": [],
+                            "stop_reason": Value::Null,
+                            "stop_sequence": Value::Null,
+                            "usage": { "input_tokens": 0, "output_tokens": 0 }
+                        }
+                    })
+                    .to_string(),
+                ));
+        }
+    };
+
+    let ensure_text_block_open = |st: &mut AnthropicSseState| {
+        if !st.text_block_open {
+            st.text_block_open = true;
+            let idx = st.next_block_idx;
+            st.pending
+                .push_back(Event::default().event("content_block_start").data(
+                    json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": { "type": "text", "text": "" }
+                    })
+                    .to_string(),
+                ));
+        }
+    };
+
+    let push_item_events = move |st: &mut AnthropicSseState, item: TurnStreamItem| {
+        ensure_msg_started(st);
+        match item {
+            TurnStreamItem::TextDelta(txt) => {
+                if txt.is_empty() {
+                    return;
+                }
+                ensure_text_block_open(st);
+                let idx = st.next_block_idx;
+                st.pending
+                    .push_back(Event::default().event("content_block_delta").data(
+                        json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": { "type": "text_delta", "text": txt }
+                        })
+                        .to_string(),
+                    ));
+            }
+            TurnStreamItem::Completed {
+                remaining_text,
+                tool_calls,
+                input_tokens: _,
+                output_tokens,
+            } => {
+                if !remaining_text.is_empty() || (tool_calls.is_empty() && !st.text_block_open) {
+                    ensure_text_block_open(st);
+                    if !remaining_text.is_empty() {
+                        let idx = st.next_block_idx;
+                        st.pending
+                            .push_back(Event::default().event("content_block_delta").data(
+                                json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": { "type": "text_delta", "text": remaining_text }
+                                })
+                                .to_string(),
+                            ));
+                    }
+                }
+
+                if st.text_block_open {
+                    let idx = st.next_block_idx;
+                    st.pending
+                        .push_back(Event::default().event("content_block_stop").data(
+                            json!({ "type": "content_block_stop", "index": idx }).to_string(),
+                        ));
+                    st.text_block_open = false;
+                    st.next_block_idx += 1;
+                }
+
+                for call in &tool_calls {
+                    let idx = st.next_block_idx;
+                    st.next_block_idx += 1;
+                    let input_json = serde_json::to_string(&call.arguments)
+                        .unwrap_or_else(|_| "{}".into());
+                    st.pending
+                        .push_back(Event::default().event("content_block_start").data(
+                            json!({
+                                "type": "content_block_start",
+                                "index": idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": call.id,
+                                    "name": call.name,
+                                    "input": {}
+                                }
+                            })
+                            .to_string(),
+                        ));
+                    st.pending
+                        .push_back(Event::default().event("content_block_delta").data(
+                            json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": input_json
+                                }
+                            })
+                            .to_string(),
+                        ));
+                    st.pending
+                        .push_back(Event::default().event("content_block_stop").data(
+                            json!({ "type": "content_block_stop", "index": idx }).to_string(),
+                        ));
+                }
+
+                let stop_reason = if tool_calls.is_empty() {
+                    "end_turn"
+                } else {
+                    "tool_use"
+                };
+                st.pending
+                    .push_back(Event::default().event("message_delta").data(
+                        json!({
+                            "type": "message_delta",
+                            "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
+                            "usage": { "output_tokens": output_tokens }
+                        })
+                        .to_string(),
+                    ));
+                st.pending
+                    .push_back(Event::default().event("message_stop").data(
+                        json!({ "type": "message_stop" }).to_string(),
+                    ));
+                st.done = true;
+            }
+        }
+    };
+
+    let init = AnthropicSseState {
+        rx,
+        pending: VecDeque::new(),
+        first: Some(first_item),
+        started_msg: false,
+        text_block_open: false,
+        next_block_idx: 0,
+        done: false,
+        msg_id,
+        model,
+    };
+
+    let event_stream = stream::unfold(init, move |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok::<Event, Infallible>(ev), st));
+            }
+            if st.done {
+                return None;
+            }
+            if let Some(first) = st.first.take() {
+                push_item_events(&mut st, first);
+                continue;
+            }
+            match st.rx.recv().await {
+                Some(Ok(item)) => {
+                    push_item_events(&mut st, item);
+                }
+                Some(Err(err)) => {
+                    st.pending.push_back(
+                        Event::default().event("error").data(
+                            json!({
+                                "type": "error",
+                                "error": {
+                                    "type": err.error_code(),
+                                    "message": err.to_string()
+                                }
+                            })
+                            .to_string(),
+                        ),
+                    );
+                    st.done = true;
+                }
+                None => {
+                    st.done = true;
+                }
+            }
+        }
+    });
+
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn build_anthropic_sync_or_static_response(
     model: &str,
     stream_mode: bool,
     text: String,
-    tool_calls: Vec<crate::web::tool_bridge::ParsedToolCall>,
+    tool_calls: Vec<ParsedToolCall>,
+    input_tokens: u64,
+    output_tokens: u64,
 ) -> Response {
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     let stop_reason = if tool_calls.is_empty() {
@@ -644,7 +1953,7 @@ fn build_anthropic_response(
             "content": content_blocks,
             "stop_reason": stop_reason,
             "stop_sequence": Value::Null,
-            "usage": { "input_tokens": 0, "output_tokens": 0 }
+            "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens }
         }))
         .into_response();
     }
@@ -661,7 +1970,7 @@ fn build_anthropic_response(
                 "content": [],
                 "stop_reason": Value::Null,
                 "stop_sequence": Value::Null,
-                "usage": { "input_tokens": 0, "output_tokens": 0 }
+                "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
             }
         })
         .to_string(),
@@ -693,8 +2002,8 @@ fn build_anthropic_response(
         } else if block_type == "tool_use" {
             let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let input_json =
-                serde_json::to_string(block.get("input").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into());
+            let input_json = serde_json::to_string(block.get("input").unwrap_or(&json!({})))
+                .unwrap_or_else(|_| "{}".into());
             events.push(Ok(Event::default().event("content_block_start").data(
                 json!({
                     "type": "content_block_start",
@@ -721,7 +2030,7 @@ fn build_anthropic_response(
         json!({
             "type": "message_delta",
             "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
-            "usage": { "output_tokens": 0 }
+            "usage": { "output_tokens": output_tokens }
         })
         .to_string(),
     )));
@@ -737,6 +2046,42 @@ fn build_anthropic_response(
 // ============================================================================
 // Helpers & Embedded Status Console
 // ============================================================================
+
+fn resolve_task_mode(headers: &HeaderMap, explicit: Option<bool>) -> Option<bool> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    headers
+        .get("x-gemini-mode")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "task" | "tasks" => Some(true),
+            "chat" => Some(false),
+            _ => None,
+        })
+}
+
+fn resolve_permission_mode(headers: &HeaderMap, explicit: Option<&str>) -> Option<PermissionMode> {
+    if let Some(parsed) = explicit.and_then(PermissionMode::parse_str) {
+        return Some(parsed);
+    }
+    headers
+        .get("x-gemini-permission-mode")
+        .and_then(|v| v.to_str().ok())
+        .and_then(PermissionMode::parse_str)
+}
+
+fn resolve_account_id(headers: &HeaderMap, explicit: Option<&str>) -> Option<String> {
+    if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    headers
+        .get("x-gemini-account")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
 fn parse_openai_tools(raw_tools: &[Value]) -> Vec<ToolSpec> {
     raw_tools
@@ -810,6 +2155,55 @@ fn extract_text_content(val: &Value) -> String {
     }
 }
 
+/// Build cold-start OpenAI prompt. When there is only a single `user` message (even with `system`
+/// or `tools` headers), omit the `[USER]` role wrapper so Gemini Web never misclassifies it as
+/// prompt-injection role spoofing.
+fn build_openai_full_prompt(
+    tool_specs: &[ToolSpec],
+    system_text: &str,
+    non_sys_msgs: &[&OpenAiMessage],
+) -> String {
+    let mut p = String::new();
+    if !tool_specs.is_empty() {
+        p.push_str(&build_tool_bridge_instructions(tool_specs));
+    }
+    if !system_text.is_empty() {
+        p.push_str(&format!("=== SYSTEM ===\n{system_text}\n=== END SYSTEM ===\n\n"));
+    }
+    if non_sys_msgs.len() == 1 && non_sys_msgs[0].role == "user" {
+        p.push_str(&extract_text_content(&non_sys_msgs[0].content));
+    } else {
+        for msg in non_sys_msgs {
+            p.push_str(&format_openai_message(msg));
+        }
+    }
+    p
+}
+
+/// Build cold-start Anthropic prompt, omitting `[USER]` on single-turn user requests.
+fn build_anthropic_full_prompt(
+    tool_specs: &[ToolSpec],
+    system_text: &str,
+    messages: &[AnthropicMessage],
+) -> String {
+    let mut p = String::new();
+    if !tool_specs.is_empty() {
+        p.push_str(&build_tool_bridge_instructions(tool_specs));
+    }
+    if !system_text.is_empty() {
+        p.push_str(&format!("=== CONTEXT ===\n{system_text}\n=== END CONTEXT ===\n\n"));
+    }
+    if messages.len() == 1 && messages[0].role == "user" {
+        let raw = extract_text_content(&messages[0].content);
+        p.push_str(&raw);
+    } else {
+        for msg in messages {
+            p.push_str(&format_anthropic_message(msg));
+        }
+    }
+    p
+}
+
 fn format_openai_message(msg: &OpenAiMessage) -> String {
     let text = extract_text_content(&msg.content);
     match msg.role.as_str() {
@@ -855,8 +2249,10 @@ fn resolve_session_key(
 
 fn map_bridge_error_http(err: BridgeError) -> Response {
     let status = match &err {
+        BridgeError::QuotaExhausted { .. } => StatusCode::TOO_MANY_REQUESTS,
         BridgeError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         BridgeError::DriverUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        BridgeError::LoginRequired(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::BAD_GATEWAY,
     };
     (
@@ -881,6 +2277,113 @@ fn preview_text(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn cap_text(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let head_len = max_chars / 2;
+    let tail_len = max_chars - head_len;
+    let head: String = s.chars().take(head_len).collect();
+    let tail: String = s.chars().skip(total - tail_len).collect();
+    format!(
+        "{head}\n\n... [truncated {} chars] ...\n\n{tail}",
+        total - max_chars
+    )
+}
+
 async fn console_page() -> Html<&'static str> {
     Html(include_str!("console.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::pool::compute_stream_delta;
+
+    #[test]
+    fn single_turn_user_prompt_omits_role_tag_even_with_system_or_tools() {
+        let msg = OpenAiMessage {
+            role: "user".to_string(),
+            content: Value::String("Reply with exactly: SSE_OK".to_string()),
+            name: None,
+            tool_call_id: None,
+        };
+        let plain = build_openai_full_prompt(&[], "", &[&msg]);
+        assert_eq!(plain, "Reply with exactly: SSE_OK");
+        assert!(!plain.contains("[USER]"));
+
+        let with_sys = build_openai_full_prompt(&[], "Be concise.", &[&msg]);
+        assert!(with_sys.contains("=== SYSTEM ==="));
+        assert!(with_sys.ends_with("Reply with exactly: SSE_OK"));
+        assert!(!with_sys.contains("[USER]"));
+
+        let anth = AnthropicMessage {
+            role: "user".to_string(),
+            content: Value::String("Reply with exactly: CLAUDE_OK".to_string()),
+        };
+        let anth_sys = build_anthropic_full_prompt(&[], "System context", &[anth]);
+        assert!(anth_sys.ends_with("Reply with exactly: CLAUDE_OK"));
+        assert!(!anth_sys.contains("[USER]"));
+    }
+
+    #[test]
+    fn multi_turn_prompt_keeps_role_headers_while_delta_is_clean() {
+        let u1 = OpenAiMessage {
+            role: "user".to_string(),
+            content: Value::String("Hi".to_string()),
+            name: None,
+            tool_call_id: None,
+        };
+        let a1 = OpenAiMessage {
+            role: "assistant".to_string(),
+            content: Value::String("Hello!".to_string()),
+            name: None,
+            tool_call_id: None,
+        };
+        let u2 = OpenAiMessage {
+            role: "user".to_string(),
+            content: Value::String("Next question".to_string()),
+            name: None,
+            tool_call_id: None,
+        };
+        let msgs = vec![&u1, &a1, &u2];
+        let full = build_openai_full_prompt(&[], "", &msgs);
+        assert!(full.contains("[USER]\nHi"));
+        assert!(full.contains("[ASSISTANT]\nHello!"));
+        assert_eq!(build_openai_delta_prompt(&msgs).as_deref(), Some("Next question"));
+    }
+
+    #[test]
+    fn stream_delta_handles_utf8_and_markdown_rerender() {
+        // Pure prefix growth
+        assert_eq!(
+            compute_stream_delta("你好", "你好，世界"),
+            Some("，世界".to_string())
+        );
+        // Mid-stream Markdown `**` hydration into `<strong>` where raw asterisks disappear
+        assert_eq!(
+            compute_stream_delta("Result: **SSE_OK", "Result: SSE_OK done"),
+            Some(" done".to_string())
+        );
+    }
+
+    #[test]
+    fn resolves_permission_mode_from_body_and_header() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(resolve_permission_mode(&headers, None), None);
+        assert_eq!(
+            resolve_permission_mode(&headers, Some("bypass")),
+            Some(PermissionMode::Bypass)
+        );
+        headers.insert("x-gemini-permission-mode", "fail-fast".parse().unwrap());
+        assert_eq!(
+            resolve_permission_mode(&headers, None),
+            Some(PermissionMode::FailFast)
+        );
+        assert_eq!(
+            resolve_permission_mode(&headers, Some("deny")),
+            Some(PermissionMode::Deny)
+        );
+    }
 }

@@ -1,5 +1,6 @@
-param(
+﻿param(
     [switch]$DebugBuild,
+    [switch]$KeepGateway,
     [switch]$RestartGateway,
     [switch]$NoLaunch
 )
@@ -94,13 +95,18 @@ Remove-StaleSwapFiles -Directory $runDir
 # 1. 在独立持久化目录编译 gemini-bridge 与 Tauri Harness，全程不中断现有运行实例
 $buildSw = [Diagnostics.Stopwatch]::StartNew()
 
+$sandboxCargoArgs = @()
+if ($env:GEMINI_WORKSPACE_DIR) {
+    $sandboxCargoArgs += @('--offline', '--config', "build.rustc-wrapper=''")
+}
+
 $bridgeArgs = @('build')
 if (-not $DebugBuild) { $bridgeArgs += '--release' }
 $bridgeArgs += @(
     '--target-dir', $stageTargetRoot,
     '--bin', 'gemini-bridge',
     '--manifest-path', (Join-Path $root 'Cargo.toml')
-)
+) + $sandboxCargoArgs
 Write-Host "[1/2] Building gemini-bridge ($label) into target\build-stage ..." -ForegroundColor Cyan
 & cargo @bridgeArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -111,7 +117,7 @@ $harnessArgs += @(
     '--target-dir', $stageTargetRoot,
     '--bin', 'gemini-bridge-harness',
     '--manifest-path', (Join-Path $root 'harness\src-tauri\Cargo.toml')
-)
+) + $sandboxCargoArgs
 Write-Host "[2/2] Building gemini-bridge-harness ($label) into target\build-stage ..." -ForegroundColor Cyan
 & cargo @harnessArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -135,30 +141,34 @@ try {
     [IO.File]::Copy($stageBridge, $stagedBridge, $true)
     [IO.File]::Copy($stageHarness, $stagedHarness, $true)
 
-    # 3. 秒级无缝换轨：
-    # - 默认不杀正在工作的 gemini-bridge.exe（通过 NTFS 重命名换轨让旧任务自然跑完，新调用即用新版）；
-    #   仅当传入 -RestartGateway 时主动关闭旧 gateway 进程。
-    # - 仅关闭本仓库旧的 gemini-bridge-harness.exe 窗口后拉起新版。
+    # 3. 秒级无缝换轨（仅在编译全部成功后才结束旧进程，编译失败不影响现有运行实例）：
+    # - 默认同时结束之前的 gemini-bridge.exe 与 gemini-bridge-harness.exe，避免新版 Harness 连到旧版网关；
+    # - 如需保留旧网关继续跑长任务，可传 -KeepGateway。
     $swapSw = [Diagnostics.Stopwatch]::StartNew()
 
-    if ($RestartGateway) {
-        $runningBridge = @(Get-RepoProcesses -ProcessName 'gemini-bridge')
+    $shouldStopGateway = (-not $KeepGateway) -or $RestartGateway
+    if ($shouldStopGateway) {
+        $runningBridge = @(Get-Process -Name 'gemini-bridge' -ErrorAction SilentlyContinue)
         if ($runningBridge.Count -gt 0) {
             $bpids = @($runningBridge | ForEach-Object Id)
             foreach ($proc in $runningBridge) {
+                $p = ''
+                try { $p = $proc.Path } catch {}
                 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-                Write-Host "已关闭旧网关实例 PID=$($proc.Id)（$($proc.Path)）"
+                Write-Host "已关闭旧网关实例 PID=$($proc.Id)（$p）"
             }
             Wait-Process -Id $bpids -Timeout 5 -ErrorAction SilentlyContinue
         }
     }
 
-    $runningHarness = @(Get-RepoProcesses -ProcessName 'gemini-bridge-harness')
+    $runningHarness = @(Get-Process -Name 'gemini-bridge-harness' -ErrorAction SilentlyContinue)
     if ($runningHarness.Count -gt 0) {
         $hpids = @($runningHarness | ForEach-Object Id)
         foreach ($proc in $runningHarness) {
+            $p = ''
+            try { $p = $proc.Path } catch {}
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Write-Host "已关闭旧 Harness 实例 PID=$($proc.Id)（$($proc.Path)）"
+            Write-Host "已关闭旧 Harness 实例 PID=$($proc.Id)（$p）"
         }
         Wait-Process -Id $hpids -Timeout 5 -ErrorAction SilentlyContinue
     }

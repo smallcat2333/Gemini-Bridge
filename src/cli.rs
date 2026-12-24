@@ -1,3 +1,4 @@
+use crate::web::permissions::PermissionMode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -25,6 +26,9 @@ pub enum Commands {
 
     /// Check whether Gemini desktop is online, idle, generating, or waiting for confirmation
     Status(StatusArgs),
+
+    /// Query signed-in Google accounts and per-model quota availability on Gemini Web
+    Quota(QuotaArgs),
 }
 
 #[derive(Debug, Args)]
@@ -62,16 +66,24 @@ pub struct ServeArgs {
     pub max_idle_tabs: usize,
 
     /// Minimum stagger interval between two tab send actions in milliseconds
-    #[arg(long, default_value_t = 1500)]
+    #[arg(long, default_value_t = 400)]
     pub min_interval_ms: u64,
 
     /// Per-request timeout in seconds (including concurrency queue wait)
     #[arg(long, default_value_t = 180)]
     pub timeout: u64,
 
-    /// Default Gemini Web mode for new chats (defaults to task / 任务模式)
-    #[arg(long, value_enum, default_value_t = ChatMode::Task)]
+    /// Default Gemini Web mode for new chats (defaults to chat / 对话模式 for low latency)
+    #[arg(long, value_enum, default_value_t = ChatMode::Chat)]
     pub mode: ChatMode,
+
+    /// Permission confirmation card handling mode: bypass (default, auto-click Allow), deny, fail-fast, or project
+    #[arg(long, value_enum, default_value_t = PermissionMode::Bypass)]
+    pub permission_mode: PermissionMode,
+
+    /// Default Gemini Web thinking level for new chats (auto, low, medium, high)
+    #[arg(long)]
+    pub thinking: Option<String>,
 
     /// Prompts longer than this byte threshold are uploaded as a .txt attachment (0 disables)
     #[arg(long, default_value_t = 24_000)]
@@ -85,9 +97,33 @@ pub struct ServeArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
+    /// Launch Chrome/Edge in headless mode (--headless=new) with no visible browser window
+    #[arg(long)]
+    pub headless: bool,
+
     /// Automatically open the embedded Harness Web Client in the default browser on startup
     #[arg(long)]
     pub open: bool,
+
+    /// Comma-separated Google Chrome authuser indices to pre-register (e.g. 0,1,2)
+    #[arg(long)]
+    pub accounts: Option<String>,
+
+    /// Disable automatic A -> B -> C account relay when quota is exhausted
+    #[arg(long)]
+    pub no_relay: bool,
+
+    /// Default quota cooldown duration in seconds when reset time is not specified
+    #[arg(long, default_value_t = 1800)]
+    pub quota_cooldown_secs: u64,
+
+    /// Disable writing usage records to Magpie HUD / Flow Coding usage.jsonl
+    #[arg(long)]
+    pub no_magpie_usage: bool,
+
+    /// Override path to Magpie HUD usage.jsonl ledger
+    #[arg(long)]
+    pub magpie_usage_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -135,6 +171,10 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = ChatMode::Task)]
     pub mode: ChatMode,
 
+    /// Permission confirmation card handling mode: bypass (default, auto-click Allow), deny, fail-fast, or project
+    #[arg(long, value_enum, default_value_t = PermissionMode::Bypass)]
+    pub permission_mode: PermissionMode,
+
     /// Folder name or path to select in desktop Task mode (legacy UIA driver)
     #[arg(long)]
     pub folder: Option<String>,
@@ -147,9 +187,21 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 9222)]
     pub cdp_port: u16,
 
+    /// Launch Chrome/Edge in headless mode (--headless=new) when using Web CDP driver
+    #[arg(long)]
+    pub headless: bool,
+
     /// Model tier to select on Gemini Web (e.g. gemini-web-auto, gemini-4-helium, gemini-4-neon, gemini-4-carbon)
     #[arg(long, default_value = "gemini-web-auto")]
     pub model: String,
+
+    /// Thinking level override on Gemini Web (auto, low, medium, high — works in Task mode via protocol injection)
+    #[arg(long)]
+    pub thinking: Option<String>,
+
+    /// Optional account ID override (e.g. u0, u1) when running against multiple accounts
+    #[arg(long)]
+    pub account: Option<String>,
 
     /// Timeout in seconds for waiting on completion (including queue wait)
     #[arg(long, default_value_t = 180)]
@@ -191,6 +243,25 @@ pub struct RunArgs {
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
+    /// Output machine-readable JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct QuotaArgs {
+    /// Chrome/Edge remote debugging port (CDP)
+    #[arg(long, default_value_t = 9222)]
+    pub cdp_port: u16,
+
+    /// Comma-separated Google authuser indices to check (e.g. 0,1,2)
+    #[arg(long)]
+    pub accounts: Option<String>,
+
+    /// Scan Chrome profile slots (/u/0..3) to auto-discover signed-in Google accounts before probing
+    #[arg(long)]
+    pub discover: bool,
+
     /// Output machine-readable JSON to stdout
     #[arg(long)]
     pub json: bool,

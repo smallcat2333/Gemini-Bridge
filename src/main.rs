@@ -8,7 +8,9 @@ mod protocol;
 mod web;
 
 use clap::Parser;
-use cli::{ChatMode, Cli, Commands, DriverArg, OutputFormat, RunArgs, ServeArgs, StatusArgs};
+use cli::{
+    ChatMode, Cli, Commands, DriverArg, OutputFormat, QuotaArgs, RunArgs, ServeArgs, StatusArgs,
+};
 use driver::uia::UiaDriver;
 use driver::{Driver, SessionTarget, TurnState};
 use error::BridgeError;
@@ -17,9 +19,11 @@ use protocol::{now_unix_ts, StreamEvent};
 use serde_json::json;
 use std::io::{self, Read};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use web::gateway::{run_gateway_server, GatewayState};
+use web::magpie_usage::{MagpieUsageRecord, MagpieUsageWriter};
 use web::pool::{TurnRequest, WebPool, WebPoolConfig};
 
 #[tokio::main]
@@ -85,25 +89,56 @@ async fn dispatch(cli: Cli) -> Result<(), BridgeError> {
         }
         Commands::Run(args) => run_command(args).await,
         Commands::Status(args) => status_command(args).await,
+        Commands::Quota(args) => quota_command(args).await,
     }
 }
 
+fn parse_authuser_list(raw: Option<&str>) -> Vec<u32> {
+    let Some(s) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let t = part.trim().trim_start_matches('u').trim_start_matches('/');
+        if let Ok(n) = t.parse::<u32>() {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 async fn serve_command(args: ServeArgs) -> Result<(), BridgeError> {
+    let initial_authusers = parse_authuser_list(args.accounts.as_deref());
     let pool_cfg = WebPoolConfig {
         cdp_port: args.cdp_port,
         chrome_path: args.chrome_path,
         profile_dir: args.profile_dir,
         app_url: args.app_url,
+        headless: Some(args.headless),
         max_concurrency: args.max_concurrency,
         max_idle_tabs: args.max_idle_tabs,
         min_interval_ms: args.min_interval_ms,
         request_timeout_secs: args.timeout,
         default_task_mode: args.mode == ChatMode::Task,
+        default_permission_mode: args.permission_mode,
+        default_thinking_level: args
+            .thinking
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto")),
         txt_upload_threshold: args.txt_upload_threshold,
+        accounts_path: None,
+        initial_authusers,
+        auto_relay: !args.no_relay,
+        default_quota_cooldown_secs: args.quota_cooldown_secs,
     };
 
     let pool = WebPool::start(pool_cfg).await?;
-    let state = GatewayState::new(pool, !args.no_tool_bridge, args.api_key);
+    let magpie_usage = Arc::new(MagpieUsageWriter::new(
+        !args.no_magpie_usage,
+        args.magpie_usage_path,
+    ));
+    let state = GatewayState::new(pool, magpie_usage, !args.no_tool_bridge, args.api_key);
 
     if args.open {
         let url = format!("http://{}:{}/", args.host, args.port);
@@ -143,7 +178,8 @@ async fn run_command(args: RunArgs) -> Result<(), BridgeError> {
     .await
     .map_err(|e| BridgeError::Other(e.into()))??;
 
-    let driver: Box<dyn Driver> = Box::new(UiaDriver::attach_default()?);
+    let driver: Box<dyn Driver> =
+        Box::new(UiaDriver::attach_with_permission_mode(args.permission_mode)?);
 
     let session_target = if args.new_chat {
         SessionTarget::NewChat {
@@ -229,10 +265,16 @@ async fn run_web_cdp_command(
     let task_mode = args.mode == ChatMode::Task || args.exec_proxy;
     let pool = WebPool::start(WebPoolConfig {
         cdp_port: args.cdp_port,
+        headless: if args.headless { Some(true) } else { None },
         max_concurrency: 1,
         max_idle_tabs: 1,
         request_timeout_secs: args.timeout,
         default_task_mode: task_mode,
+        default_permission_mode: args.permission_mode,
+        default_thinking_level: args
+            .thinking
+            .clone()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto")),
         ..WebPoolConfig::default()
     })
     .await?;
@@ -280,16 +322,79 @@ async fn run_web_cdp_command(
             },
         );
 
-        let resp = pool
-            .execute_turn(TurnRequest {
-                session_key: session_key.clone(),
-                model: args.model.clone(),
-                thinking_level: None,
-                full_prompt: current_prompt.clone(),
-                delta_prompt: Some(current_prompt.clone()),
-                task_mode: Some(task_mode),
-            })
-            .await?;
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let fmt_for_delta = args.format;
+        let delta_forwarder = tokio::spawn(async move {
+            let mut emitted_generating = false;
+            while let Some(chunk) = delta_rx.recv().await {
+                if !emitted_generating {
+                    emitted_generating = true;
+                    emit_event(
+                        fmt_for_delta,
+                        &StreamEvent::Status {
+                            state: "generating".to_string(),
+                            ts: now_unix_ts(),
+                        },
+                    );
+                }
+                emit_event(
+                    fmt_for_delta,
+                    &StreamEvent::Delta {
+                        text: chunk,
+                        ts: now_unix_ts(),
+                    },
+                );
+            }
+        });
+
+        let resp_res = pool
+            .execute_turn_with_stream(
+                TurnRequest {
+                    session_key: session_key.clone(),
+                    model: args.model.clone(),
+                    thinking_level: None,
+                    full_prompt: current_prompt.clone(),
+                    delta_prompt: Some(current_prompt.clone()),
+                    task_mode: Some(task_mode),
+                    permission_mode: Some(args.permission_mode),
+                    account_id: args.account.clone(),
+                },
+                Some(delta_tx),
+            )
+            .await;
+        let _ = delta_forwarder.await;
+        let resp = resp_res?;
+        for p in &resp.permissions_handled {
+            emit_event(
+                args.format,
+                &StreamEvent::PermissionHandled {
+                    mode: p.mode.clone(),
+                    decision: p.decision.clone(),
+                    kind: p.kind.clone(),
+                    title: p.title.clone(),
+                    targets: p.targets.clone(),
+                    ts: p.ts,
+                },
+            );
+        }
+        let magpie_writer = MagpieUsageWriter::new(true, None);
+        magpie_writer.record(&MagpieUsageRecord {
+            session: session_key.clone().unwrap_or_default(),
+            harness: "gemini-bridge-cli".to_string(),
+            provider_account: resp.account_display.clone(),
+            requested_model: args.model.clone(),
+            served_model: resp.model_used.clone(),
+            effort: None,
+            status: 200,
+            error: None,
+            tries: resp.tries,
+            input_tokens: resp.input_tokens,
+            output_tokens: resp.output_tokens,
+            duration_ms: resp.duration_ms,
+            ttft_ms: resp.ttft_ms,
+            stop_reason: "stop".to_string(),
+            user_agent: Some("gemini-bridge-cli".to_string()),
+        });
 
         if !args.exec_proxy {
             break resp.content;
@@ -502,6 +607,62 @@ async fn status_command(args: StatusArgs) -> Result<(), BridgeError> {
         }
         Err(other) => Err(other),
     }
+}
+
+async fn quota_command(args: QuotaArgs) -> Result<(), BridgeError> {
+    let initial_authusers = parse_authuser_list(args.accounts.as_deref());
+    let pool = WebPool::start(WebPoolConfig {
+        cdp_port: args.cdp_port,
+        max_concurrency: 1,
+        max_idle_tabs: 1,
+        initial_authusers,
+        ..WebPoolConfig::default()
+    })
+    .await?;
+
+    if args.discover {
+        let _ = pool.discover_signed_in_accounts(4).await;
+    }
+    let reports = pool.probe_all_accounts_quota().await;
+    let snapshots = pool.accounts_manager().list_snapshots();
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "active_account_id": pool.accounts_manager().active_target().id,
+                "auto_relay": pool.accounts_manager().auto_relay_enabled(),
+                "accounts": snapshots,
+                "reports": reports,
+                "ts": now_unix_ts()
+            }))
+            .map_err(|e| BridgeError::Other(e.into()))?
+        );
+    } else {
+        println!("=== Gemini Bridge 多账号与限额状态 ===");
+        for snap in &snapshots {
+            let active_tag = if snap.active { "*" } else { " " };
+            let email = snap.email.as_deref().unwrap_or(&snap.label);
+            let tier = snap.plan_tier.as_deref().unwrap_or("Unknown");
+            println!(
+                "[{active_tag}] {} (u/{}) | {} | 套餐: {} | 状态: {:?} | 冷却: {}s",
+                snap.id, snap.authuser, email, tier, snap.status, snap.cooldown_remaining_secs
+            );
+            if let Some(ref hint) = snap.reset_hint {
+                println!("    重置提示: {hint}");
+            }
+            if let Some(ref rep) = snap.quota_report {
+                for b in &rep.banners {
+                    println!("    [提示] {b}");
+                }
+                for m in &rep.models {
+                    let note = m.note.as_deref().unwrap_or("");
+                    println!("    - {} ({}) : {} {}", m.label, m.model_id, m.status, note);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load_prompt(args: &RunArgs) -> Result<String, BridgeError> {

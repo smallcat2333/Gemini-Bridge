@@ -40,6 +40,14 @@ pub enum StreamEvent {
         detail: String,
         ts: u64,
     },
+    PermissionHandled {
+        mode: String,
+        decision: String,
+        kind: String,
+        title: String,
+        targets: Vec<String>,
+        ts: u64,
+    },
     Result {
         content: String,
         duration_ms: u64,

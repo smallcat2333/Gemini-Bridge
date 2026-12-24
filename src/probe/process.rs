@@ -433,3 +433,69 @@ fn utf16_nul_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
+
+/// Inspect the OS TCP listener table to identify which local process owns `127.0.0.1:<port>`.
+/// Returns `(pid, process_name, full_exe_path)` when resolved.
+pub fn find_local_port_owner(target_port: u16) -> Option<(u32, String, Option<String>)> {
+    let owning_pid = unsafe {
+        let mut size: u32 = 0;
+        let _ = GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ret = GetExtendedTcpTable(
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if ret != 0 {
+            return None;
+        }
+
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let count = table.dwNumEntries as usize;
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+
+        let mut found_pid = None;
+        for row in rows {
+            let addr = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            if addr.is_loopback() || addr.is_unspecified() {
+                let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                if port == target_port && row.dwOwningPid != 0 {
+                    found_pid = Some(row.dwOwningPid);
+                    break;
+                }
+            }
+        }
+        found_pid
+    }?;
+
+    let exe_path = query_process_exe_path(owning_pid);
+    let proc_name = exe_path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|s| s.to_str())
+        .map(String::from)
+        .or_else(|| {
+            enumerate_all_processes()
+                .ok()?
+                .into_iter()
+                .find(|p| p.pid == owning_pid)
+                .map(|p| p.name)
+        })
+        .unwrap_or_else(|| format!("pid:{owning_pid}"));
+
+    Some((owning_pid, proc_name, exe_path))
+}
+
