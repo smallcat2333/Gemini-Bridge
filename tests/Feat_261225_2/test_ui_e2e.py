@@ -432,6 +432,24 @@ def run_all():
             after_stops = page.evaluate("window.__TAURI_CALLS__.filter(c => c.cmd === 'stop_gateway').length")
             assert after_stops == before_stops, f"Offline tray stop must not invoke stop_gateway ({before_stops} -> {after_stops})"
 
+            # RV393-R2: Offline-but-managed state on selected port keeps stop button & tray stop enabled and invokes stop_gateway(port)
+            offline_managed_ok = page.evaluate("""async () => {
+              const prevPort = document.getElementById('gwPort').value;
+              document.getElementById('gwPort').value = '14391';
+              applyGatewayUi({ phase: 'offline', managed: true, pid: 7788 });
+              const managedPreserved = gwRuntimeState.managed === true && gwRuntimeState.online === false;
+              const stopEnabled = !document.getElementById('stopGwBtn').disabled;
+              const trayCallsBefore = window.__TAURI_CALLS__.filter(c => c.cmd === 'set_tray_gateway_state');
+              const trayEnabled = trayCallsBefore.length > 0 && trayCallsBefore[trayCallsBefore.length - 1].payload.running === true;
+              const stopsBefore = window.__TAURI_CALLS__.filter(c => c.cmd === 'stop_gateway').length;
+              await stopGateway();
+              const stopCalls = window.__TAURI_CALLS__.filter(c => c.cmd === 'stop_gateway');
+              const calledWithPort = stopCalls.length === stopsBefore + 1 && stopCalls[stopCalls.length - 1].payload.port === 14391;
+              document.getElementById('gwPort').value = prevPort;
+              return { managedPreserved, stopEnabled, trayEnabled, calledWithPort };
+            }""")
+            assert all(offline_managed_ok.values()), f"RV393-R2 offline-managed stop failed: {offline_managed_ok}"
+
             # High-DPI 960x480 check
             page.set_viewport_size({"width": 960, "height": 480})
             time.sleep(0.15)
@@ -514,7 +532,66 @@ def run_all():
             assert page.input_value("#pgInput") == "Anthropic Beta Prompt"
             assert page.evaluate("pgHistory.length") == 0, "Playground history must be reset on trace handoff"
             assert page.input_value("#pgSession") != "old_sess_123", "Playground session ID must be refreshed on trace handoff"
-            print("[PASS] UI-AC5 Traces filter, replay, Playground handoff & screenshot")
+
+            # RV393-R2: In-flight Playground request (both sync and stream) must NOT contaminate new session after loadTraceIntoPlayground
+            inflight_ok = page.evaluate("""async () => {
+              const origInvoke = window.__TAURI__.core.invoke;
+              const resolvers = [];
+              const sentPayloads = [];
+              window.__TAURI__.core.invoke = (cmd, payload) => {
+                if (cmd === 'gateway_http' && payload?.args?.path === '/v1/chat/completions') {
+                  sentPayloads.push(JSON.parse(payload.args.body));
+                  return new Promise(resolve => {
+                    resolvers.push(() => resolve({
+                      status: 200, ok: true, duration_ms: 15,
+                      body: JSON.stringify({ choices: [{ message: { content: 'STALE_SYNC_REPLY' } }] })
+                    }));
+                  });
+                }
+                if (cmd === 'gateway_http_stream' && payload?.args?.path === '/v1/chat/completions') {
+                  sentPayloads.push(JSON.parse(payload.args.body));
+                  return new Promise(resolve => {
+                    resolvers.push(() => resolve({
+                      status: 200, ok: true, duration_ms: 20,
+                      body: 'data: {"choices":[{"delta":{"content":"STALE_STREAM_REPLY"}}]}\\n\\ndata: [DONE]\\n'
+                    }));
+                  });
+                }
+                return origInvoke(cmd, payload);
+              };
+              try {
+                // 1) Start in-flight sync request
+                document.getElementById('pgProto').value = 'openai';
+                document.getElementById('pgStream').checked = false;
+                document.getElementById('pgInput').value = 'old sync question';
+                const p1 = sendPlayground();
+                await new Promise(r => setTimeout(r, 20));
+                // Load trace while p1 is still in flight
+                loadTraceIntoPlayground('tr-2');
+                const btnEnabledAfterLoad = !document.getElementById('pgSendBtn').disabled;
+                // Now resolve stale sync response
+                if (resolvers[0]) resolvers[0]();
+                await p1;
+                const syncClean = pgHistory.length === 0 && !document.getElementById('chatBox').textContent.includes('STALE_SYNC_REPLY');
+
+                // 2) Start in-flight stream request
+                document.getElementById('pgProto').value = 'openai';
+                document.getElementById('pgStream').checked = true;
+                document.getElementById('pgInput').value = 'old stream question';
+                const p2 = sendPlayground();
+                await new Promise(r => setTimeout(r, 20));
+                loadTraceIntoPlayground('tr-2');
+                if (resolvers[1]) resolvers[1]();
+                await p2;
+                const streamClean = pgHistory.length === 0 && !document.getElementById('chatBox').textContent.includes('STALE_STREAM_REPLY');
+
+                return { btnEnabledAfterLoad, syncClean, streamClean };
+              } finally {
+                window.__TAURI__.core.invoke = origInvoke;
+              }
+            }""")
+            assert all(inflight_ok.values()), f"RV393-R2 in-flight Playground isolation failed: {inflight_ok}"
+            print("[PASS] UI-AC5 Traces filter, replay, Playground handoff, in-flight isolation & screenshot")
 
             assert len(console_errors) == 0, f"Unexpected page errors: {console_errors}"
             browser.close()

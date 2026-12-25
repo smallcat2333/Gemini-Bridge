@@ -1706,23 +1706,24 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, cd
   }
 
   // offline
-  gwRuntimeState = { online: false, managed: false, headless: null };
+  const isManagedHere = Boolean(managed);
+  gwRuntimeState = { online: false, managed: isManagedHere, headless: null };
   gwConfigDirty = false;
-  gwPill.className = 'pill state-offline';
-  gwDot.className = 'dot err';
-  gwText.textContent = '网关已停止';
-  procPill.className = 'pill mono proc-stopped';
-  procPill.textContent = '未运行';
+  gwPill.className = isManagedHere ? 'pill state-busy' : 'pill state-offline';
+  gwDot.className = isManagedHere ? 'dot warn' : 'dot err';
+  gwText.textContent = isManagedHere ? `托管进程存活中 · :${gatewayPort()}` : '网关已停止';
+  procPill.className = isManagedHere ? 'pill mono proc-external' : 'pill mono proc-stopped';
+  procPill.textContent = isManagedHere ? `托管未就绪 · PID ${pid ?? '?'}` : '未运行';
   renderHeadlessPill(isHeadlessSelected(), false);
   renderPermPill(document.getElementById('gwPermMode')?.value || 'bypass', 0, 0, 0, false);
-  startBtn.disabled = false;
-  startBtn.textContent = '启动网关';
+  startBtn.disabled = isManagedHere;
+  startBtn.textContent = isManagedHere ? '进程存活中' : '启动网关';
   if (restartBtn) restartBtn.style.display = 'none';
-  stopBtn.disabled = !managed;
-  stopBtn.title = managed ? '强制终止托管进程' : '网关未运行';
+  stopBtn.disabled = !isManagedHere;
+  stopBtn.title = isManagedHere ? '强制终止当前端口上的托管网关进程' : '网关未运行';
   stopBtn.textContent = '停止';
   kpiGrid.classList.add('is-offline');
-  invoke('set_tray_gateway_state', { running: false }).catch(() => {});
+  invoke('set_tray_gateway_state', { running: isManagedHere }).catch(() => {});
 }
 
 async function launchGatewayInternal(customStatusText = null) {
@@ -1874,10 +1875,13 @@ async function refreshStatus() {
   if (gwTransition) return;
   let managed = false;
   let pid = null;
+  const selectedPort = gatewayPort();
   try {
     const proc = await invoke('gateway_status');
-    managed = Boolean(proc.running);
-    pid = proc.pid ?? null;
+    const procPort = proc.port ?? null;
+    const matchesSelectedPort = procPort === null || procPort === selectedPort;
+    managed = Boolean(proc.running) && matchesSelectedPort;
+    pid = managed ? (proc.pid ?? null) : null;
   } catch (_) {}
 
   try {
@@ -3405,14 +3409,18 @@ async function testConcurrency(model) {
 // Interactive Playground
 // ============================================================================
 let pgHistory = [];
+let pgSessionEpoch = 0;
 function newPgSession() {
   document.getElementById('pgSession').value = 'pg_' + Math.random().toString(36).slice(2, 10);
   clearPlayground();
 }
 function clearPlayground() {
+  pgSessionEpoch++;
   pgHistory = [];
   document.getElementById('chatBox').innerHTML = '<div class="muted" style="font-size:12px;">新会话已就绪。</div>';
   document.getElementById('pgRaw').textContent = '等待请求...';
+  const sendBtn = document.getElementById('pgSendBtn');
+  if (sendBtn) sendBtn.disabled = false;
 }
 function appendMsg(role, text, meta = '') {
   const box = document.getElementById('chatBox');
@@ -3441,9 +3449,11 @@ async function sendPlayground() {
     sid = 'pg_' + Math.random().toString(36).slice(2, 10);
     document.getElementById('pgSession').value = sid;
   }
+  const reqEpoch = pgSessionEpoch;
 
   appendMsg('user', text, `user · ${sid}`);
   pgHistory.push({ role: 'user', content: text });
+  const requestMessages = pgHistory.map(m => ({ ...m }));
   input.value = '';
 
   const btn = document.getElementById('pgSendBtn');
@@ -3455,7 +3465,7 @@ async function sendPlayground() {
     let path = proto === 'openai' ? '/v1/chat/completions' : '/v1/messages';
     let payload;
     if (proto === 'openai') {
-      const msgs = sys ? [{ role: 'system', content: sys }, ...pgHistory] : [...pgHistory];
+      const msgs = sys ? [{ role: 'system', content: sys }, ...requestMessages] : [...requestMessages];
       payload = { model, stream, session_id: sid, messages: msgs };
       if (pgThink) payload.reasoning_effort = pgThink;
       if (withTools) {
@@ -3469,7 +3479,7 @@ async function sendPlayground() {
         }];
       }
     } else {
-      payload = { model, stream, messages: pgHistory };
+      payload = { model, stream, messages: requestMessages };
       if (sys) payload.system = sys;
       if (pgThink) payload.thinking_level = pgThink;
       if (withTools) {
@@ -3492,7 +3502,7 @@ async function sendPlayground() {
       const bodyEl = msgEl.querySelector('.msg-body');
       const box = document.getElementById('chatBox');
       const unlisten = await listen('gateway-stream-line', (ev) => {
-        if (ev.payload?.req_id !== reqId) return;
+        if (ev.payload?.req_id !== reqId || pgSessionEpoch !== reqEpoch) return;
         const line = ev.payload.line || '';
         liveRaw += line + '\n';
         rawEl.textContent = liveRaw;
@@ -3533,6 +3543,7 @@ async function sendPlayground() {
       } finally {
         unlisten();
       }
+      if (pgSessionEpoch !== reqEpoch) return;
       if (!r.ok) handleUnauthorizedIfNeeded(r.status, r.body);
       if (r.ok) {
         const finalReply = liveReply.trim() || '(empty SSE reply)';
@@ -3548,6 +3559,7 @@ async function sendPlayground() {
       }
     } else {
       const r = await gwFetch('POST', path, payload, sid);
+      if (pgSessionEpoch !== reqEpoch) return;
       const data = JSON.parse(r.body);
       rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + JSON.stringify(data, null, 2);
       let reply = '';
@@ -3564,10 +3576,11 @@ async function sendPlayground() {
       if (r.ok) pgHistory.push({ role: 'assistant', content: reply });
     }
   } catch (e) {
+    if (pgSessionEpoch !== reqEpoch) return;
     rawEl.textContent = '请求异常: ' + e;
     appendMsg('assistant', '请求异常: ' + e, 'error');
   } finally {
-    btn.disabled = false;
+    if (pgSessionEpoch === reqEpoch) btn.disabled = false;
     refreshAll();
   }
 }
