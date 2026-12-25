@@ -211,7 +211,7 @@ pub fn install_pi_at(
                     "medium": "medium",
                     "high": "high"
                 },
-                "input": ["text"],
+                "input": ["text", "image"],
                 "cost": {
                     "input": 0,
                     "output": 0,
@@ -544,10 +544,52 @@ mod tests {
         assert_eq!(saved["env"]["ANTHROPIC_AUTH_TOKEN"], "my-key");
 
         let pi_path = dir.join("models.json");
-        let pi = install_pi_at(&pi_path, None, 14328, Some("my-key")).unwrap();
+        fs::write(
+            &pi_path,
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "custom-other": {
+                        "baseUrl": "https://example.invalid/v1",
+                        "api": "openai-completions",
+                        "apiKey": "keep-me",
+                        "models": [{ "id": "other-model", "input": ["text"] }]
+                    },
+                    "gemini-bridge": {
+                        "baseUrl": "http://127.0.0.1:14328/v1",
+                        "api": "openai-completions",
+                        "apiKey": "old-key",
+                        "models": [{ "id": "gemini-4-neon", "input": ["text", "image"] }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pi = install_pi_at(&pi_path, None, 15555, Some("my-key")).unwrap();
         assert!(pi.installed);
         assert_eq!(pi.model_count, 5);
-        assert_eq!(pi.base_url.as_deref(), Some("http://127.0.0.1:14328/v1"));
+        assert_eq!(pi.base_url.as_deref(), Some("http://127.0.0.1:15555/v1"));
+
+        let pi_saved: Value =
+            serde_json::from_str(&fs::read_to_string(&pi_path).unwrap()).unwrap();
+        assert_eq!(
+            pi_saved["providers"]["custom-other"]["apiKey"],
+            "keep-me",
+            "existing non-gemini-bridge provider must remain untouched"
+        );
+        let pi_models = pi_saved["providers"]["gemini-bridge"]["models"]
+            .as_array()
+            .expect("gemini-bridge models array");
+        assert_eq!(pi_models.len(), 5);
+        for m in pi_models {
+            assert_eq!(
+                m["input"],
+                json!(["text", "image"]),
+                "offline Pi sync must preserve image input capability for model {}",
+                m["id"]
+            );
+        }
 
         let leftover_tmp: Vec<_> = fs::read_dir(&dir)
             .unwrap()

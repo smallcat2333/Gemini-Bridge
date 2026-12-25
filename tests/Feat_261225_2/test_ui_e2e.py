@@ -356,13 +356,16 @@ def run_all():
             page.click("#clientPingBtn")
             page.wait_for_function("document.getElementById('clientPingBadge').textContent.includes('连通正常')", timeout=6000)
 
-            # RV389-R1: Verify Pi JSON preview outputs structured model objects compatible with inspect_pi_provider_at
+            # RV389-R1 & RV424-R6: Verify Pi JSON preview outputs structured model objects with image input
             pi_preview_obj = json.loads(page.text_content("#piConfigPreview") or "{}")
             pi_models = pi_preview_obj.get("providers", {}).get("gemini-bridge", {}).get("models", [])
             assert len(pi_models) == 5 and all(
-                isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("reasoning") is True
+                isinstance(m, dict)
+                and isinstance(m.get("id"), str)
+                and m.get("reasoning") is True
+                and m.get("input") == ["text", "image"]
                 for m in pi_models
-            ), f"Pi preview JSON models must be structured objects: {pi_models}"
+            ), f"Pi preview JSON models must be structured objects with text+image input: {pi_models}"
 
             # Capture screenshot of Client Hub
             page.screenshot(path=str(EVIDENCE_DIR / "ui_clients_hub.png"), full_page=False)
