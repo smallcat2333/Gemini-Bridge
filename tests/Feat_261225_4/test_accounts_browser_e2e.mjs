@@ -353,6 +353,13 @@ async function run() {
       const alertItems = document.querySelectorAll('#quotaAlertList .quota-alert-item').length;
       const bodyText = document.getElementById('accountsBody').innerText;
       const overflowDesktop = document.documentElement.scrollWidth > window.innerWidth + 2;
+      const routeRows = Array.from(document.querySelectorAll('#modelRouteGrid .model-route-row'));
+      const boxRect = document.getElementById('modelRoutingBox').getBoundingClientRect();
+      const routeOverflow = routeRows.some(row => {
+        const rr = row.getBoundingClientRect();
+        const sr = row.querySelector('select')?.getBoundingClientRect();
+        return row.scrollWidth > row.clientWidth + 2 || (sr && (sr.right > rr.right + 2 || sr.right > boxRect.right + 2));
+      });
       return {
         mrVisible,
         survivedPoll,
@@ -361,9 +368,11 @@ async function run() {
         alertItems,
         hasExhaustedChip: bodyText.includes('gemini-4-carbon'),
         overflowDesktop,
+        routeOverflow,
       };
     })()`);
     assert.equal(harnessResult.mrVisible, true, 'modelRoutingBox should be visible under model_routing');
+    assert.equal(harnessResult.routeOverflow, false, '#modelRouteGrid rows must not overflow card or panel bounds at 1280x820');
     assert.equal(harnessResult.survivedPoll.neonVal, 'u0', 'unsaved model route edit must survive polling refresh after blur');
     assert.equal(harnessResult.survivedPoll.intervalVal, '300', 'unsaved patrol interval edit must survive polling refresh after blur');
     assert.equal(harnessResult.survivedPoll.idleChecked, false, 'unsaved patrol idle-only checkbox must survive polling refresh after blur');

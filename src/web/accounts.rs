@@ -1565,6 +1565,13 @@ impl AccountManager {
                         ));
                     }
 
+                    let pre_report_exhausted: std::collections::HashSet<String> = acc
+                        .exhausted_models
+                        .iter()
+                        .filter(|(_, e)| e.until > now)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+
                     let has_available_model = report.models.iter().any(|m| m.status == "available");
                     let limited_model_ids: Vec<String> = report
                         .models
@@ -1649,8 +1656,13 @@ impl AccountManager {
                         }
                     }
 
+                    let mut report_limited_set = banner_limited_set.clone();
+                    for m_id in &limited_model_ids {
+                        report_limited_set.insert(m_id.clone());
+                    }
+
                     let has_unrestricted_available_model = report.models.iter().any(|m| {
-                        m.status == "available" && !banner_limited_set.contains(&m.model_id)
+                        m.status == "available" && !report_limited_set.contains(&m.model_id)
                     });
 
                     if let Some((summary, hint, secs)) = account_wide_banner_hit {
@@ -1689,7 +1701,9 @@ impl AccountManager {
                     }
 
                     // 2. Check per-model limit / recovery transitions (ignore `unknown` entries;
-                    //    never let a clickable menu item override or downgrade a banner limit in the same report).
+                    //    never let an `available` entry override a banner or `limited`/`disabled`
+                    //    entry for the same model_id in the same report regardless of order).
+                    let mut processed_limited_in_report = banner_limited_set.clone();
                     for m in &report.models {
                         if m.model_id == "unknown"
                             || m.model_id == "gemini-web-auto"
@@ -1709,11 +1723,14 @@ impl AccountManager {
                             };
                             let new_until = now + Duration::from_secs(secs);
                             let new_until_ts = now_ts.saturating_add(secs);
-                            if banner_limited_set.contains(&m.model_id) {
-                                // Already marked limited by a banner in this same report:
-                                // only extend cooldown or upgrade hint if menu note carries explicit timing.
+                            if processed_limited_in_report.contains(&m.model_id) {
+                                // Already marked limited by a banner or earlier entry in this same report:
+                                // preserve longer cooldown and existing reset hint; only extend if longer
+                                // (and require explicit timing when upgrading a banner limit).
                                 if let Some(existing) = acc.exhausted_models.get_mut(&m.model_id) {
-                                    if has_explicit_time && new_until > existing.until {
+                                    let allow_extend =
+                                        !banner_limited_set.contains(&m.model_id) || has_explicit_time;
+                                    if allow_extend && new_until > existing.until {
                                         existing.until = new_until;
                                         existing.until_ts = new_until_ts;
                                     }
@@ -1723,18 +1740,26 @@ impl AccountManager {
                                 }
                                 continue;
                             }
-                            let was_limited = acc
-                                .exhausted_models
-                                .get(&m.model_id)
-                                .is_some_and(|e| e.until > now);
-                            acc.exhausted_models.insert(
-                                m.model_id.clone(),
-                                ExhaustedModelEntry {
+                            processed_limited_in_report.insert(m.model_id.clone());
+                            let was_limited = pre_report_exhausted.contains(&m.model_id);
+                            acc.exhausted_models
+                                .entry(m.model_id.clone())
+                                .and_modify(|existing| {
+                                    if has_explicit_time || new_until > existing.until {
+                                        existing.until = new_until;
+                                        existing.until_ts = new_until_ts;
+                                    }
+                                    if parsed_hint.is_some()
+                                        && (has_explicit_time || existing.reset_hint.is_none())
+                                    {
+                                        existing.reset_hint = parsed_hint.clone();
+                                    }
+                                })
+                                .or_insert(ExhaustedModelEntry {
                                     until: new_until,
                                     until_ts: new_until_ts,
                                     reset_hint: parsed_hint.clone(),
-                                },
-                            );
+                                });
                             if !was_limited {
                                 pending_alerts.push((
                                     QuotaAlertLevel::Warn,
@@ -1750,9 +1775,10 @@ impl AccountManager {
                                 ));
                             }
                         } else if m.status == "available" {
-                            if banner_limited_set.contains(&m.model_id) {
-                                // Contradictory evidence in same report: banner explicitly limits this model,
-                                // so keep the restriction and do not emit a bogus recovery alert.
+                            if report_limited_set.contains(&m.model_id) {
+                                // Contradictory evidence in same report: banner or another menu entry
+                                // explicitly limits this model, so keep the restriction and do not emit
+                                // a bogus recovery alert regardless of entry order.
                                 continue;
                             }
                             if acc.exhausted_models.remove(&m.model_id).is_some() {
@@ -2768,6 +2794,124 @@ mod tests {
         assert_eq!(
             snap_b.exhausted_model_details[0].reset_hint.as_deref(),
             Some("约 3 小时后重置")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_report_duplicate_model_entries_preserve_limit_regardless_of_order() {
+        let dir = std::env::temp_dir().join(format!("gb_acc_dup_model_{}", Uuid::new_v4().simple()));
+        let path = dir.join("accounts.json");
+        let mgr = AccountManager::load_or_init(Some(path.clone()), &[0, 1], None, true, 600);
+
+        // Order 1: [limited, available] on u0 (fresh account)
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Gemini 4 Carbon".into()),
+                logged_in: true,
+                models: vec![
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-carbon".into(),
+                        label: "Pro".into(),
+                        status: "limited".into(),
+                        note: Some("You've reached your limit. Limit resets in 2 hours.".into()),
+                    },
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-carbon".into(),
+                        label: "Gemini 4 Carbon".into(),
+                        status: "available".into(),
+                        note: None,
+                    },
+                ],
+                banners: vec![],
+                reset_hint: None,
+                checked_at: now_unix_ts(),
+            },
+        );
+
+        // Order 2: [available, limited] on u1
+        mgr.update_quota_report(
+            "u1",
+            AccountQuotaReport {
+                account_id: "u1".into(),
+                authuser: 1,
+                email: Some("b@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Gemini 4 Carbon".into()),
+                logged_in: true,
+                models: vec![
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-carbon".into(),
+                        label: "Gemini 4 Carbon".into(),
+                        status: "available".into(),
+                        note: None,
+                    },
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-carbon".into(),
+                        label: "Pro".into(),
+                        status: "limited".into(),
+                        note: Some("You've reached your limit. Limit resets in 2 hours.".into()),
+                    },
+                ],
+                banners: vec![],
+                reset_hint: None,
+                checked_at: now_unix_ts(),
+            },
+        );
+
+        let snaps = mgr.list_snapshots();
+        for id in ["u0", "u1"] {
+            let s = snaps.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(s.status, AccountStatus::Cooldown, "{id} should stay in cooldown");
+            assert_eq!(s.exhausted_models, vec!["gemini-4-carbon".to_string()]);
+        }
+        assert!(
+            mgr.list_alerts().iter().all(|a| a.kind != QuotaAlertKind::Recovered),
+            "same-report [limited, available] must never emit bogus Recovered alert"
+        );
+
+        // Pre-existing exhausted u0 probed again with [limited, available] must stay limited with 0 Recovered alerts
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Gemini 4 Carbon".into()),
+                logged_in: true,
+                models: vec![
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-carbon".into(),
+                        label: "Pro".into(),
+                        status: "limited".into(),
+                        note: None,
+                    },
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-carbon".into(),
+                        label: "Gemini 4 Carbon".into(),
+                        status: "available".into(),
+                        note: None,
+                    },
+                ],
+                banners: vec![],
+                reset_hint: None,
+                checked_at: now_unix_ts(),
+            },
+        );
+        let u0_after = mgr.list_snapshots().into_iter().find(|a| a.id == "u0").unwrap();
+        assert_eq!(u0_after.status, AccountStatus::Cooldown);
+        assert_eq!(u0_after.exhausted_models, vec!["gemini-4-carbon".to_string()]);
+        assert!(u0_after.exhausted_model_details[0].remaining_secs > 7000);
+        assert!(
+            mgr.list_alerts().iter().all(|a| a.kind != QuotaAlertKind::Recovered),
+            "re-probing pre-existing limited u0 with [limited, available] must not emit Recovered alert"
         );
 
         let _ = fs::remove_dir_all(&dir);

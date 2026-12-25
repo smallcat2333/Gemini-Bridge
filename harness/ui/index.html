@@ -913,10 +913,13 @@
     gap: 14px;
     margin-bottom: 14px;
   }
+  .acc-control-grid > .panel {
+    min-width: 0;
+  }
   .model-route-grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
     margin-top: 10px;
     padding-top: 10px;
     border-top: 1px solid var(--border);
@@ -925,18 +928,32 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 6px 9px;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow: hidden;
+    padding: 6px 10px;
     border-radius: 7px;
     background: rgba(0, 0, 0, 0.22);
     border: 1px solid var(--border);
     font-size: 12px;
   }
   .model-route-row .mono {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
-  @media (max-width: 1260px) {
-    .model-route-grid { grid-template-columns: 1fr; }
+  .model-route-row select {
+    flex: 0 1 200px;
+    min-width: 0;
+    width: 185px;
+    max-width: 52%;
+    box-sizing: border-box;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   @media (max-width: 1080px) {
     .acc-control-grid { grid-template-columns: 1fr; }
@@ -3323,6 +3340,34 @@ function formatAlertKindBadge(alert) {
   return '<span class="badge idle">巡检提示</span>';
 }
 
+function buildModelRouteOptionsSig() {
+  return (lastAccountsSnapshot || [])
+    .map(a => `${a.id}\u0000${a.label || a.email || a.id}`)
+    .join('\n');
+}
+
+function buildModelRouteOptionsHtml(selectedAccId) {
+  return [
+    `<option value="">默认 / 按优先级</option>`,
+    ...(lastAccountsSnapshot || []).map(a =>
+      `<option value="${esc(a.id)}" ${selectedAccId === a.id ? 'selected' : ''}>${esc(a.id)} · ${esc(a.label || a.email || a.id)}</option>`
+    ),
+  ].join('');
+}
+
+function reconcileModelRouteSelectOptions(grid) {
+  const sig = buildModelRouteOptionsSig();
+  const validIds = new Set((lastAccountsSnapshot || []).map(a => a.id));
+  grid.querySelectorAll('select[data-route-model]').forEach(sel => {
+    if (sel.dataset.optionsSig === sig) return;
+    const prevVal = (sel.value || '').trim();
+    const nextVal = (prevVal && validIds.has(prevVal)) ? prevVal : '';
+    sel.innerHTML = buildModelRouteOptionsHtml(nextVal);
+    sel.value = nextVal;
+    sel.dataset.optionsSig = sig;
+  });
+}
+
 function renderStrategyPanel() {
   const strat = lastSchedulingStrategy || 'relay';
   const seg = document.getElementById('strategySegmented');
@@ -3359,25 +3404,32 @@ function renderStrategyPanel() {
     }
   }
   const activeEl = document.activeElement;
-  if (modelRoutesDirty || (activeEl && grid.contains(activeEl))) return;
+  const hasRenderedSelects = Boolean(grid.querySelector('select[data-route-model]'));
+  if (hasRenderedSelects && (modelRoutesDirty || (activeEl && grid.contains(activeEl)))) {
+    // Preserve unsaved route edits while keeping dropdown options synchronized with live accounts
+    // (e.g. removing deleted accounts so Save never submits stale account IDs).
+    reconcileModelRouteSelectOptions(grid);
+    return;
+  }
+  const optionsSig = buildModelRouteOptionsSig();
+  const validIds = new Set((lastAccountsSnapshot || []).map(a => a.id));
   grid.innerHTML = baseModels.map(m => {
-    const bound = (lastModelRoutes && lastModelRoutes[m.id]) || '';
+    const rawBound = (lastModelRoutes && lastModelRoutes[m.id]) || '';
+    const bound = (rawBound && (!validIds.size || validIds.has(rawBound))) ? rawBound : '';
     const displayLabel = m.id === 'gemini-web-auto'
       ? 'gemini-web-auto (默认)'
       : (m.id === '*' ? '* (全局通配)' : m.id);
-    const opts = [
-      `<option value="">默认 / 按优先级</option>`,
-      ...(lastAccountsSnapshot || []).map(a =>
-        `<option value="${esc(a.id)}" ${bound === a.id ? 'selected' : ''}>${esc(a.id)} · ${esc(a.label || a.email || a.id)}</option>`
-      ),
-    ].join('');
+    const opts = buildModelRouteOptionsHtml(bound);
     return `
       <div class="model-route-row">
-        <span class="mono">${esc(displayLabel)}</span>
-        <select data-route-model="${esc(m.id)}" style="font-size:12px;max-width:190px;" onchange="markModelRoutesDirty()">${opts}</select>
+        <span class="mono" title="${esc(displayLabel)}">${esc(displayLabel)}</span>
+        <select data-route-model="${esc(m.id)}" style="font-size:12px;" onchange="markModelRoutesDirty()">${opts}</select>
       </div>
     `;
   }).join('');
+  grid.querySelectorAll('select[data-route-model]').forEach(sel => {
+    sel.dataset.optionsSig = optionsSig;
+  });
 }
 
 function renderQuotaPatrolPanel(patrol) {
@@ -3510,15 +3562,21 @@ async function setSchedulingStrategy(strategy) {
 
 async function saveModelRoutes() {
   const grid = document.getElementById('modelRouteGrid');
-  // Preserve any existing routes (e.g. default `gemini-web-auto`, wildcard `*`, or API-configured keys)
-  // that may not be currently rendered, only updating or clearing visible route controls.
-  const routes = { ...(lastModelRoutes || {}) };
+  const validAccountIds = new Set((lastAccountsSnapshot || []).map(a => a.id));
+  // Preserve any existing valid routes (e.g. default `gemini-web-auto`, wildcard `*`, or API-configured keys)
+  // that may not be currently rendered, only updating or clearing visible route controls and filtering deleted accounts.
+  const routes = {};
+  for (const [k, v] of Object.entries(lastModelRoutes || {})) {
+    if (v && (!validAccountIds.size || validAccountIds.has(v))) {
+      routes[k] = v;
+    }
+  }
   if (grid) {
     grid.querySelectorAll('select[data-route-model]').forEach(sel => {
       const modelId = sel.dataset.routeModel;
       const accId = (sel.value || '').trim();
       if (!modelId) return;
-      if (accId) routes[modelId] = accId;
+      if (accId && (!validAccountIds.size || validAccountIds.has(accId))) routes[modelId] = accId;
       else delete routes[modelId];
     });
   }
@@ -3799,7 +3857,7 @@ async function deleteAccount(id) {
     const r = await gwFetch('DELETE', '/api/accounts/' + encodeURIComponent(id));
     if (r.ok) {
       showToast(`已移除账号 ${id}`, 'ok');
-      refreshAccounts();
+      await refreshAccounts();
       refreshStatus();
     } else {
       showToast('删除失败: ' + r.body, 'err');
