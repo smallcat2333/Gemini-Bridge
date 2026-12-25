@@ -762,6 +762,110 @@
   .toast.warn { border-color: rgba(237, 193, 109, 0.55); color: #fde68a; }
   .toast.err { border-color: rgba(255, 154, 148, 0.55); color: #fecaca; }
 
+  .pill.state-auth-ok {
+    border-color: rgba(113, 215, 160, 0.48) !important;
+    color: #bbf7d0;
+  }
+  .pill.state-auth-warn {
+    background: rgba(112, 34, 34, 0.48) !important;
+    border-color: rgba(255, 154, 148, 0.62) !important;
+    color: #fecaca;
+  }
+  .api-key-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .client-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1080px) {
+    .client-grid { grid-template-columns: 1fr; }
+  }
+  .client-card {
+    margin-bottom: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .client-kv {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid var(--border);
+  }
+  .client-kv-label {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .seg-tabs {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid var(--border);
+  }
+  .seg-btn {
+    background: transparent !important;
+    border: 1px solid transparent !important;
+    color: var(--muted) !important;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    border-radius: 6px;
+  }
+  .seg-btn.active {
+    background: color-mix(in srgb, var(--accent) 22%, rgb(23 25 30 / .55)) !important;
+    border-color: color-mix(in srgb, var(--accent) 52%, transparent) !important;
+    color: #eef6ff !important;
+  }
+  .model-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(155, 199, 245, 0.12);
+    border: 1px solid rgba(155, 199, 245, 0.34);
+    color: #dbeafe;
+  }
+  .model-chip:hover {
+    background: rgba(155, 199, 245, 0.22);
+    border-color: rgba(155, 199, 245, 0.58);
+  }
+  .trace-filter-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-bottom: 10px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border);
+  }
+  .trace-replay-box {
+    margin-top: 10px;
+    padding: 11px 13px;
+    border-radius: 9px;
+    background: rgba(14, 24, 38, 0.48);
+    border: 1px solid rgba(155, 199, 245, 0.38);
+  }
+  tr.row-selected td {
+    background: rgba(155, 199, 245, 0.12) !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -780,7 +884,11 @@
   <button class="nav-btn active" onclick="switchTab('overview', this)">
     <span>状态总览 & 自检</span>
   </button>
-  <button class="nav-btn" onclick="switchTab('playground', this)">
+  <button class="nav-btn" id="navClientsBtn" data-testid="nav-clients-btn" onclick="switchTab('clients', this)">
+    <span>客户端接入</span>
+    <span class="nav-count" id="navClientCount">0/2</span>
+  </button>
+  <button class="nav-btn" id="navPlaygroundBtn" onclick="switchTab('playground', this)">
     <span>协议调试 Playground</span>
   </button>
   <button class="nav-btn" onclick="switchTab('cli', this)">
@@ -805,6 +913,7 @@
   <header id="topHeader" data-gw-state="starting">
     <div class="pills">
       <span class="pill state-busy" id="gwPill"><span class="dot warn" id="gwDot"></span><span id="gwText">检测网关中...</span></span>
+      <span class="pill" id="authPill" data-testid="auth-pill" style="cursor:pointer;" onclick="focusApiKeyInput()" title="网关 API Key 鉴权状态（点击聚焦输入框）">鉴权: 未启用</span>
       <span class="pill" id="accPill" style="cursor:pointer;" onclick="switchTab('accounts', document.getElementById('navAccountsBtn'))" title="当前活跃 Google 账号（点击管理多账号与限额）">账号: -</span>
       <span class="pill" id="magpiePill" title="Flow Coding Magpie HUD 用量账本同步状态">HUD: -</span>
       <span class="pill" id="piPill" style="cursor:pointer;" onclick="installPiProvider()" title="点击一键将 gemini-bridge 注册进 ~/.pi/agent/models.json（供 Flow Coding Pi 后端调用并回传真实模型与强度）">Pi: -</span>
@@ -820,6 +929,11 @@
       <input id="cdpPort" type="number" value="9222" style="width:70px;" onchange="markGatewayDirty()" />
       <label class="muted" style="font-size:12px;">并发</label>
       <input id="maxConc" type="number" value="2" style="width:54px;" onchange="markGatewayDirty()" />
+      <span class="api-key-wrap" title="网关 API Key（可选）：配置后启动网关自动附加 --api-key，且所有控制台请求与客户端接入模板自动透传该密钥">
+        <label class="muted" style="font-size:12px;" for="gwApiKey">Key</label>
+        <input id="gwApiKey" data-testid="gw-api-key-input" type="password" autocomplete="off" placeholder="API Key (可选)" style="width:128px;" oninput="onApiKeyInput()" />
+        <button class="secondary" id="toggleApiKeyBtn" data-testid="toggle-api-key-btn" type="button" style="padding:5px 8px;font-size:11.5px;" onclick="toggleApiKeyVisibility()" title="切换显示或隐藏 API Key">显示</button>
+      </span>
       <select id="gwMode" onchange="markGatewayDirty()">
         <option value="chat" selected>Chat 模式</option>
         <option value="task">Task 模式</option>
@@ -849,6 +963,7 @@
       <button class="danger" id="stopGwBtn" onclick="stopGateway()" disabled>停止</button>
       <button class="secondary" id="openBrowserBtn" onclick="openBrowserWindow()" title="打开或前置独立 Profile 的 Chrome 调试窗口">打开浏览器</button>
       <button class="secondary" id="installPiBtn" onclick="installPiProvider()" title="一键合并写入 ~/.pi/agent/models.json，不覆盖默认 Provider，支持回传真实模型与思考强度">接入 Pi</button>
+      <button class="secondary" id="trayToggleBtn" data-testid="tray-toggle-btn" onclick="toggleMinimizeToTray()" title="开启后关闭窗口会隐藏至系统托盘继续保活网关；可在托盘右键菜单彻底退出">关闭进托盘: 开</button>
       <button class="secondary" id="glassBtn" onclick="toggleGlass()">磨砂: 开</button>
       <button class="secondary" onclick="refreshAll()">刷新</button>
     </div>
@@ -895,6 +1010,168 @@
           <tbody id="suiteBody"></tbody>
         </table>
         <pre id="suiteLog">启动网关后，点击「一键运行全部测试」或单条「运行」查看结果...</pre>
+      </div>
+    </section>
+
+    <!-- TAB 1.5: Unified Client Integration Hub -->
+    <section id="tab-clients" class="tab" data-testid="tab-clients">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">统一客户端接入中心</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">自动联动当前端口与顶栏 API Key，一站式配置 Pi Agent、Claude Code、Cursor 与通用 OpenAI / Anthropic SDK</div>
+          </div>
+          <div class="row">
+            <span class="badge idle" id="clientPingBadge">待检测</span>
+            <button class="ok" id="clientPingBtn" data-testid="client-ping-btn" onclick="pingGatewayModels()">连通性测试</button>
+            <button class="secondary" onclick="refreshClientConfigs()">刷新本机状态</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
+          <div class="client-kv">
+            <div style="min-width:0;">
+              <div class="client-kv-label">OpenAI Base URL</div>
+              <div class="mono" id="clientOpenAiUrl" style="word-break:break-all;">http://127.0.0.1:14328/v1</div>
+            </div>
+            <button class="secondary" style="padding:4px 9px;font-size:11.5px;flex-shrink:0;" onclick="copyClientValue('openai_url')">复制</button>
+          </div>
+          <div class="client-kv">
+            <div style="min-width:0;">
+              <div class="client-kv-label">Anthropic Base URL</div>
+              <div class="mono" id="clientAnthropicUrl" style="word-break:break-all;">http://127.0.0.1:14328</div>
+            </div>
+            <button class="secondary" style="padding:4px 9px;font-size:11.5px;flex-shrink:0;" onclick="copyClientValue('anthropic_url')">复制</button>
+          </div>
+          <div class="client-kv">
+            <div style="min-width:0;">
+              <div class="client-kv-label">当前 API Key（配置自动同步）</div>
+              <div class="mono" id="clientApiKeyPreview" style="word-break:break-all;">gemini-bridge-local (默认占位)</div>
+            </div>
+            <button class="secondary" style="padding:4px 9px;font-size:11.5px;flex-shrink:0;" onclick="copyClientValue('api_key')">复制</button>
+          </div>
+        </div>
+        <div id="clientPingDetail" class="muted" style="font-size:12px;margin-top:8px;"></div>
+      </div>
+
+      <div class="client-grid">
+        <!-- Card 1: Pi Agent -->
+        <div class="panel client-card" data-testid="client-card-pi">
+          <div class="panel-head" style="margin-bottom:0;">
+            <div>
+              <h3 class="panel-title">Pi Agent（一键无损接入）</h3>
+              <div class="muted" style="font-size:11.5px;margin-top:2px;">无损写入 <code id="hubPiPath">~/.pi/agent/models.json</code>，支持思考强度映射与会话亲和</div>
+            </div>
+            <span class="badge idle" id="hubPiBadge">未检测</span>
+          </div>
+          <div class="muted" id="hubPiMeta" style="font-size:12px;">等待读取本机 Pi 配置状态...</div>
+          <div class="row">
+            <button class="ok" id="hubPiInstallBtn" data-testid="hub-pi-install-btn" onclick="installPiProvider()">一键写入 / 同步 Pi</button>
+            <button class="secondary" id="copyPiCliBtn" onclick="copyPiCliCommand()">复制 CLI 命令</button>
+            <button class="secondary" id="copyPiJsonBtn" onclick="copyTextById('piConfigPreview', '已复制 Pi Provider JSON')">复制 JSON</button>
+          </div>
+          <pre id="piConfigPreview" style="max-height:190px;margin-top:2px;"></pre>
+        </div>
+
+        <!-- Card 2: Claude Code -->
+        <div class="panel client-card" data-testid="client-card-claude">
+          <div class="panel-head" style="margin-bottom:0;">
+            <div>
+              <h3 class="panel-title">Claude Code（一键写入 / 环境变量）</h3>
+              <div class="muted" style="font-size:11.5px;margin-top:2px;">无损合并 <code id="hubClaudePath">~/.claude/settings.json</code> 的 <code>env</code> 字段，不覆盖其他设置</div>
+            </div>
+            <span class="badge idle" id="hubClaudeBadge">未检测</span>
+          </div>
+          <div class="muted" id="hubClaudeMeta" style="font-size:12px;">等待读取本机 Claude Code 配置...</div>
+          <div class="row" style="justify-content:space-between;">
+            <div class="row">
+              <select id="claudeModelSelect" onchange="renderClientSnippets()">
+                <option value="gemini-4-neon" selected>gemini-4-neon</option>
+                <option value="gemini-4-carbon">gemini-4-carbon</option>
+                <option value="gemini-4-helium">gemini-4-helium</option>
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                <option value="gemini-web-auto">gemini-web-auto</option>
+              </select>
+              <button class="ok" id="hubClaudeInstallBtn" data-testid="hub-claude-install-btn" onclick="installClaudeCodeConfig()">一键写入 settings.json</button>
+            </div>
+            <button class="secondary" id="copyClaudeBtn" data-testid="copy-claude-btn" onclick="copyTextById('claudeSnippet', '已复制 Claude Code 配置')">复制</button>
+          </div>
+          <div class="seg-tabs" id="claudeFormatTabs">
+            <button class="seg-btn active" type="button" onclick="setClaudeFormat('powershell', this)">PowerShell</button>
+            <button class="seg-btn" type="button" onclick="setClaudeFormat('bash', this)">Bash</button>
+            <button class="seg-btn" type="button" onclick="setClaudeFormat('json', this)">settings.json</button>
+          </div>
+          <pre id="claudeSnippet" style="max-height:170px;margin-top:0;"></pre>
+        </div>
+
+        <!-- Card 3: Cursor -->
+        <div class="panel client-card" data-testid="client-card-cursor">
+          <div class="panel-head" style="margin-bottom:0;">
+            <div>
+              <h3 class="panel-title">Cursor（OpenAI 自定义地址）</h3>
+              <div class="muted" style="font-size:11.5px;margin-top:2px;">Cursor Settings → Models → OpenAI API Key &amp; Override OpenAI Base URL</div>
+            </div>
+            <span class="badge pass">OpenAI 兼容</span>
+          </div>
+          <div class="client-kv">
+            <div style="min-width:0;">
+              <div class="client-kv-label">Override OpenAI Base URL</div>
+              <div class="mono" id="cursorBaseUrl" style="word-break:break-all;">http://127.0.0.1:14328/v1</div>
+            </div>
+            <button class="secondary" style="padding:4px 9px;font-size:11.5px;" onclick="copyClientValue('openai_url')">复制</button>
+          </div>
+          <div class="client-kv">
+            <div style="min-width:0;">
+              <div class="client-kv-label">OpenAI API Key</div>
+              <div class="mono" id="cursorApiKey" style="word-break:break-all;">gemini-bridge-local</div>
+            </div>
+            <button class="secondary" style="padding:4px 9px;font-size:11.5px;" onclick="copyClientValue('api_key')">复制</button>
+          </div>
+          <div>
+            <div class="client-kv-label" style="margin-bottom:6px;">推荐自定义模型名（点击胶囊直接复制）</div>
+            <div class="row" id="cursorModelPills">
+              <span class="model-chip" onclick="copyLiteral('gemini-4-neon', '已复制模型名 gemini-4-neon')">gemini-4-neon</span>
+              <span class="model-chip" onclick="copyLiteral('gemini-4-carbon', '已复制模型名 gemini-4-carbon')">gemini-4-carbon</span>
+              <span class="model-chip" onclick="copyLiteral('gemini-4-helium', '已复制模型名 gemini-4-helium')">gemini-4-helium</span>
+              <span class="model-chip" onclick="copyLiteral('gemini-4-hydrogen', '已复制模型名 gemini-4-hydrogen')">gemini-4-hydrogen</span>
+              <span class="model-chip" onclick="copyLiteral('gemini-web-auto', '已复制模型名 gemini-web-auto')">gemini-web-auto</span>
+            </div>
+          </div>
+          <div class="muted" style="font-size:12px;line-height:1.6;">
+            1. 在 Cursor 设置开启 <strong>Override OpenAI Base URL</strong> 并填入上方地址；<br/>
+            2. 填入上方 API Key（开启网关 <code>--api-key</code> 时须与顶栏保持一致）；<br/>
+            3. 在 Models 列表点击 <strong>Add Model</strong> 添加上述模型名即可对话。
+          </div>
+          <div class="row">
+            <button class="secondary" id="copyCursorGuideBtn" data-testid="copy-cursor-guide-btn" onclick="copyCursorGuide()">复制完整接入说明</button>
+          </div>
+        </div>
+
+        <!-- Card 4: Generic OpenAI & Anthropic SDK / cURL -->
+        <div class="panel client-card" data-testid="client-card-sdk">
+          <div class="panel-head" style="margin-bottom:0;">
+            <div>
+              <h3 class="panel-title">通用 OpenAI &amp; Anthropic SDK / cURL</h3>
+              <div class="muted" style="font-size:11.5px;margin-top:2px;">复制即可接入任意 Python / TypeScript 服务或终端脚本</div>
+            </div>
+            <div class="row">
+              <select id="sdkModelSelect" onchange="renderClientSnippets()">
+                <option value="gemini-4-neon" selected>gemini-4-neon</option>
+                <option value="gemini-4-carbon">gemini-4-carbon</option>
+                <option value="gemini-4-helium">gemini-4-helium</option>
+                <option value="gemini-web-auto">gemini-web-auto</option>
+              </select>
+              <button class="secondary" id="copySdkBtn" data-testid="copy-sdk-btn" onclick="copyTextById('sdkSnippet', '已复制 SDK 示例代码')">复制代码</button>
+            </div>
+          </div>
+          <div class="seg-tabs" id="sdkFormatTabs">
+            <button class="seg-btn active" type="button" onclick="setSdkFormat('openai_py', this)">OpenAI Python</button>
+            <button class="seg-btn" type="button" onclick="setSdkFormat('openai_js', this)">OpenAI Node</button>
+            <button class="seg-btn" type="button" onclick="setSdkFormat('anthropic_py', this)">Anthropic Python</button>
+            <button class="seg-btn" type="button" onclick="setSdkFormat('curl_openai', this)">cURL OpenAI</button>
+            <button class="seg-btn" type="button" onclick="setSdkFormat('curl_anthropic', this)">cURL Anthropic</button>
+          </div>
+          <pre id="sdkSnippet" style="max-height:220px;margin-top:0;"></pre>
+        </div>
       </div>
     </section>
 
@@ -1088,29 +1365,48 @@
     <section id="tab-logs" class="tab">
       <div class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">网关请求流水（最近 80 条 · 含 8KB 完整输入输出）</h2>
+          <h2 class="panel-title">网关请求流水（最近 80 条 · 筛选与一键重放）</h2>
           <div class="row">
             <button class="secondary" onclick="refreshTraces()">刷新</button>
             <button class="danger" onclick="clearTraces()">清空流水</button>
           </div>
         </div>
+        <div class="trace-filter-bar" data-testid="trace-filter-bar">
+          <select id="traceFilterProto" data-testid="trace-filter-proto" onchange="renderTracesTable()">
+            <option value="all">全部协议</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+          </select>
+          <select id="traceFilterStatus" data-testid="trace-filter-status" onchange="renderTracesTable()">
+            <option value="all">全部状态</option>
+            <option value="ok">仅成功 (ok)</option>
+            <option value="error">仅失败 (error)</option>
+          </select>
+          <select id="traceFilterModel" data-testid="trace-filter-model" onchange="renderTracesTable()">
+            <option value="all">全部模型</option>
+          </select>
+          <input id="traceFilterQuery" data-testid="trace-filter-query" type="search" style="flex:1;min-width:190px;" placeholder="搜索输入 / 输出 / 模型 / 账号 / Session / 错误..." oninput="renderTracesTable()" />
+          <button class="secondary" id="traceFilterResetBtn" data-testid="trace-filter-reset" style="padding:5px 10px;font-size:12px;" onclick="resetTraceFilters()">重置筛选</button>
+          <span class="badge idle" id="traceFilterStats" data-testid="trace-filter-stats">显示 0 / 0 条</span>
+        </div>
         <table>
           <thead>
             <tr>
-              <th style="width:82px;">时间</th>
-              <th style="width:92px;">协议</th>
-              <th style="width:130px;">模型</th>
-              <th style="width:110px;">账号</th>
-              <th style="width:110px;">Session</th>
-              <th style="width:74px;">模式</th>
-              <th style="width:56px;">Tools</th>
-              <th style="width:80px;">耗时</th>
-              <th style="width:68px;">状态</th>
+              <th style="width:78px;">时间</th>
+              <th style="width:90px;">协议</th>
+              <th style="width:125px;">模型</th>
+              <th style="width:100px;">账号</th>
+              <th style="width:96px;">Session</th>
+              <th style="width:68px;">模式</th>
+              <th style="width:52px;">Tools</th>
+              <th style="width:78px;">耗时</th>
+              <th style="width:64px;">状态</th>
               <th>输入摘要</th>
+              <th style="width:118px;">操作</th>
             </tr>
           </thead>
           <tbody id="tracesBody">
-            <tr><td colspan="10" class="muted">暂无请求记录</td></tr>
+            <tr><td colspan="11" class="muted">暂无请求记录</td></tr>
           </tbody>
         </table>
         <div class="row" style="margin-top:10px;justify-content:space-between;">
@@ -1119,9 +1415,20 @@
             <button class="secondary" id="trViewOut" onclick="setTraceView('out')" style="padding:4px 10px;font-size:12px;">完整输出</button>
             <button class="secondary" id="trViewIn" onclick="setTraceView('in')" style="padding:4px 10px;font-size:12px;">完整输入</button>
           </div>
-          <button class="secondary" onclick="copyTraceDetail()" style="padding:4px 10px;font-size:12px;">复制当前详情</button>
+          <div class="row">
+            <button class="ok" id="traceReplayBtn" data-testid="trace-replay-btn" onclick="replaySelectedTrace()" style="padding:4px 10px;font-size:12px;" disabled>重放当前请求</button>
+            <button class="secondary" id="traceToPgBtn" data-testid="trace-to-pg-btn" onclick="loadSelectedTraceToPlayground()" style="padding:4px 10px;font-size:12px;" disabled>带入 Playground</button>
+            <button class="secondary" onclick="copyTraceDetail()" style="padding:4px 10px;font-size:12px;">复制当前详情</button>
+          </div>
         </div>
         <pre id="traceDetail" style="max-height:340px;">点击任意请求行查看完整输入、输出与元数据...</pre>
+        <div id="traceReplayResultBox" class="trace-replay-box" data-testid="trace-replay-result" style="display:none;">
+          <div class="panel-head" style="margin-bottom:6px;">
+            <strong id="traceReplayResultTitle">重放结果</strong>
+            <button class="secondary" style="padding:3px 8px;font-size:11.5px;" onclick="document.getElementById('traceReplayResultBox').style.display='none'">关闭</button>
+          </div>
+          <pre id="traceReplayResultBody" style="max-height:220px;margin-top:0;"></pre>
+        </div>
       </div>
 
       <div class="panel">
@@ -1139,14 +1446,17 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const PERSIST_FIELDS = ['gwPort', 'cdpPort', 'maxConc', 'gwMode', 'gwThinking', 'suiteModel', 'pgProto', 'pgModel'];
+const PERSIST_FIELDS = ['gwPort', 'cdpPort', 'maxConc', 'gwApiKey', 'gwMode', 'gwThinking', 'suiteModel', 'pgProto', 'pgModel', 'claudeModelSelect', 'sdkModelSelect'];
 function initPersistedSettings() {
   for (const id of PERSIST_FIELDS) {
     const saved = localStorage.getItem('gb_cfg_' + id);
     const el = document.getElementById(id);
     if (saved !== null && el) el.value = saved;
     if (el) {
-      const save = () => localStorage.setItem('gb_cfg_' + id, el.value);
+      const save = () => {
+        localStorage.setItem('gb_cfg_' + id, el.value);
+        if (id === 'gwPort' || id === 'gwApiKey') renderClientSnippets();
+      };
       el.addEventListener('change', save);
       el.addEventListener('input', save);
     }
@@ -1157,8 +1467,89 @@ function gatewayPort() {
   return Number(document.getElementById('gwPort').value || 14328);
 }
 let detectedBinaryPath = 'gemini-bridge.exe';
+let gwAuthRequired = false;
+let gwAuthError = false;
+let lastAuthToastAt = 0;
+
 function apiKey() {
-  return null;
+  const el = document.getElementById('gwApiKey');
+  const val = (el ? el.value : '').trim();
+  return val.length ? val : null;
+}
+
+function focusApiKeyInput() {
+  const el = document.getElementById('gwApiKey');
+  if (el) {
+    el.focus();
+    el.select();
+  }
+}
+
+function toggleApiKeyVisibility() {
+  const el = document.getElementById('gwApiKey');
+  const btn = document.getElementById('toggleApiKeyBtn');
+  if (!el || !btn) return;
+  const reveal = el.type === 'password';
+  el.type = reveal ? 'text' : 'password';
+  btn.textContent = reveal ? '隐藏' : '显示';
+}
+
+function renderAuthPill(authRequired = gwAuthRequired, authFailed = gwAuthError) {
+  const pill = document.getElementById('authPill');
+  if (!pill) return;
+  const hasKey = Boolean(apiKey());
+  if (authFailed) {
+    pill.className = 'pill state-auth-warn';
+    pill.textContent = '鉴权: 密钥错误(401)';
+    pill.title = '网关返回 401 未授权，请检查顶栏 Key 输入框是否与网关 --api-key 一致';
+  } else if (authRequired && !hasKey) {
+    pill.className = 'pill state-auth-warn';
+    pill.textContent = '鉴权: 缺少密钥';
+    pill.title = '网关已启用 API Key 鉴权，但控制台尚未填写 Key，请点击输入';
+  } else if (authRequired && hasKey) {
+    pill.className = 'pill state-auth-ok';
+    pill.textContent = '鉴权: 已启用';
+    pill.title = '网关已启用 API Key 鉴权，控制台已配置并自动透传密钥';
+  } else if (hasKey) {
+    pill.className = 'pill state-auth-ok';
+    pill.textContent = '鉴权: 已预设 Key';
+    pill.title = '已预设 API Key，启动托管网关时将自动附加 --api-key';
+  } else {
+    pill.className = 'pill';
+    pill.textContent = '鉴权: 未启用';
+    pill.title = '当前未启用 API Key 鉴权；可在顶栏 Key 输入框按需设置';
+  }
+}
+
+function onApiKeyInput() {
+  gwAuthError = false;
+  renderAuthPill(gwAuthRequired, false);
+  renderClientSnippets();
+  if (gwRuntimeState.online && gwRuntimeState.managed) {
+    markGatewayDirty();
+  }
+}
+
+function handleUnauthorizedIfNeeded(status, bodyStr) {
+  if (status === 401) {
+    gwAuthError = true;
+    renderAuthPill(true, true);
+    const now = Date.now();
+    if (now - lastAuthToastAt > 3500) {
+      lastAuthToastAt = now;
+      let detail = '';
+      try {
+        const parsed = JSON.parse(bodyStr || '{}');
+        detail = parsed?.error?.message || '';
+      } catch (_) {}
+      showToast(
+        `网关鉴权失败 (401${detail ? ': ' + detail : ''})，请在顶栏 Key 输入框填写匹配的 API Key`,
+        'err'
+      );
+    }
+    return true;
+  }
+  return false;
 }
 
 function checkLoginRequiredHint(bodyStr) {
@@ -1178,15 +1569,27 @@ async function gwFetch(method, path, bodyObj = null, sessionId = null) {
       session_id: sessionId,
     }
   });
-  if (!res.ok) checkLoginRequiredHint(res.body);
+  if (!res.ok) {
+    if (!handleUnauthorizedIfNeeded(res.status, res.body)) {
+      checkLoginRequiredHint(res.body);
+    }
+  } else if (path !== '/api/status' && path !== '/health' && gwAuthError) {
+    gwAuthError = false;
+    renderAuthPill(gwAuthRequired, false);
+  }
   return res;
 }
 
 function switchTab(id, btn) {
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
-  document.getElementById('tab-' + id).classList.add('active');
+  const target = document.getElementById('tab-' + id);
+  if (target) target.classList.add('active');
   if (btn) btn.classList.add('active');
+  if (id === 'clients') {
+    renderClientSnippets();
+    refreshClientConfigs();
+  }
   if (id === 'accounts') refreshAccounts();
   if (id === 'sessions') refreshSessions();
   if (id === 'logs') refreshTraces();
@@ -1424,26 +1827,29 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, cd
     if (restartBtn) restartBtn.style.display = gwConfigDirty ? 'inline-block' : 'none';
     stopBtn.textContent = '停止';
     kpiGrid.classList.remove('is-offline');
+    invoke('set_tray_gateway_state', { running: true }).catch(() => {});
     return;
   }
 
   // offline
-  gwRuntimeState = { online: false, managed: false, headless: null };
+  const isManagedHere = Boolean(managed);
+  gwRuntimeState = { online: false, managed: isManagedHere, headless: null };
   gwConfigDirty = false;
-  gwPill.className = 'pill state-offline';
-  gwDot.className = 'dot err';
-  gwText.textContent = '网关已停止';
-  procPill.className = 'pill mono proc-stopped';
-  procPill.textContent = '未运行';
+  gwPill.className = isManagedHere ? 'pill state-busy' : 'pill state-offline';
+  gwDot.className = isManagedHere ? 'dot warn' : 'dot err';
+  gwText.textContent = isManagedHere ? `托管进程存活中 · :${gatewayPort()}` : '网关已停止';
+  procPill.className = isManagedHere ? 'pill mono proc-external' : 'pill mono proc-stopped';
+  procPill.textContent = isManagedHere ? `托管未就绪 · PID ${pid ?? '?'}` : '未运行';
   renderHeadlessPill(isHeadlessSelected(), false);
   renderPermPill(document.getElementById('gwPermMode')?.value || 'bypass', 0, 0, 0, false);
-  startBtn.disabled = false;
-  startBtn.textContent = '启动网关';
+  startBtn.disabled = isManagedHere;
+  startBtn.textContent = isManagedHere ? '进程存活中' : '启动网关';
   if (restartBtn) restartBtn.style.display = 'none';
-  stopBtn.disabled = !managed;
-  stopBtn.title = managed ? '强制终止托管进程' : '网关未运行';
+  stopBtn.disabled = !isManagedHere;
+  stopBtn.title = isManagedHere ? '强制终止当前端口上的托管网关进程' : '网关未运行';
   stopBtn.textContent = '停止';
   kpiGrid.classList.add('is-offline');
+  invoke('set_tray_gateway_state', { running: isManagedHere }).catch(() => {});
 }
 
 async function launchGatewayInternal(customStatusText = null) {
@@ -1505,7 +1911,7 @@ async function restartGateway(customMsg = null) {
   gwTransition = 'starting';
   applyGatewayUi({ phase: 'stopping', statusText: customMsg || '正在重启网关以应用新配置...' });
   try {
-    await invoke('stop_gateway');
+    await invoke('stop_gateway', { port: gatewayPort() });
     await new Promise(r => setTimeout(r, 380));
     const { res, online, wantHeadless } = await launchGatewayInternal(customMsg || '正在重新拉起网关与 Chrome CDP...');
     gwTransition = null;
@@ -1525,10 +1931,14 @@ async function restartGateway(customMsg = null) {
 
 async function stopGateway() {
   if (gwTransition) return;
+  if (!gwRuntimeState.online && !gwRuntimeState.managed) {
+    showToast('当前端口网关未运行，无需停止', 'warn');
+    return;
+  }
   gwTransition = 'stopping';
   applyGatewayUi({ phase: 'stopping' });
   try {
-    await invoke('stop_gateway');
+    await invoke('stop_gateway', { port: gatewayPort() });
     await new Promise(r => setTimeout(r, 450));
     gwTransition = null;
     await refreshAll();
@@ -1551,6 +1961,7 @@ async function openBrowserWindow() {
       args: {
         gateway_port: gatewayPort(),
         cdp_port: Number(document.getElementById('cdpPort').value || 9222),
+        api_key: apiKey(),
       }
     });
     showToast(msg, 'ok');
@@ -1590,10 +2001,13 @@ async function refreshStatus() {
   if (gwTransition) return;
   let managed = false;
   let pid = null;
+  const selectedPort = gatewayPort();
   try {
     const proc = await invoke('gateway_status');
-    managed = Boolean(proc.running);
-    pid = proc.pid ?? null;
+    const procPort = proc.port ?? null;
+    const matchesSelectedPort = procPort === null || procPort === selectedPort;
+    managed = Boolean(proc.running) && matchesSelectedPort;
+    pid = managed ? (proc.pid ?? null) : null;
   } catch (_) {}
 
   try {
@@ -1669,10 +2083,21 @@ async function refreshStatus() {
       }
       renderMagpieInfo(d.magpie_usage);
     }
+    if (typeof d.auth_required === 'boolean') {
+      gwAuthRequired = d.auth_required;
+      renderAuthPill(gwAuthRequired, gwAuthError);
+    }
     if (d.pi_integration) {
       renderPiIntegrationPill(d.pi_integration);
+      renderClientHubPi(d.pi_integration);
+    }
+    if (d.claude_integration) {
+      renderClientHubClaude(d.claude_integration);
     }
   } catch (e) {
+    gwAuthRequired = false;
+    gwAuthError = false;
+    renderAuthPill(false, false);
     applyGatewayUi({ phase: 'offline', managed, pid });
     document.getElementById('kpiSlots').textContent = '-';
     document.getElementById('kpiQueued').textContent = '-';
@@ -1685,41 +2110,380 @@ async function refreshStatus() {
     const mp = document.getElementById('magpiePill');
     if (mp) mp.textContent = 'HUD: 离线';
     const pp = document.getElementById('piPill');
-    if (pp) pp.textContent = 'Pi: 离线';
+    if (pp && !lastPiStatus?.installed) pp.textContent = 'Pi: 离线';
   }
 }
 
+let lastPiStatus = null;
+let lastClaudeStatus = null;
+let claudeSnippetFormat = 'powershell';
+let sdkSnippetFormat = 'openai_py';
+
+function updateNavClientCount() {
+  const el = document.getElementById('navClientCount');
+  if (!el) return;
+  const count = (lastPiStatus?.installed ? 1 : 0) + (lastClaudeStatus?.installed ? 1 : 0);
+  setBumpText('navClientCount', `${count}/2`);
+}
+
 function renderPiIntegrationPill(pi) {
+  if (!pi) return;
+  lastPiStatus = pi;
   const pp = document.getElementById('piPill');
   const btn = document.getElementById('installPiBtn');
-  if (!pp || !pi) return;
-  if (pi.installed) {
-    pp.textContent = `Pi: 已接入 (${pi.model_count || 5})`;
-    pp.title = `已注册到 ${pi.models_json_path} (${pi.base_url || ''})，点击可同步最新配置`;
-    if (btn) btn.textContent = '同步 Pi';
+  const count = pi.model_count ?? (Array.isArray(pi.model_ids) ? pi.model_ids.length : 5);
+  if (pp) {
+    if (pi.installed) {
+      pp.textContent = `Pi: 已接入 (${count})`;
+      pp.title = `已注册到 ${pi.models_json_path} (${pi.base_url || ''})，点击可同步最新配置`;
+      if (btn) btn.textContent = '同步 Pi';
+    } else {
+      pp.textContent = 'Pi: 点击接入';
+      pp.title = `点击一键写入 ${pi.models_json_path || '~/.pi/agent/models.json'}（不覆盖默认 Provider）`;
+      if (btn) btn.textContent = '接入 Pi';
+    }
+  }
+  updateNavClientCount();
+}
+
+function renderClientHubPi(pi) {
+  if (!pi) return;
+  lastPiStatus = pi;
+  const badge = document.getElementById('hubPiBadge');
+  const pathEl = document.getElementById('hubPiPath');
+  const metaEl = document.getElementById('hubPiMeta');
+  const btn = document.getElementById('hubPiInstallBtn');
+  const count = pi.model_count ?? (Array.isArray(pi.model_ids) ? pi.model_ids.length : 0);
+  if (pathEl && pi.models_json_path) pathEl.textContent = pi.models_json_path;
+  if (badge) {
+    badge.className = 'badge ' + (pi.installed ? 'pass' : 'idle');
+    badge.textContent = pi.installed ? `已接入 · ${count} 模型` : '未配置';
+  }
+  if (metaEl) {
+    metaEl.textContent = pi.installed
+      ? `地址: ${pi.base_url || '-'} · 思考映射: ${pi.reasoning_enabled ? '开' : '关'} · 会话亲和: ${pi.session_affinity_enabled ? '开' : '关'}`
+      : '尚未写入 gemini-bridge Provider，点击下方按钮即可无损合并写入。';
+  }
+  if (btn) btn.textContent = pi.installed ? '同步更新 Pi 配置' : '一键写入 Pi 配置';
+  updateNavClientCount();
+}
+
+function renderClientHubClaude(claude) {
+  if (!claude) return;
+  lastClaudeStatus = claude;
+  const badge = document.getElementById('hubClaudeBadge');
+  const pathEl = document.getElementById('hubClaudePath');
+  const metaEl = document.getElementById('hubClaudeMeta');
+  const btn = document.getElementById('hubClaudeInstallBtn');
+  if (pathEl && claude.settings_json_path) pathEl.textContent = claude.settings_json_path;
+  if (badge) {
+    badge.className = 'badge ' + (claude.installed ? 'pass' : 'idle');
+    badge.textContent = claude.installed ? '已配置' : '未配置';
+  }
+  if (metaEl) {
+    metaEl.textContent = claude.installed
+      ? `地址: ${claude.base_url || '-'} · 模型: ${claude.model || '默认'} · Token: ${claude.has_auth_token ? '已配置' : '未配置'}`
+      : '尚未配置本地 ANTHROPIC_BASE_URL，点击按钮可无损合并写入 ~/.claude/settings.json。';
+  }
+  if (btn) btn.textContent = claude.installed ? '同步写入 settings.json' : '一键写入 settings.json';
+  updateNavClientCount();
+}
+
+function effectiveClientApiKey() {
+  return apiKey() || 'gemini-bridge-local';
+}
+
+function effectiveOpenAiBaseUrl() {
+  return `http://127.0.0.1:${gatewayPort()}/v1`;
+}
+
+function effectiveAnthropicBaseUrl() {
+  return `http://127.0.0.1:${gatewayPort()}`;
+}
+
+function renderClientSnippets() {
+  const oaUrl = effectiveOpenAiBaseUrl();
+  const anthUrl = effectiveAnthropicBaseUrl();
+  const key = effectiveClientApiKey();
+  const hasCustomKey = Boolean(apiKey());
+  const claudeModel = document.getElementById('claudeModelSelect')?.value || 'gemini-4-neon';
+  const sdkModel = document.getElementById('sdkModelSelect')?.value || 'gemini-4-neon';
+
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  setTxt('clientOpenAiUrl', oaUrl);
+  setTxt('clientAnthropicUrl', anthUrl);
+  setTxt('clientApiKeyPreview', hasCustomKey ? `${key.slice(0, 4)}••••${key.length > 6 ? key.slice(-2) : ''} (自定义)` : `${key} (默认占位)`);
+  setTxt('cursorBaseUrl', oaUrl);
+  setTxt('cursorApiKey', hasCustomKey ? `${key.slice(0, 4)}••••${key.length > 6 ? key.slice(-2) : ''} (点击复制原文)` : key);
+
+  const piModelDefs = [
+    ['gemini-4-neon', 'Gemini 4 Neon (Thinking / Pro)'],
+    ['gemini-4-carbon', 'Gemini 4 Carbon (Ultra / Coding)'],
+    ['gemini-4-helium', 'Gemini 4 Helium (Fast)'],
+    ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
+    ['gemini-web-auto', 'Gemini Web Auto (Actual Active Model)'],
+  ];
+  const piPreview = {
+    providers: {
+      'gemini-bridge': {
+        baseUrl: oaUrl,
+        api: 'openai-completions',
+        apiKey: key,
+        compat: {
+          supportsReasoningEffort: true,
+          sendSessionAffinityHeaders: true,
+          sessionAffinityFormat: 'openrouter',
+          supportsStore: false,
+        },
+        models: piModelDefs.map(([id, name]) => ({
+          type: 'chat',
+          id,
+          name,
+          reasoning: true,
+          thinkingLevelMap: {
+            minimal: null,
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+          },
+          input: ['text', 'image'],
+          cost: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+          },
+          contextWindow: 1000000,
+          maxTokens: 65536,
+        })),
+      }
+    }
+  };
+  setTxt('piConfigPreview', JSON.stringify(piPreview, null, 2));
+
+  let claudeText = '';
+  if (claudeSnippetFormat === 'powershell') {
+    claudeText = [
+      `$env:ANTHROPIC_BASE_URL = "${anthUrl}"`,
+      `$env:ANTHROPIC_AUTH_TOKEN = "${key}"`,
+      `$env:ANTHROPIC_MODEL = "${claudeModel}"`,
+      `claude`,
+    ].join('\n');
+  } else if (claudeSnippetFormat === 'bash') {
+    claudeText = [
+      `export ANTHROPIC_BASE_URL="${anthUrl}"`,
+      `export ANTHROPIC_AUTH_TOKEN="${key}"`,
+      `export ANTHROPIC_MODEL="${claudeModel}"`,
+      `claude`,
+    ].join('\n');
   } else {
-    pp.textContent = 'Pi: 点击接入';
-    pp.title = `点击一键写入 ${pi.models_json_path || '~/.pi/agent/models.json'}（不覆盖默认 Provider）`;
-    if (btn) btn.textContent = '接入 Pi';
+    claudeText = JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: anthUrl,
+        ANTHROPIC_AUTH_TOKEN: key,
+        ANTHROPIC_MODEL: claudeModel,
+      }
+    }, null, 2);
+  }
+  setTxt('claudeSnippet', claudeText);
+
+  let sdkText = '';
+  if (sdkSnippetFormat === 'openai_py') {
+    sdkText = [
+      `from openai import OpenAI`,
+      ``,
+      `client = OpenAI(base_url="${oaUrl}", api_key="${key}")`,
+      `resp = client.chat.completions.create(`,
+      `    model="${sdkModel}",`,
+      `    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],`,
+      `)`,
+      `print(resp.choices[0].message.content)`,
+    ].join('\n');
+  } else if (sdkSnippetFormat === 'openai_js') {
+    sdkText = [
+      `import OpenAI from "openai";`,
+      ``,
+      `const client = new OpenAI({`,
+      `  baseURL: "${oaUrl}",`,
+      `  apiKey: "${key}",`,
+      `});`,
+      `const resp = await client.chat.completions.create({`,
+      `  model: "${sdkModel}",`,
+      `  messages: [{ role: "user", content: "你好，介绍一下你自己" }],`,
+      `});`,
+      `console.log(resp.choices[0].message.content);`,
+    ].join('\n');
+  } else if (sdkSnippetFormat === 'anthropic_py') {
+    sdkText = [
+      `import anthropic`,
+      ``,
+      `client = anthropic.Anthropic(base_url="${anthUrl}", api_key="${key}")`,
+      `msg = client.messages.create(`,
+      `    model="${sdkModel}",`,
+      `    max_tokens=1024,`,
+      `    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],`,
+      `)`,
+      `print(msg.content[0].text)`,
+    ].join('\n');
+  } else if (sdkSnippetFormat === 'curl_openai') {
+    sdkText = [
+      `curl ${oaUrl}/chat/completions \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "Authorization: Bearer ${key}" \\`,
+      `  -d '{"model":"${sdkModel}","messages":[{"role":"user","content":"Hello"}]}'`,
+    ].join('\n');
+  } else {
+    sdkText = [
+      `curl ${anthUrl}/v1/messages \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "x-api-key: ${key}" \\`,
+      `  -d '{"model":"${sdkModel}","max_tokens":512,"messages":[{"role":"user","content":"Hello"}]}'`,
+    ].join('\n');
+  }
+  setTxt('sdkSnippet', sdkText);
+}
+
+function setClaudeFormat(fmt, btn) {
+  claudeSnippetFormat = fmt;
+  document.querySelectorAll('#claudeFormatTabs .seg-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderClientSnippets();
+}
+
+function setSdkFormat(fmt, btn) {
+  sdkSnippetFormat = fmt;
+  document.querySelectorAll('#sdkFormatTabs .seg-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderClientSnippets();
+}
+
+function copyLiteral(text, toastMsg = '已复制到剪贴板') {
+  navigator.clipboard.writeText(String(text ?? ''))
+    .then(() => showToast(toastMsg, 'ok'))
+    .catch((e) => showToast('复制失败: ' + e, 'err'));
+}
+
+function copyClientValue(kind) {
+  if (kind === 'openai_url') return copyLiteral(effectiveOpenAiBaseUrl(), '已复制 OpenAI Base URL');
+  if (kind === 'anthropic_url') return copyLiteral(effectiveAnthropicBaseUrl(), '已复制 Anthropic Base URL');
+  if (kind === 'api_key') return copyLiteral(effectiveClientApiKey(), '已复制 API Key');
+}
+
+function copyTextById(id, toastMsg) {
+  const el = document.getElementById(id);
+  copyLiteral(el ? el.textContent : '', toastMsg);
+}
+
+function copyPiCliCommand() {
+  const key = apiKey();
+  const cmd = `gemini-bridge.exe pi-install --port ${gatewayPort()}${key ? ` --api-key "${key}"` : ''}`;
+  copyLiteral(cmd, '已复制 Pi CLI 接入命令');
+}
+
+function copyCursorGuide() {
+  const guide = [
+    `Cursor 接入 Gemini Bridge 配置：`,
+    `1. Override OpenAI Base URL: ${effectiveOpenAiBaseUrl()}`,
+    `2. OpenAI API Key: ${effectiveClientApiKey()}`,
+    `3. 推荐自定义模型: gemini-4-neon / gemini-4-carbon / gemini-4-helium / gemini-web-auto`,
+  ].join('\n');
+  copyLiteral(guide, '已复制 Cursor 接入说明');
+}
+
+async function refreshClientConfigs() {
+  try {
+    const snap = await invoke('inspect_client_configs');
+    if (snap?.pi) {
+      renderPiIntegrationPill(snap.pi);
+      renderClientHubPi(snap.pi);
+    }
+    if (snap?.claude) {
+      renderClientHubClaude(snap.claude);
+    }
+  } catch (_) {}
+  renderClientSnippets();
+}
+
+async function pingGatewayModels() {
+  const badge = document.getElementById('clientPingBadge');
+  const detail = document.getElementById('clientPingDetail');
+  if (badge) { badge.className = 'badge running'; badge.textContent = '检测中...'; }
+  try {
+    const r = await gwFetch('GET', '/v1/models');
+    let d = {};
+    try { d = JSON.parse(r.body || '{}'); } catch (_) {}
+    if (r.ok && Array.isArray(d.data)) {
+      if (badge) { badge.className = 'badge pass'; badge.textContent = `连通正常 · ${r.duration_ms}ms`; }
+      if (detail) detail.textContent = `✓ GET /v1/models 返回 ${d.data.length} 个可用模型 (${d.data.map(m => m.id).join(', ')})`;
+      showToast(`网关连通性验证通过 (${r.duration_ms}ms · ${d.data.length} 个模型)`, 'ok');
+    } else if (r.status === 401) {
+      if (badge) { badge.className = 'badge fail'; badge.textContent = '401 鉴权失败'; }
+      if (detail) detail.textContent = `✗ 网关拒绝访问 (401)：${d?.error?.message || r.body}。请核对顶栏 Key 与网关 --api-key 是否一致。`;
+    } else {
+      if (badge) { badge.className = 'badge fail'; badge.textContent = `HTTP ${r.status}`; }
+      if (detail) detail.textContent = `✗ 网关返回异常 (${r.status})：${r.body}`;
+    }
+  } catch (e) {
+    if (badge) { badge.className = 'badge fail'; badge.textContent = '未连通'; }
+    if (detail) detail.textContent = `✗ 无法连接本地网关 (${effectiveOpenAiBaseUrl()})：${e}`;
+    showToast('无法连接网关，请先点击「启动网关」', 'warn');
   }
 }
 
 async function installPiProvider() {
-  if (!gwRuntimeState.online) {
-    showToast('请先启动网关后再点击「接入 Pi」，或直接运行 gemini-bridge.exe pi-install', 'warn');
-    return;
-  }
   try {
-    const r = await gwFetch('POST', '/api/pi/install', { port: gatewayPort() });
-    const d = JSON.parse(r.body);
-    if (r.ok && d.ok) {
-      renderPiIntegrationPill(d.pi);
-      showToast(`已写入 Pi 配置: ${d.pi.models_json_path} (${d.pi.model_count} 个模型)`, 'ok');
-    } else {
-      showToast('写入 Pi 配置失败: ' + (d.error || r.body), 'err');
+    if (gwRuntimeState.online) {
+      const r = await gwFetch('POST', '/api/pi/install', { port: gatewayPort() });
+      let d = {};
+      try { d = JSON.parse(r.body || '{}'); } catch (_) {}
+      const isOk = r.ok && (d.ok === true || d.status === 'ok');
+      if (isOk && d.pi) {
+        const count = d.pi.model_count ?? (Array.isArray(d.pi.model_ids) ? d.pi.model_ids.length : 5);
+        renderPiIntegrationPill(d.pi);
+        renderClientHubPi(d.pi);
+        showToast(`已写入 Pi 配置: ${d.pi.models_json_path} (${count} 个模型)`, 'ok');
+      } else {
+        const errMsg = d?.error?.message || (typeof d?.error === 'string' ? d.error : r.body);
+        showToast('写入 Pi 配置失败: ' + errMsg, 'err');
+      }
+      return;
     }
+    const pi = await invoke('install_pi_config_local', {
+      args: { host: '127.0.0.1', port: gatewayPort(), api_key: apiKey() }
+    });
+    const count = pi.model_count ?? (Array.isArray(pi.model_ids) ? pi.model_ids.length : 5);
+    renderPiIntegrationPill(pi);
+    renderClientHubPi(pi);
+    showToast(`已离线写入 Pi 配置: ${pi.models_json_path} (${count} 个模型)`, 'ok');
   } catch (e) {
     showToast('接入 Pi 异常: ' + e, 'err');
+  }
+}
+
+async function installClaudeCodeConfig() {
+  const model = document.getElementById('claudeModelSelect')?.value || 'gemini-4-neon';
+  try {
+    if (gwRuntimeState.online) {
+      const r = await gwFetch('POST', '/api/clients/claude/install', { port: gatewayPort(), model });
+      let d = {};
+      try { d = JSON.parse(r.body || '{}'); } catch (_) {}
+      const isOk = r.ok && (d.ok === true || d.status === 'ok');
+      if (isOk && d.claude) {
+        renderClientHubClaude(d.claude);
+        showToast(`已写入 Claude Code 配置: ${d.claude.settings_json_path}`, 'ok');
+      } else {
+        const errMsg = d?.error?.message || (typeof d?.error === 'string' ? d.error : r.body);
+        showToast('写入 Claude Code 配置失败: ' + errMsg, 'err');
+      }
+      return;
+    }
+    const claude = await invoke('install_claude_code_config', {
+      args: { host: '127.0.0.1', port: gatewayPort(), api_key: apiKey(), model }
+    });
+    renderClientHubClaude(claude);
+    showToast(`已离线写入 Claude Code 配置: ${claude.settings_json_path}`, 'ok');
+  } catch (e) {
+    showToast('写入 Claude Code 配置异常: ' + e, 'err');
   }
 }
 
@@ -1761,8 +2525,14 @@ async function clearIdleTabs() {
 }
 
 let lastTraces = [];
-let selectedTraceIdx = -1;
+let selectedTraceId = null;
 let traceViewMode = 'all';
+let traceReplayingId = null;
+
+function getSelectedTrace() {
+  if (!selectedTraceId) return null;
+  return lastTraces.find(t => t.id === selectedTraceId) || null;
+}
 
 function formatTraceView(t) {
   if (!t) return '点击任意请求行查看完整输入、输出与元数据...';
@@ -1773,61 +2543,432 @@ function formatTraceView(t) {
 
 function setTraceView(mode) {
   traceViewMode = mode;
-  if (selectedTraceIdx >= 0 && lastTraces[selectedTraceIdx]) {
-    document.getElementById('traceDetail').textContent = formatTraceView(lastTraces[selectedTraceIdx]);
+  const sel = getSelectedTrace();
+  if (sel) {
+    document.getElementById('traceDetail').textContent = formatTraceView(sel);
   }
 }
 
 function copyTraceDetail() {
   const txt = document.getElementById('traceDetail').textContent || '';
-  navigator.clipboard.writeText(txt).then(() => showToast('已复制流水详情', 'ok')).catch(() => {});
+  copyLiteral(txt, '已复制流水详情');
+}
+
+function syncTraceModelOptions(traces) {
+  const sel = document.getElementById('traceFilterModel');
+  if (!sel) return;
+  const prev = sel.value || 'all';
+  const models = new Set();
+  for (const t of traces) {
+    if (t.served_model) models.add(t.served_model);
+    if (t.model) models.add(t.model);
+  }
+  const sorted = Array.from(models).sort();
+  sel.innerHTML = '<option value="all">全部模型</option>' +
+    sorted.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  if (prev !== 'all' && sorted.includes(prev)) {
+    sel.value = prev;
+  }
+}
+
+function resetTraceFilters() {
+  const proto = document.getElementById('traceFilterProto');
+  const status = document.getElementById('traceFilterStatus');
+  const model = document.getElementById('traceFilterModel');
+  const query = document.getElementById('traceFilterQuery');
+  if (proto) proto.value = 'all';
+  if (status) status.value = 'all';
+  if (model) model.value = 'all';
+  if (query) query.value = '';
+  renderTracesTable();
+}
+
+function getFilteredTraces() {
+  const proto = (document.getElementById('traceFilterProto')?.value || 'all').toLowerCase();
+  const status = (document.getElementById('traceFilterStatus')?.value || 'all').toLowerCase();
+  const model = (document.getElementById('traceFilterModel')?.value || 'all').toLowerCase();
+  const q = (document.getElementById('traceFilterQuery')?.value || '').trim().toLowerCase();
+
+  return lastTraces.filter(t => {
+    if (proto !== 'all' && (t.protocol || '').toLowerCase() !== proto) return false;
+    if (status !== 'all' && (t.status || '').toLowerCase() !== status) return false;
+    if (model !== 'all') {
+      const reqM = (t.model || '').toLowerCase();
+      const srvM = (t.served_model || '').toLowerCase();
+      if (reqM !== model && srvM !== model) return false;
+    }
+    if (q) {
+      const hay = [
+        t.input_preview, t.output_preview, t.full_input, t.full_output,
+        t.model, t.served_model, t.account, t.session_key, t.error
+      ].filter(Boolean).join('\n').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function isTraceReplayIncomplete(t) {
+  if (!t) return true;
+  if (Boolean(t.replay_truncated)) return true;
+  if (!t.replay_body && typeof t.full_input === 'string' && t.full_input.includes('...[truncated')) {
+    return true;
+  }
+  return false;
+}
+
+function extractTextFromContent(val) {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    return val
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          if (typeof part.text === 'string') return part.text;
+          if (typeof part.content === 'string') return part.content;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function inspectStreamReplayError(bodyStr, isAnthropic = false) {
+  const raw = String(bodyStr || '');
+  const lines = raw.split(/\r?\n/);
+  let currentEvent = '';
+  let sawErrorEvent = false;
+  let errorMsg = '';
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = '';
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim().toLowerCase();
+      if (currentEvent === 'error') {
+        sawErrorEvent = true;
+      }
+      continue;
+    }
+    if (!line.startsWith('data:')) continue;
+    const dataPart = line.slice(5).trim();
+    if (!dataPart || dataPart === '[DONE]') continue;
+    try {
+      const obj = JSON.parse(dataPart);
+      if (currentEvent === 'error' || obj?.type === 'error' || obj?.error) {
+        const msg = obj?.error?.message
+          || (typeof obj?.error === 'string' ? obj.error : '')
+          || obj?.message
+          || JSON.stringify(obj?.error || obj);
+        return { failed: true, message: msg || '流式返回错误事件' };
+      }
+    } catch (_) {
+      if (currentEvent === 'error') {
+        errorMsg = dataPart;
+      }
+    }
+  }
+
+  if (sawErrorEvent) {
+    return { failed: true, message: errorMsg || '流式返回错误事件' };
+  }
+  if (!raw.trim()) {
+    return { failed: true, message: '流式响应为空' };
+  }
+  if (isAnthropic && !raw.includes('message_stop') && raw.includes('"error"')) {
+    return { failed: true, message: 'Anthropic 流式响应异常中断' };
+  }
+  return null;
+}
+
+function syncTraceActionButtons() {
+  const sel = getSelectedTrace();
+  const hasSel = Boolean(sel);
+  const incomplete = isTraceReplayIncomplete(sel);
+  const replayBtn = document.getElementById('traceReplayBtn');
+  const pgBtn = document.getElementById('traceToPgBtn');
+  if (replayBtn) {
+    replayBtn.disabled = !hasSel || Boolean(traceReplayingId) || incomplete;
+    replayBtn.title = incomplete
+      ? '该请求内容超长已被截断保存，无法原样重放；请点「带入 Playground」补全后发送'
+      : '按原协议、模型与生效参数一键重放当前请求';
+  }
+  if (pgBtn) pgBtn.disabled = !hasSel;
+}
+
+function renderTracesTable() {
+  const body = document.getElementById('tracesBody');
+  const statsEl = document.getElementById('traceFilterStats');
+  const filtered = getFilteredTraces();
+  if (statsEl) {
+    statsEl.textContent = `显示 ${filtered.length} / ${lastTraces.length} 条`;
+  }
+  syncTraceActionButtons();
+  if (!body) return;
+  if (!lastTraces.length) {
+    body.innerHTML = '<tr><td colspan="11" class="muted">暂无请求记录</td></tr>';
+    return;
+  }
+  if (!filtered.length) {
+    body.innerHTML = '<tr><td colspan="11" class="muted">没有符合当前筛选条件的请求流水</td></tr>';
+    return;
+  }
+  body.innerHTML = filtered.map(t => {
+    const actualModel = t.served_model || t.model;
+    const modelTip = (t.served_model && t.served_model !== t.model)
+      ? `请求别名: ${t.model} → 实际模型: ${t.served_model}`
+      : actualModel;
+    const effortTag = t.effort ? ` <span class="badge pass" style="font-size:10.5px;padding:1px 5px;" title="实际生效思考强度">${esc(t.effort)}</span>` : '';
+    const isSel = t.id === selectedTraceId;
+    const isReplaying = t.id === traceReplayingId;
+    const incomplete = isTraceReplayIncomplete(t);
+    const truncTag = incomplete ? ' <span class="badge running" style="font-size:10.5px;padding:1px 5px;" title="内容超长已截断，请带入 Playground 补全后调试">已截断</span>' : '';
+    const safeId = esc(t.id);
+    return `
+      <tr class="${isSel ? 'row-selected' : ''}" style="cursor:pointer;" onclick="showTraceById('${safeId}')">
+        <td class="mono">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
+        <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span>${(t.permissions_handled && t.permissions_handled.length) ? ` <span class="badge pass" title="自动处理权限确认卡 ${t.permissions_handled.length} 次 (${esc(t.permission_mode || 'bypass')})">⚡×${t.permissions_handled.length}</span>` : ''}</td>
+        <td class="mono" title="${esc(modelTip)}">${esc(actualModel)}${effortTag}</td>
+        <td class="mono" title="${esc(t.account || '-')}">${esc((t.account || '-').slice(0, 14))}${t.tries > 1 ? ` <span class="badge running" title="自动接力重试次数">×${t.tries}</span>` : ''}</td>
+        <td class="mono">${esc((t.session_key || '-').slice(0, 12))}</td>
+        <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : (t.used_standby_tab ? '<span class="badge pass">预热</span>' : '<span class="badge idle">全量</span>')}</td>
+        <td>${t.tool_calls_count}</td>
+        <td class="mono" title="TTFT / 总耗时">${t.ttft_ms ? `${t.ttft_ms}/${t.duration_ms}ms` : `${t.duration_ms}ms`}</td>
+        <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span>${truncTag}</td>
+        <td class="muted">${esc(t.input_preview)}</td>
+        <td>
+          <div class="row" style="gap:4px;flex-wrap:nowrap;">
+            <button class="ok" data-testid="trace-replay-row-btn" style="padding:3px 7px;font-size:11px;" ${(isReplaying || incomplete) ? 'disabled' : ''} title="${incomplete ? '该记录内容已被截断，无法原样重放，请点「带入」补全后调试' : '原样重放本条请求'}" onclick="event.stopPropagation();replayTraceById('${safeId}')">${isReplaying ? '重放中' : (incomplete ? '已截断' : '重放')}</button>
+            <button class="secondary" data-testid="trace-to-pg-row-btn" style="padding:3px 7px;font-size:11px;" onclick="event.stopPropagation();loadTraceIntoPlayground('${safeId}')">带入</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
 async function refreshTraces() {
   try {
     const r = await gwFetch('GET', '/api/traces');
+    if (!r.ok) return;
     const d = JSON.parse(r.body);
     lastTraces = d.traces || [];
     setBumpText('navTraceCount', lastTraces.length);
-    const body = document.getElementById('tracesBody');
-    if (!lastTraces.length) {
-      body.innerHTML = '<tr><td colspan="10" class="muted">暂无请求记录</td></tr>';
-      return;
+    syncTraceModelOptions(lastTraces);
+    renderTracesTable();
+    const sel = getSelectedTrace();
+    if (sel) {
+      document.getElementById('traceDetail').textContent = formatTraceView(sel);
     }
-    body.innerHTML = lastTraces.map((t, i) => {
-      const actualModel = t.served_model || t.model;
-      const modelTip = (t.served_model && t.served_model !== t.model)
-        ? `请求别名: ${t.model} → 实际模型: ${t.served_model}`
-        : actualModel;
-      const effortTag = t.effort ? ` <span class="badge pass" style="font-size:10.5px;padding:1px 5px;" title="实际生效思考强度">${esc(t.effort)}</span>` : '';
-      return `
-      <tr style="cursor:pointer;" onclick="showTrace(${i})">
-        <td class="mono">${new Date(t.ts * 1000).toLocaleTimeString()}</td>
-        <td><span class="badge idle">${esc(t.protocol)}${t.stream ? '·SSE' : ''}</span>${(t.permissions_handled && t.permissions_handled.length) ? ` <span class="badge pass" title="自动处理权限确认卡 ${t.permissions_handled.length} 次 (${esc(t.permission_mode || 'bypass')})">⚡×${t.permissions_handled.length}</span>` : ''}</td>
-        <td class="mono" title="${esc(modelTip)}">${esc(actualModel)}${effortTag}</td>
-        <td class="mono" title="${esc(t.account || '-')}">${esc((t.account || '-').slice(0, 14))}${t.tries > 1 ? ` <span class="badge running" title="自动接力重试次数">×${t.tries}</span>` : ''}</td>
-        <td class="mono">${esc((t.session_key || '-').slice(0, 14))}</td>
-        <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : (t.used_standby_tab ? '<span class="badge pass">预热</span>' : '<span class="badge idle">全量</span>')}</td>
-        <td>${t.tool_calls_count}</td>
-        <td class="mono" title="TTFT / 总耗时">${t.ttft_ms ? `${t.ttft_ms}/${t.duration_ms}ms` : `${t.duration_ms}ms`}</td>
-        <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span></td>
-        <td class="muted">${esc(t.input_preview)}</td>
-      </tr>
-    `;
-    }).join('');
   } catch (_) {}
 }
 
-function showTrace(i) {
-  selectedTraceIdx = i;
-  if (lastTraces[i]) document.getElementById('traceDetail').textContent = formatTraceView(lastTraces[i]);
+function showTraceById(id) {
+  selectedTraceId = id;
+  const sel = getSelectedTrace();
+  if (sel) {
+    document.getElementById('traceDetail').textContent = formatTraceView(sel);
+  }
+  renderTracesTable();
+}
+
+function buildReplayRequestFromTrace(t) {
+  const isAnthropic = (t.protocol || '').toLowerCase() === 'anthropic';
+  const path = t.replay_path || (isAnthropic ? '/v1/messages' : '/v1/chat/completions');
+  if (t.replay_body && typeof t.replay_body === 'object') {
+    const cloned = JSON.parse(JSON.stringify(t.replay_body));
+    return { path, payload: cloned, isAnthropic };
+  }
+  const promptText = t.full_input || t.input_preview || 'Hello';
+  const payload = {
+    model: t.model || 'gemini-web-auto',
+    stream: Boolean(t.stream),
+    messages: [{ role: 'user', content: promptText }],
+  };
+  if (t.effort) {
+    if (isAnthropic) payload.thinking_level = t.effort;
+    else payload.reasoning_effort = t.effort;
+  }
+  return { path, payload, isAnthropic };
+}
+
+async function replayTraceById(id) {
+  const t = lastTraces.find(x => x.id === id);
+  if (!t) {
+    showToast('未找到要重放的流水记录', 'warn');
+    return;
+  }
+  if (isTraceReplayIncomplete(t)) {
+    showToast('该请求内容超长已被截断保存，无法原样重放，请点击「带入 Playground」补全后发送', 'warn');
+    return;
+  }
+  if (!gwRuntimeState.online) {
+    showToast('网关未运行，请先启动网关后再重放请求', 'warn');
+    return;
+  }
+  if (traceReplayingId) return;
+
+  selectedTraceId = id;
+  traceReplayingId = id;
+  renderTracesTable();
+
+  const box = document.getElementById('traceReplayResultBox');
+  const titleEl = document.getElementById('traceReplayResultTitle');
+  const bodyEl = document.getElementById('traceReplayResultBody');
+  const { path, payload, isAnthropic } = buildReplayRequestFromTrace(t);
+  if (box) box.style.display = 'block';
+  if (titleEl) titleEl.textContent = `正在重放 ${t.protocol} · ${payload.model || t.model} (${path})...`;
+  if (bodyEl) bodyEl.textContent = '已发送重放请求，等待网关返回...';
+
+  try {
+    let r;
+    if (payload.stream) {
+      const reqId = 'replay_' + Math.random().toString(36).slice(2, 10);
+      r = await invoke('gateway_http_stream', {
+        args: {
+          req_id: reqId,
+          port: gatewayPort(),
+          method: 'POST',
+          path,
+          body: JSON.stringify(payload),
+          api_key: apiKey(),
+          session_id: null,
+        }
+      });
+      if (!r.ok) handleUnauthorizedIfNeeded(r.status, r.body);
+    } else {
+      r = await gwFetch('POST', path, payload);
+    }
+
+    const streamErr = (r.ok && payload.stream) ? inspectStreamReplayError(r.body, isAnthropic) : null;
+    const replayOk = Boolean(r.ok) && !streamErr;
+
+    if (titleEl) {
+      const errNote = streamErr ? ` · 流式错误: ${streamErr.message}` : '';
+      titleEl.textContent = `重放${replayOk ? '成功' : '失败'} · HTTP ${r.status}${errNote} · ${r.duration_ms}ms · ${path}`;
+    }
+    let formatted = r.body;
+    try {
+      formatted = JSON.stringify(JSON.parse(r.body), null, 2);
+    } catch (_) {}
+    if (bodyEl) bodyEl.textContent = formatted || '(空响应)';
+    showToast(
+      replayOk
+        ? `请求重放成功 (${r.duration_ms}ms)`
+        : (streamErr ? `请求重放失败: ${streamErr.message}` : `请求重放失败 (HTTP ${r.status})`),
+      replayOk ? 'ok' : 'err'
+    );
+  } catch (e) {
+    if (titleEl) titleEl.textContent = '重放异常';
+    if (bodyEl) bodyEl.textContent = String(e);
+    showToast('重放请求异常: ' + e, 'err');
+  } finally {
+    traceReplayingId = null;
+    await refreshTraces();
+    refreshStatus();
+  }
+}
+
+function replaySelectedTrace() {
+  if (selectedTraceId) replayTraceById(selectedTraceId);
+}
+
+function loadTraceIntoPlayground(id) {
+  const t = lastTraces.find(x => x.id === id);
+  if (!t) return;
+  const isAnthropic = (t.protocol || '').toLowerCase() === 'anthropic';
+  const protoEl = document.getElementById('pgProto');
+  const modelEl = document.getElementById('pgModel');
+  const thinkEl = document.getElementById('pgThinking');
+  const streamEl = document.getElementById('pgStream');
+  const toolsEl = document.getElementById('pgTools');
+  const sysEl = document.getElementById('pgSystem');
+  const inputEl = document.getElementById('pgInput');
+
+  // Always isolate from any previous Playground conversation & session
+  newPgSession();
+
+  if (protoEl) protoEl.value = isAnthropic ? 'anthropic' : 'openai';
+  if (modelEl) {
+    const candidate = t.model || 'gemini-web-auto';
+    if (Array.from(modelEl.options).some(o => o.value === candidate)) {
+      modelEl.value = candidate;
+    }
+  }
+  if (thinkEl) {
+    const bodyEff = t.replay_body?.thinking_level
+      || t.replay_body?.reasoning_effort
+      || t.replay_body?.output_config?.effort
+      || t.effort
+      || '';
+    const eff = String(bodyEff).toLowerCase();
+    thinkEl.value = ['low', 'medium', 'high'].includes(eff) ? eff : '';
+  }
+  if (streamEl) streamEl.checked = Boolean(t.stream);
+  if (toolsEl) toolsEl.checked = Boolean(Array.isArray(t.replay_body?.tools) && t.replay_body.tools.length > 0);
+
+  let sysPrompt = '';
+  let userPrompt = t.full_input || t.input_preview || '';
+  if (t.replay_body && typeof t.replay_body === 'object') {
+    if (isAnthropic && t.replay_body.system !== undefined && t.replay_body.system !== null) {
+      sysPrompt = extractTextFromContent(t.replay_body.system);
+    }
+    const msgs = Array.isArray(t.replay_body.messages) ? t.replay_body.messages : [];
+    const sysParts = msgs
+      .filter(m => m && (m.role === 'system' || m.role === 'developer'))
+      .map(m => extractTextFromContent(m.content))
+      .filter(Boolean);
+    if (!sysPrompt && sysParts.length) {
+      sysPrompt = sysParts.join('\n\n');
+    }
+    const nonSys = msgs.filter(m => m && m.role !== 'system' && m.role !== 'developer');
+    let lastUserIdx = -1;
+    for (let idx = nonSys.length - 1; idx >= 0; idx--) {
+      if (nonSys[idx].role === 'user') {
+        lastUserIdx = idx;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      userPrompt = extractTextFromContent(nonSys[lastUserIdx].content);
+      const priorMsgs = nonSys.slice(0, lastUserIdx);
+      for (const pm of priorMsgs) {
+        const text = extractTextFromContent(pm.content);
+        if (!text) continue;
+        const role = pm.role === 'assistant' ? 'assistant' : 'user';
+        appendMsg(role, text, `${role} · 历史导入`);
+        pgHistory.push({ role, text, attachments: [] });
+      }
+    }
+  }
+  if (sysEl) sysEl.value = sysPrompt;
+  if (inputEl) inputEl.value = userPrompt;
+
+  switchTab('playground', document.getElementById('navPlaygroundBtn'));
+  if (inputEl) inputEl.focus();
+  if (isTraceReplayIncomplete(t)) {
+    showToast('该记录内容曾被截断，已清空旧会话并带入 Playground，请补全后发送', 'warn');
+  } else {
+    showToast('已清空旧会话并将请求参数带入 Playground，可直接修改或发送', 'ok');
+  }
+}
+
+function loadSelectedTraceToPlayground() {
+  if (selectedTraceId) loadTraceIntoPlayground(selectedTraceId);
 }
 
 async function clearTraces() {
   await gwFetch('DELETE', '/api/traces');
-  selectedTraceIdx = -1;
+  selectedTraceId = null;
   refreshTraces();
   document.getElementById('traceDetail').textContent = '已清空流水。';
+  const box = document.getElementById('traceReplayResultBox');
+  if (box) box.style.display = 'none';
 }
 
 // ============================================================================
@@ -2341,6 +3482,7 @@ async function testOpenAiSse(model) {
         session_id: null,
       }
     });
+    if (!r.ok) handleUnauthorizedIfNeeded(r.status, r.body);
     checkLoginRequiredHint(r.body);
     return {
       pass: r.ok && r.body.includes('[DONE]') && (assembled.includes('SSE_OK') || r.body.includes('SSE_OK')),
@@ -2431,6 +3573,7 @@ const PG_EXT_TO_MIME = {
 };
 
 let pgHistory = [];
+let pgSessionEpoch = 0;
 let pgPendingAttachments = [];
 let pgNoticeTimer = null;
 
@@ -2681,13 +3824,14 @@ function serializePlaygroundMessages(proto, history = pgHistory) {
   // (gateway restart or account quota relay) can rebuild full visual/document context,
   // while hot pinned sessions still upload only the current turn's delta attachments on the backend.
   return history.map((item) => {
+    const text = item.text ?? item.content ?? '';
     if (item.role === 'user' && item.attachments && item.attachments.length) {
       return {
         role: 'user',
-        content: buildPlaygroundUserContent(proto, item.text || '', item.attachments),
+        content: buildPlaygroundUserContent(proto, text, item.attachments),
       };
     }
-    return { role: item.role, content: item.text || '' };
+    return { role: item.role, content: text };
   });
 }
 
@@ -2792,10 +3936,13 @@ function newPgSession() {
   clearPlayground();
 }
 function clearPlayground() {
+  pgSessionEpoch++;
   pgHistory = [];
   clearPgAttachments();
   document.getElementById('chatBox').innerHTML = '<div class="muted" style="font-size:12px;">新会话已就绪。</div>';
   document.getElementById('pgRaw').textContent = '等待请求...';
+  const sendBtn = document.getElementById('pgSendBtn');
+  if (sendBtn) sendBtn.disabled = false;
 }
 function appendMsg(role, text, meta = '', attachments = []) {
   const box = document.getElementById('chatBox');
@@ -2833,6 +3980,7 @@ async function sendPlayground() {
     sid = 'pg_' + Math.random().toString(36).slice(2, 10);
     document.getElementById('pgSession').value = sid;
   }
+  const reqEpoch = pgSessionEpoch;
 
   const attMeta = attachments.length ? ` · ${attachments.length} 个附件` : '';
   const userBubble = appendMsg('user', text || '（仅发送附件）', `user · ${sid}${attMeta}`, attachments);
@@ -2902,7 +4050,7 @@ async function sendPlayground() {
       const bodyEl = msgEl.querySelector('.msg-body');
       const box = document.getElementById('chatBox');
       const unlisten = await listen('gateway-stream-line', (ev) => {
-        if (ev.payload?.req_id !== reqId) return;
+        if (ev.payload?.req_id !== reqId || pgSessionEpoch !== reqEpoch) return;
         const line = ev.payload.line || '';
         liveRaw += line + '\n';
         rawEl.textContent = liveRaw;
@@ -2963,6 +4111,8 @@ async function sendPlayground() {
       } finally {
         unlisten();
       }
+      if (pgSessionEpoch !== reqEpoch) return;
+      if (!r.ok) handleUnauthorizedIfNeeded(r.status, r.body);
       if (r.ok) {
         const streamErr = liveStreamError || extractSseStreamError(r.body);
         const timing = ttftMs !== null ? `TTFT ${ttftMs}ms · Total ${r.duration_ms}ms` : `${r.duration_ms}ms`;
@@ -2989,6 +4139,7 @@ async function sendPlayground() {
       }
     } else {
       const r = await gwFetch('POST', path, payload, sid);
+      if (pgSessionEpoch !== reqEpoch) return;
       let data;
       try {
         data = JSON.parse(r.body);
@@ -3014,11 +4165,12 @@ async function sendPlayground() {
       }
     }
   } catch (e) {
+    if (pgSessionEpoch !== reqEpoch) return;
     rollbackFailedTurn('本次发送异常，已从会话历史移除，不影响后续提问');
     rawEl.textContent = '请求异常: ' + e;
     appendMsg('assistant', '请求异常: ' + e, 'error');
   } finally {
-    btn.disabled = false;
+    if (pgSessionEpoch === reqEpoch) btn.disabled = false;
     refreshAll();
   }
 }
@@ -3084,8 +4236,16 @@ async function runCliTask() {
 }
 
 async function stopCliTask() {
-  await invoke('stop_cli_task');
-  appendCliCard('已手动中止 CLI 任务', 'idle', 'STOPPED', '');
+  try {
+    const stopped = await invoke('stop_cli_task');
+    if (stopped) {
+      appendCliCard('已请求中止 CLI 任务（等待进程退出）', 'idle', 'STOPPING', '');
+    } else {
+      showToast('当前没有正在运行的 CLI 任务', 'warn');
+    }
+  } catch (e) {
+    showToast('中止 CLI 任务失败: ' + e, 'err');
+  }
 }
 
 function esc(s) {
@@ -3093,9 +4253,45 @@ function esc(s) {
 }
 
 // ============================================================================
-// Init & Tauri Event Subscriptions
+// Init, Tray Preferences & Tauri Event Subscriptions
 // ============================================================================
 let glassEnabled = localStorage.getItem('gb_glass') !== 'false';
+let minimizeToTrayEnabled = localStorage.getItem('gb_minimize_to_tray') !== 'false';
+let statusPollTimer = null;
+
+async function applyMinimizeToTray(enabled) {
+  minimizeToTrayEnabled = Boolean(enabled);
+  localStorage.setItem('gb_minimize_to_tray', String(minimizeToTrayEnabled));
+  const btn = document.getElementById('trayToggleBtn');
+  if (btn) btn.textContent = minimizeToTrayEnabled ? '关闭进托盘: 开' : '关闭进托盘: 关';
+  try {
+    await invoke('set_minimize_to_tray', { enabled: minimizeToTrayEnabled });
+  } catch (_) {}
+}
+
+async function toggleMinimizeToTray() {
+  await applyMinimizeToTray(!minimizeToTrayEnabled);
+  showToast(
+    minimizeToTrayEnabled
+      ? '已开启关闭进托盘：点关闭按钮将隐藏到系统托盘并保活网关'
+      : '已关闭最小化到托盘：点关闭按钮将直接退出控制台',
+    'ok'
+  );
+}
+
+function startStatusPolling() {
+  if (statusPollTimer) return;
+  statusPollTimer = setInterval(() => {
+    if (!document.hidden) refreshStatus();
+  }, 2500);
+}
+
+function stopStatusPolling() {
+  if (statusPollTimer) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+}
 
 async function applyGlass(enabled) {
   glassEnabled = enabled;
@@ -3114,6 +4310,7 @@ function toggleGlass() { applyGlass(!glassEnabled); }
 
 async function init() {
   initPersistedSettings();
+  renderAuthPill(false, false);
   const savedHeadless = localStorage.getItem('gb_headless');
   if (savedHeadless === 'true' || savedHeadless === 'false') {
     document.getElementById('gwHeadless').value = savedHeadless;
@@ -3125,7 +4322,9 @@ async function init() {
   renderHeadlessPill(isHeadlessSelected(), false);
   renderPermPill(document.getElementById('gwPermMode').value, 0, 0, 0, false);
   renderSuite();
+  renderClientSnippets();
   await applyGlass(glassEnabled);
+  await applyMinimizeToTray(minimizeToTrayEnabled);
   try {
     const env = await invoke('get_env_info');
     if (env.default_binary) detectedBinaryPath = env.default_binary;
@@ -3137,6 +4336,37 @@ async function init() {
   }
 
   await listen('gateway-log', (ev) => appendGwLog(ev.payload));
+  await listen('tray-navigate', (ev) => {
+    if (ev.payload === 'clients') {
+      switchTab('clients', document.getElementById('navClientsBtn'));
+    }
+  });
+  await listen('tray-action', (ev) => {
+    if (ev.payload === 'start-gateway') startGateway();
+    else if (ev.payload === 'stop-gateway') {
+      if (gwRuntimeState.online || gwRuntimeState.managed) {
+        stopGateway();
+      } else {
+        showToast('当前端口网关未运行，无需停止', 'warn');
+      }
+    }
+    else if (ev.payload === 'open-browser') openBrowserWindow();
+  });
+  await listen('window-restored-from-tray', () => {
+    startStatusPolling();
+    refreshStatus();
+  });
+  await listen('window-hidden-to-tray', () => {
+    stopStatusPolling();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopStatusPolling();
+    } else {
+      startStatusPolling();
+      refreshStatus();
+    }
+  });
   await listen('cli-event', (ev) => {
     const { kind, line } = ev.payload;
     if (kind === 'stderr') {
@@ -3177,9 +4407,10 @@ async function init() {
     }
   });
 
+  refreshClientConfigs();
   bindPlaygroundMultimodalEvents();
   refreshAll();
-  setInterval(refreshStatus, 2500);
+  startStatusPolling();
 }
 
 init();

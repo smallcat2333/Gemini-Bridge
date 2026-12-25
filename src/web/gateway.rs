@@ -10,7 +10,9 @@ use crate::web::multimodal::{
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
-use crate::web::pi_config::{inspect_pi_provider, install_pi_provider};
+use crate::web::pi_config::{
+    inspect_claude_code, inspect_pi_provider, install_claude_code, install_pi_provider,
+};
 use crate::web::pool::{
     TurnCancelHandle, TurnRequest, TurnStreamChannels, WebPool, SUPPORTED_MODELS,
 };
@@ -20,7 +22,7 @@ use crate::web::tool_bridge::{
     parse_openai_tool_choice, validate_tool_choice_result, ParsedToolCall, ToolChoice,
     ToolChoiceDirective, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
 };
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -72,6 +74,12 @@ pub struct TraceEntry {
     pub output_preview: String,
     pub full_input: String,
     pub full_output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_body: Option<Value>,
+    #[serde(default)]
+    pub replay_truncated: bool,
 }
 
 #[derive(Clone)]
@@ -271,6 +279,8 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
         .route("/api/temp-chat", post(set_temp_chat_handler))
         .route("/api/pi/status", get(pi_status_handler))
         .route("/api/pi/install", post(pi_install_handler))
+        .route("/api/clients/claude/status", get(claude_status_handler))
+        .route("/api/clients/claude/install", post(claude_install_handler))
         .route("/api/sessions", get(list_sessions_handler))
         .route("/api/sessions/clear", post(clear_idle_tabs_handler))
         .route("/api/sessions/:key", delete(close_session_handler))
@@ -346,12 +356,19 @@ async fn health_handler(State(state): State<GatewayState>) -> impl IntoResponse 
     let stats = state.pool.stats().await;
     let magpie_usage = state.magpie_usage.status();
     let pi_integration = inspect_pi_provider();
+    let claude_integration = inspect_claude_code();
+    let auth_required = state
+        .api_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     Json(json!({
         "status": "ok",
+        "auth_required": auth_required,
         "tool_bridge": state.tool_bridge_enabled,
         "stats": stats,
         "magpie_usage": magpie_usage,
         "pi_integration": pi_integration,
+        "claude_integration": claude_integration,
         "models": SUPPORTED_MODELS.iter().map(|(id, desc)| json!({"id": id, "description": desc})).collect::<Vec<_>>(),
         "ts": now_unix_ts()
     }))
@@ -742,6 +759,7 @@ async fn pi_status_handler(
         return resp;
     }
     Json(json!({
+        "ok": true,
         "status": "ok",
         "pi": inspect_pi_provider(),
         "ts": now_unix_ts()
@@ -757,6 +775,25 @@ struct PiInstallBody {
     port: Option<u16>,
 }
 
+fn resolve_host_and_port(
+    headers: &HeaderMap,
+    req_host: Option<String>,
+    req_port: Option<u16>,
+) -> (String, u16) {
+    let (hdr_host, hdr_port) = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.rsplit_once(':'))
+        .map(|(h, p)| (Some(h.trim().to_string()), p.trim().parse::<u16>().ok()))
+        .unwrap_or((None, None));
+    let host = req_host
+        .filter(|s| !s.trim().is_empty())
+        .or(hdr_host)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = req_port.or(hdr_port).unwrap_or(14328);
+    (host, port)
+}
+
 async fn pi_install_handler(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -765,21 +802,11 @@ async fn pi_install_handler(
     if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
         return resp;
     }
-    let (hdr_host, hdr_port) = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.rsplit_once(':'))
-        .map(|(h, p)| (Some(h.trim().to_string()), p.trim().parse::<u16>().ok()))
-        .unwrap_or((None, None));
     let payload = body.map(|b| b.0).unwrap_or_default();
-    let host = payload
-        .host
-        .filter(|s| !s.trim().is_empty())
-        .or(hdr_host)
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = payload.port.or(hdr_port).unwrap_or(14328);
+    let (host, port) = resolve_host_and_port(&headers, payload.host, payload.port);
     match install_pi_provider(&host, port, state.api_key.as_deref()) {
         Ok(pi) => Json(json!({
+            "ok": true,
             "status": "ok",
             "pi": pi,
             "ts": now_unix_ts()
@@ -787,7 +814,59 @@ async fn pi_install_handler(
         .into_response(),
         Err(msg) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": { "message": msg } })),
+            Json(json!({ "ok": false, "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn claude_status_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    Json(json!({
+        "ok": true,
+        "status": "ok",
+        "claude": inspect_claude_code(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ClaudeInstallBody {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn claude_install_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<ClaudeInstallBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let (host, port) = resolve_host_and_port(&headers, payload.host, payload.port);
+    match install_claude_code(&host, port, state.api_key.as_deref(), payload.model.as_deref()) {
+        Ok(claude) => Json(json!({
+            "ok": true,
+            "status": "ok",
+            "claude": claude,
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": { "message": msg } })),
         )
             .into_response(),
     }
@@ -864,15 +943,103 @@ async fn clear_idle_tabs_handler(
     Json(json!({ "closed_tabs": closed })).into_response()
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct TraceFilterQuery {
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+fn filter_traces<'a>(
+    entries: impl IntoIterator<Item = &'a TraceEntry>,
+    filter: &TraceFilterQuery,
+) -> Vec<TraceEntry> {
+    let proto = filter
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let status = filter
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let model = filter
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    let q = filter
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    entries
+        .into_iter()
+        .filter(|t| {
+            if let Some(p) = &proto {
+                if t.protocol.to_ascii_lowercase() != *p {
+                    return false;
+                }
+            }
+            if let Some(st) = &status {
+                if t.status.to_ascii_lowercase() != *st {
+                    return false;
+                }
+            }
+            if let Some(m) = &model {
+                let req_m = t.model.to_ascii_lowercase();
+                let srv_m = t.served_model.to_ascii_lowercase();
+                if req_m != *m && srv_m != *m {
+                    return false;
+                }
+            }
+            if let Some(needle) = &q {
+                let hit = t.input_preview.to_lowercase().contains(needle)
+                    || t.output_preview.to_lowercase().contains(needle)
+                    || t.full_input.to_lowercase().contains(needle)
+                    || t.full_output.to_lowercase().contains(needle)
+                    || t.model.to_lowercase().contains(needle)
+                    || t.served_model.to_lowercase().contains(needle)
+                    || t.account.to_lowercase().contains(needle)
+                    || t.session_key
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(needle))
+                    || t.error
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(needle));
+                if !hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 async fn list_traces_handler(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    Query(filter): Query<TraceFilterQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
         return resp;
     }
-    let traces: Vec<TraceEntry> = state.traces.lock().await.iter().cloned().collect();
-    Json(json!({ "traces": traces, "ts": now_unix_ts() })).into_response()
+    let guard = state.traces.lock().await;
+    let total = guard.len();
+    let traces = filter_traces(guard.iter(), &filter);
+    Json(json!({ "traces": traces, "total": total, "ts": now_unix_ts() })).into_response()
 }
 
 async fn clear_traces_handler(
@@ -968,6 +1135,218 @@ fn error_http_status_code(err: &BridgeError) -> u16 {
     }
 }
 
+fn redact_data_url_base64(s: &str) -> Option<String> {
+    let prefix_len = s.len().min(128);
+    let mut end = prefix_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower_prefix = s[..end].to_ascii_lowercase();
+    if lower_prefix.starts_with("data:") {
+        if let Some(idx) = lower_prefix.find(";base64,") {
+            let header = &s[..idx + ";base64,".len()];
+            return Some(format!("{header}[redacted]"));
+        }
+    }
+    None
+}
+
+fn cap_json_value_tracked(v: &Value, max_str_chars: usize) -> (Value, bool) {
+    match v {
+        Value::String(s) => {
+            if let Some(redacted) = redact_data_url_base64(s) {
+                (Value::String(redacted), true)
+            } else if s.chars().count() > max_str_chars {
+                (Value::String(cap_text(s, max_str_chars)), true)
+            } else {
+                (Value::String(s.clone()), false)
+            }
+        }
+        Value::Array(arr) => {
+            let mut truncated = false;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let (val, t) = cap_json_value_tracked(item, max_str_chars);
+                truncated |= t;
+                out.push(val);
+            }
+            (Value::Array(out), truncated)
+        }
+        Value::Object(map) => {
+            let is_b64_source = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("base64"));
+            let mut truncated = false;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if is_b64_source && k == "data" && val.is_string() {
+                    truncated = true;
+                    out.insert(k.clone(), Value::String("[base64 redacted]".to_string()));
+                    continue;
+                }
+                if k == "file_data" && val.as_str().is_some_and(|s| !s.is_empty()) {
+                    truncated = true;
+                    out.insert(k.clone(), Value::String("[file_data redacted]".to_string()));
+                    continue;
+                }
+                let (v_capped, t) = cap_json_value_tracked(val, max_str_chars);
+                truncated |= t;
+                out.insert(k.clone(), v_capped);
+            }
+            (Value::Object(out), truncated)
+        }
+        other => (other.clone(), false),
+    }
+}
+
+fn build_openai_replay_body(
+    req: &OpenAiChatRequest,
+    resolved_thinking: Option<&str>,
+    task_mode: Option<bool>,
+    permission_mode: Option<PermissionMode>,
+    account_id: Option<&str>,
+) -> (Value, bool) {
+    let mut truncated = false;
+    let msgs: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".to_string(), Value::String(m.role.clone()));
+            let (content_val, t) = cap_json_value_tracked(&m.content, MAX_TRACE_BODY_CHARS);
+            truncated |= t;
+            obj.insert("content".to_string(), content_val);
+            if let Some(name) = &m.name {
+                obj.insert("name".to_string(), Value::String(name.clone()));
+            }
+            if let Some(tcid) = &m.tool_call_id {
+                obj.insert("tool_call_id".to_string(), Value::String(tcid.clone()));
+            }
+            if let Some(tcs) = &m.tool_calls {
+                let (v, t) = cap_json_value_tracked(&Value::Array(tcs.clone()), MAX_TRACE_BODY_CHARS);
+                truncated |= t;
+                obj.insert("tool_calls".to_string(), v);
+            }
+            if let Some(fc) = &m.function_call {
+                let (v, t) = cap_json_value_tracked(fc, MAX_TRACE_BODY_CHARS);
+                truncated |= t;
+                obj.insert("function_call".to_string(), v);
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".to_string(), Value::String(req.model.clone()));
+    obj.insert("messages".to_string(), Value::Array(msgs));
+    obj.insert("stream".to_string(), Value::Bool(req.stream));
+    if !req.tools.is_empty() {
+        obj.insert("tools".to_string(), Value::Array(req.tools.clone()));
+    }
+    if let Some(tc) = &req.tool_choice {
+        obj.insert("tool_choice".to_string(), tc.clone());
+    }
+    if let Some(ptc) = req.parallel_tool_calls {
+        obj.insert("parallel_tool_calls".to_string(), Value::Bool(ptc));
+    }
+    if let Some(eff) = resolved_thinking
+        .or(req.thinking_level.as_deref())
+        .or(req.reasoning_effort.as_deref())
+    {
+        obj.insert("reasoning_effort".to_string(), Value::String(eff.to_string()));
+    }
+    if let Some(it) = req.include_thoughts {
+        obj.insert("include_thoughts".to_string(), Value::Bool(it));
+    }
+    if let Some(ir) = req.include_reasoning {
+        obj.insert("include_reasoning".to_string(), Value::Bool(ir));
+    }
+    if let Some(tm) = task_mode.or(req.task_mode) {
+        obj.insert("task_mode".to_string(), Value::Bool(tm));
+    }
+    if let Some(pm) = permission_mode
+        .map(|m| m.as_str())
+        .or(req.permission_mode.as_deref())
+    {
+        obj.insert("permission_mode".to_string(), Value::String(pm.to_string()));
+    }
+    if let Some(acc) = account_id.or(req.account_id.as_deref()) {
+        obj.insert("account_id".to_string(), Value::String(acc.to_string()));
+    }
+    (Value::Object(obj), truncated)
+}
+
+fn build_anthropic_replay_body(
+    req: &AnthropicRequest,
+    resolved_thinking: Option<&str>,
+    task_mode: Option<bool>,
+    permission_mode: Option<PermissionMode>,
+    account_id: Option<&str>,
+) -> (Value, bool) {
+    let mut truncated = false;
+    let msgs: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let (content_val, t) = cap_json_value_tracked(&m.content, MAX_TRACE_BODY_CHARS);
+            truncated |= t;
+            json!({
+                "role": m.role,
+                "content": content_val,
+            })
+        })
+        .collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".to_string(), Value::String(req.model.clone()));
+    obj.insert("messages".to_string(), Value::Array(msgs));
+    obj.insert("stream".to_string(), Value::Bool(req.stream));
+    if !req.system.is_null() {
+        let (sys_val, t) = cap_json_value_tracked(&req.system, MAX_TRACE_BODY_CHARS);
+        truncated |= t;
+        obj.insert("system".to_string(), sys_val);
+    }
+    if !req.tools.is_empty() {
+        obj.insert("tools".to_string(), Value::Array(req.tools.clone()));
+    }
+    if let Some(tc) = &req.tool_choice {
+        obj.insert("tool_choice".to_string(), tc.clone());
+    }
+    if let Some(th) = &req.thinking {
+        obj.insert("thinking".to_string(), th.clone());
+    }
+    if let Some(oc) = &req.output_config {
+        obj.insert("output_config".to_string(), oc.clone());
+    }
+    let output_cfg_effort = req
+        .output_config
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
+    if let Some(eff) = resolved_thinking
+        .or(req.thinking_level.as_deref())
+        .or(req.reasoning_effort.as_deref())
+        .or(output_cfg_effort)
+    {
+        obj.insert("thinking_level".to_string(), Value::String(eff.to_string()));
+    }
+    if let Some(it) = req.include_thoughts {
+        obj.insert("include_thoughts".to_string(), Value::Bool(it));
+    }
+    if let Some(tm) = task_mode.or(req.task_mode) {
+        obj.insert("task_mode".to_string(), Value::Bool(tm));
+    }
+    if let Some(pm) = permission_mode
+        .map(|m| m.as_str())
+        .or(req.permission_mode.as_deref())
+    {
+        obj.insert("permission_mode".to_string(), Value::String(pm.to_string()));
+    }
+    if let Some(acc) = account_id.or(req.account_id.as_deref()) {
+        obj.insert("account_id".to_string(), Value::String(acc.to_string()));
+    }
+    (Value::Object(obj), truncated)
+}
+
 /// Gracefully cancel an in-flight turn worker upon SSE client disconnect, allowing up to
 /// `grace_ms` for in-page Stop click + slot checkin before hard-aborting `turn_handle`.
 async fn cancel_and_reap_turn<T>(
@@ -1036,6 +1415,9 @@ fn spawn_streaming_turn(
     last_user_text: String,
     harness: String,
     user_agent: Option<String>,
+    replay_path: Option<String>,
+    replay_body: Option<Value>,
+    replay_truncated: bool,
 ) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
     let has_tools = !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None;
     let mandatory_tool_choice = has_tools
@@ -1195,6 +1577,9 @@ fn spawn_streaming_turn(
                             output_preview: preview_text(&streamed_prose, 220),
                             full_input: full_input_trace,
                             full_output: cap_text(&accumulated, MAX_TRACE_BODY_CHARS),
+                            replay_path,
+                            replay_body,
+                            replay_truncated,
                         })
                         .await;
                     return;
@@ -1341,6 +1726,9 @@ fn spawn_streaming_turn(
                             output_preview: preview_text(&clean_text, 220),
                             full_input: full_input_trace,
                             full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                            replay_path,
+                            replay_body,
+                            replay_truncated,
                         })
                         .await;
                     let _ = item_tx.send(Err(err));
@@ -1433,6 +1821,9 @@ fn spawn_streaming_turn(
                         output_preview: preview_text(&clean_text, 220),
                         full_input: full_input_trace,
                         full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                        replay_path,
+                        replay_body,
+                        replay_truncated,
                     })
                     .await;
 
@@ -1499,6 +1890,9 @@ fn spawn_streaming_turn(
                         output_preview: String::new(),
                         full_input: full_input_trace,
                         full_output: String::new(),
+                        replay_path,
+                        replay_body,
+                        replay_truncated,
                     })
                     .await;
                 let _ = item_tx.send(Err(err));
@@ -1608,6 +2002,7 @@ async fn openai_chat_completions(
         .filter(|m| m.role != "system" && m.role != "developer")
         .collect();
 
+    let replay_path = Some("/v1/chat/completions".to_string());
     let prepared = match prepare_openai_turn_payload_with_choice(
         &tool_specs,
         &tool_directive,
@@ -1662,6 +2057,14 @@ async fn openai_chat_completions(
         req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()),
         None,
     );
+    let (built_replay_body, replay_truncated) = build_openai_replay_body(
+        &req,
+        resolved_thinking.as_deref(),
+        task_mode,
+        permission_mode,
+        account_id.as_deref(),
+    );
+    let replay_body = Some(built_replay_body);
     let include_thoughts = resolve_include_thoughts(
         &headers,
         req.include_thoughts.or(req.include_reasoning),
@@ -1697,6 +2100,9 @@ async fn openai_chat_completions(
             last_user_text,
             harness,
             user_agent,
+            replay_path,
+            replay_body,
+            replay_truncated,
         );
         return match item_rx.recv().await {
             Some(Ok(first_item)) => {
@@ -1777,6 +2183,9 @@ async fn openai_chat_completions(
                         output_preview: preview_text(&clean_text, 220),
                         full_input: full_input_trace,
                         full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                        replay_path,
+                        replay_body,
+                        replay_truncated,
                     })
                     .await;
                 return map_bridge_error_http(err);
@@ -1832,6 +2241,9 @@ async fn openai_chat_completions(
                     output_preview: preview_text(&clean_text, 220),
                     full_input: full_input_trace,
                     full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                    replay_path,
+                    replay_body,
+                    replay_truncated,
                 })
                 .await;
             build_openai_sync_or_static_response(
@@ -1896,6 +2308,9 @@ async fn openai_chat_completions(
                     output_preview: String::new(),
                     full_input: full_input_trace,
                     full_output: String::new(),
+                    replay_path,
+                    replay_body,
+                    replay_truncated,
                 })
                 .await;
             map_bridge_error_http(err)
@@ -2550,6 +2965,7 @@ async fn anthropic_messages(
         Vec::new()
     };
 
+    let replay_path = Some("/v1/messages".to_string());
     let prepared = match prepare_anthropic_turn_payload_with_choice(
         &tool_specs,
         &tool_directive,
@@ -2617,6 +3033,14 @@ async fn anthropic_messages(
         .clone()
         .or_else(|| state.pool.default_thinking_level());
     let account_id = resolve_account_id(&headers, req.account_id.as_deref());
+    let (built_replay_body, replay_truncated) = build_anthropic_replay_body(
+        &req,
+        resolved_thinking.as_deref(),
+        task_mode,
+        permission_mode,
+        account_id.as_deref(),
+    );
+    let replay_body = Some(built_replay_body);
     let (harness, user_agent) = infer_harness_from_headers(&headers);
     let turn_req = TurnRequest {
         session_key: session_key.clone(),
@@ -2644,6 +3068,9 @@ async fn anthropic_messages(
             last_user_text,
             harness,
             user_agent,
+            replay_path,
+            replay_body,
+            replay_truncated,
         );
         return match item_rx.recv().await {
             Some(Ok(first_item)) => build_anthropic_live_sse(
@@ -2728,6 +3155,9 @@ async fn anthropic_messages(
                         output_preview: preview_text(&clean_text, 220),
                         full_input: full_input_trace,
                         full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                        replay_path,
+                        replay_body,
+                        replay_truncated,
                     })
                     .await;
                 return map_bridge_error_http(err);
@@ -2783,6 +3213,9 @@ async fn anthropic_messages(
                     output_preview: preview_text(&clean_text, 220),
                     full_input: full_input_trace,
                     full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                    replay_path,
+                    replay_body,
+                    replay_truncated,
                 })
                 .await;
             build_anthropic_sync_or_static_response(
@@ -2847,6 +3280,9 @@ async fn anthropic_messages(
                     output_preview: String::new(),
                     full_input: full_input_trace,
                     full_output: String::new(),
+                    replay_path,
+                    replay_body,
+                    replay_truncated,
                 })
                 .await;
             map_bridge_error_http(err)
@@ -4251,6 +4687,239 @@ mod tests {
         let (fp_key, fp_native) = resolve_session_identity(&empty, None, None, "sys", Some("hi"));
         assert!(fp_key.as_deref().unwrap().starts_with("fp_"));
         assert!(fp_native.is_none());
+    }
+
+    #[test]
+    fn check_auth_enforces_bearer_and_x_api_key() {
+        let empty = HeaderMap::new();
+        assert!(check_auth(&empty, None).is_ok());
+        assert!(check_auth(&empty, Some("")).is_ok());
+
+        let err_resp = check_auth(&empty, Some("top-secret")).unwrap_err();
+        assert_eq!(err_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let mut bearer_hdr = HeaderMap::new();
+        bearer_hdr.insert("authorization", "Bearer top-secret".parse().unwrap());
+        assert!(check_auth(&bearer_hdr, Some("top-secret")).is_ok());
+
+        let mut xkey_hdr = HeaderMap::new();
+        xkey_hdr.insert("x-api-key", "top-secret".parse().unwrap());
+        assert!(check_auth(&xkey_hdr, Some("top-secret")).is_ok());
+
+        let mut wrong_hdr = HeaderMap::new();
+        wrong_hdr.insert("x-api-key", "wrong".parse().unwrap());
+        assert_eq!(
+            check_auth(&wrong_hdr, Some("top-secret")).unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn filter_traces_matches_protocol_status_model_and_keyword() {
+        let sample = |id: &str, proto: &str, status: &str, model: &str, input: &str, err: Option<&str>| TraceEntry {
+            id: id.to_string(),
+            ts: 1700000000,
+            protocol: proto.to_string(),
+            model: model.to_string(),
+            served_model: model.to_string(),
+            effort: Some("high".to_string()),
+            account: "u0".to_string(),
+            tries: 1,
+            input_tokens: 10,
+            output_tokens: 20,
+            session_key: Some("sess_1".to_string()),
+            stream: true,
+            used_incremental: false,
+            used_standby_tab: false,
+            task_mode_active: false,
+            permission_mode: "bypass".to_string(),
+            permissions_handled: Vec::new(),
+            tool_calls_count: 0,
+            ttft_ms: Some(120),
+            duration_ms: 450,
+            status: status.to_string(),
+            error: err.map(str::to_string),
+            input_preview: input.to_string(),
+            output_preview: "ok output".to_string(),
+            full_input: input.to_string(),
+            full_output: "ok output".to_string(),
+            replay_path: Some("/v1/chat/completions".to_string()),
+            replay_body: Some(json!({ "model": model })),
+            replay_truncated: false,
+        };
+        let entries = vec![
+            sample("1", "openai", "ok", "gemini-4-neon", "hello world", None),
+            sample("2", "anthropic", "error", "gemini-4-carbon", "fix bug", Some("timeout")),
+            sample("3", "openai", "ok", "gemini-4-helium", "summarize doc", None),
+        ];
+
+        assert_eq!(filter_traces(&entries, &TraceFilterQuery::default()).len(), 3);
+
+        let only_anth = filter_traces(
+            &entries,
+            &TraceFilterQuery {
+                protocol: Some("anthropic".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(only_anth.len(), 1);
+        assert_eq!(only_anth[0].id, "2");
+
+        let by_model_and_q = filter_traces(
+            &entries,
+            &TraceFilterQuery {
+                protocol: Some("openai".into()),
+                status: Some("ok".into()),
+                model: Some("gemini-4-neon".into()),
+                q: Some("HELLO".into()),
+            },
+        );
+        assert_eq!(by_model_and_q.len(), 1);
+        assert_eq!(by_model_and_q[0].id, "1");
+
+        let by_err = filter_traces(
+            &entries,
+            &TraceFilterQuery {
+                q: Some("timeout".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_err.len(), 1);
+        assert_eq!(by_err[0].id, "2");
+    }
+
+    #[test]
+    fn builds_structured_replay_bodies_for_openai_and_anthropic() {
+        let oa = OpenAiChatRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![OpenAiMessage {
+                role: "user".into(),
+                content: Value::String("ping".into()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                function_call: None,
+            }],
+            stream: true,
+            tools: vec![json!({"type": "function"})],
+            tool_choice: None,
+            parallel_tool_calls: None,
+            reasoning_effort: Some("high".into()),
+            thinking_level: None,
+            include_thoughts: None,
+            include_reasoning: None,
+            session_id: Some("s1".into()),
+            prompt_cache_key: None,
+            task_mode: Some(false),
+            permission_mode: Some("bypass".into()),
+            account_id: None,
+        };
+        let (oa_body, oa_trunc) = build_openai_replay_body(
+            &oa,
+            Some("high"),
+            Some(true),
+            Some(PermissionMode::Deny),
+            Some("u1"),
+        );
+        assert!(!oa_trunc);
+        assert_eq!(oa_body["model"], "gemini-4-neon");
+        assert_eq!(oa_body["stream"], true);
+        assert_eq!(oa_body["reasoning_effort"], "high");
+        assert_eq!(oa_body["task_mode"], true);
+        assert_eq!(oa_body["permission_mode"], "deny");
+        assert_eq!(oa_body["account_id"], "u1");
+        assert_eq!(oa_body["messages"][0]["content"], "ping");
+        assert_eq!(oa_body["tools"].as_array().unwrap().len(), 1);
+
+        let anth = AnthropicRequest {
+            model: "gemini-4-carbon".into(),
+            system: json!([{ "type": "text", "text": "be helpful" }]),
+            messages: vec![AnthropicMessage {
+                role: "user".into(),
+                content: Value::String("claude ping".into()),
+            }],
+            stream: false,
+            tools: Vec::new(),
+            tool_choice: None,
+            thinking: None,
+            output_config: Some(json!({ "effort": "high" })),
+            thinking_level: None,
+            reasoning_effort: None,
+            include_thoughts: None,
+            task_mode: None,
+            permission_mode: None,
+            account_id: None,
+        };
+        let (anth_body, anth_trunc) = build_anthropic_replay_body(
+            &anth,
+            Some("high"),
+            Some(false),
+            Some(PermissionMode::FailFast),
+            Some("u2"),
+        );
+        assert!(!anth_trunc);
+        assert_eq!(anth_body["model"], "gemini-4-carbon");
+        assert_eq!(anth_body["output_config"]["effort"], "high");
+        assert_eq!(anth_body["thinking_level"], "high");
+        assert_eq!(anth_body["permission_mode"], "fail_fast");
+        assert_eq!(anth_body["account_id"], "u2");
+        assert_eq!(anth_body["system"][0]["text"], "be helpful");
+        assert_eq!(anth_body["messages"][0]["content"], "claude ping");
+
+        // Oversized prompt sets replay_truncated = true
+        let huge = "x".repeat(MAX_TRACE_BODY_CHARS + 50);
+        let oa_huge = OpenAiChatRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![OpenAiMessage {
+                role: "user".into(),
+                content: Value::String(huge),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                function_call: None,
+            }],
+            stream: false,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+            reasoning_effort: None,
+            thinking_level: None,
+            include_thoughts: None,
+            include_reasoning: None,
+            session_id: None,
+            prompt_cache_key: None,
+            task_mode: None,
+            permission_mode: None,
+            account_id: None,
+        };
+        let (_, huge_trunc) = build_openai_replay_body(&oa_huge, None, None, None, None);
+        assert!(huge_trunc);
+
+        // Multimodal base64 payloads are redacted in replay_body and marked truncated
+        let anth_b64 = AnthropicRequest {
+            model: "gemini-4-neon".into(),
+            system: Value::Null,
+            messages: vec![AnthropicMessage {
+                role: "user".into(),
+                content: json!([
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "SECRET_B64_PAYLOAD" } }
+                ]),
+            }],
+            stream: false,
+            tools: Vec::new(),
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            thinking_level: None,
+            reasoning_effort: None,
+            include_thoughts: None,
+            task_mode: None,
+            permission_mode: None,
+            account_id: None,
+        };
+        let (anth_b64_body, anth_b64_trunc) = build_anthropic_replay_body(&anth_b64, None, None, None, None);
+        assert!(anth_b64_trunc);
+        assert!(!anth_b64_body.to_string().contains("SECRET_B64_PAYLOAD"));
     }
 
     #[test]
