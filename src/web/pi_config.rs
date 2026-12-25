@@ -18,6 +18,7 @@ pub struct PiIntegrationStatus {
     pub model_ids: Vec<String>,
     pub reasoning_enabled: bool,
     pub session_affinity_enabled: bool,
+    pub multimodal_image_enabled: bool,
 }
 
 /// Resolve Pi's user-level agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent`).
@@ -92,7 +93,7 @@ pub fn build_pi_provider_entry(host: &str, port: u16, api_key: Option<&str>) -> 
                 "medium": "medium",
                 "high": "high"
             },
-            "input": ["text"],
+            "input": ["text", "image"],
             "cost": {
                 "input": 0,
                 "output": 0,
@@ -136,6 +137,7 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
             model_ids: Vec::new(),
             reasoning_enabled: false,
             session_affinity_enabled: false,
+            multimodal_image_enabled: false,
         };
     }
 
@@ -158,6 +160,7 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
             model_ids: Vec::new(),
             reasoning_enabled: false,
             session_affinity_enabled: false,
+            multimodal_image_enabled: false,
         };
     };
 
@@ -183,6 +186,16 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
         .and_then(|c| c.get("sendSessionAffinityHeaders"))
         .and_then(Value::as_bool)
         == Some(true);
+    let multimodal_image_enabled = !models_arr.is_empty()
+        && models_arr.iter().all(|m| {
+            m.get("input")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter().any(|v| v.as_str() == Some("text"))
+                        && arr.iter().any(|v| v.as_str() == Some("image"))
+                })
+                .unwrap_or(false)
+        });
 
     PiIntegrationStatus {
         agent_dir,
@@ -194,6 +207,7 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
         model_ids,
         reasoning_enabled,
         session_affinity_enabled,
+        multimodal_image_enabled,
     }
 }
 
@@ -291,12 +305,20 @@ mod tests {
         assert!(after.installed);
         assert!(after.reasoning_enabled);
         assert!(after.session_affinity_enabled);
+        assert!(after.multimodal_image_enabled);
         assert_eq!(after.model_ids.len(), 5);
         assert!(after.model_ids.contains(&"gemini-4-neon".to_string()));
         assert!(after.model_ids.contains(&"gemini-web-auto".to_string()));
 
         let merged: Value =
             serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        let gb_models = merged["providers"]["gemini-bridge"]["models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(gb_models.len(), 5);
+        for m in gb_models {
+            assert_eq!(m["input"], json!(["text", "image"]));
+        }
         assert_eq!(
             merged["providers"]["ollama"]["models"][0]["id"],
             "qwen2.5-coder:7b"

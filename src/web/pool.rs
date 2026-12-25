@@ -6,6 +6,7 @@ use crate::web::accounts::{
 };
 use crate::web::cdp_client::{CdpBrowser, CdpTab};
 use crate::web::magpie_usage::estimate_tokens;
+use crate::web::multimodal::AttachmentBatch;
 use crate::web::permissions::{
     build_permission_prompt, PermissionAuditEntry, PermissionBroker, PermissionDecision,
     PermissionMode, FINGERPRINT_COOLDOWN_MS, MAX_AUTO_APPROVALS_PER_TURN,
@@ -123,6 +124,10 @@ pub struct TurnRequest {
     pub full_prompt: String,
     /// Incremental prompt (used on subsequent turns of an already-pinned session).
     pub delta_prompt: Option<String>,
+    /// Materialized attachments for cold-start / full prompt turns (auto-cleaned on Drop).
+    pub full_attachments: AttachmentBatch,
+    /// Materialized attachments for incremental turns (only current turn's attachments).
+    pub delta_attachments: AttachmentBatch,
     /// Override Task mode (`任务`) for new chats; defaults to pool config.
     pub task_mode: Option<bool>,
     /// Override Permission mode (`bypass` / `deny` / `fail_fast` / `project`); defaults to live broker mode.
@@ -289,6 +294,52 @@ pub struct WebPool {
 }
 
 impl WebPool {
+    #[cfg(test)]
+    pub fn new_offline_for_test(config: WebPoolConfig) -> Arc<Self> {
+        let accounts = Arc::new(AccountManager::load_or_init(
+            config.accounts_path.clone(),
+            &config.initial_authusers,
+            config.app_url.as_deref(),
+            config.auto_relay,
+            config.default_quota_cooldown_secs,
+        ));
+        let app_url = accounts.active_target().app_url.clone();
+        let max_conc = config.max_concurrency.clamp(1, MAX_MANAGED_TABS);
+        let max_tabs = config.max_idle_tabs.clamp(max_conc, MAX_MANAGED_TABS);
+        let initial_thinking = normalize_thinking_level(config.default_thinking_level.as_deref());
+        let initial_temp_chat = config.temporary_chat;
+        let permissions = Arc::new(PermissionBroker::new(config.default_permission_mode));
+        let browser = CdpBrowser::new_offline(config.cdp_port);
+        let pool = Arc::new(Self {
+            config,
+            browser,
+            app_url,
+            accounts,
+            permissions,
+            default_thinking: RwLock::new(initial_thinking),
+            temporary_chat: AtomicBool::new(initial_temp_chat),
+            max_concurrency_capped: max_conc,
+            max_tabs,
+            semaphore: Arc::new(Semaphore::new(max_conc)),
+            sessions: Mutex::new(HashMap::new()),
+            tab_slots: Mutex::new(Vec::new()),
+            next_slot_id: AtomicUsize::new(1),
+            self_weak: OnceLock::new(),
+            last_send_at: Mutex::new(None),
+            cooldown_until: Mutex::new(None),
+            consecutive_errors: AtomicUsize::new(0),
+            active_slots: AtomicUsize::new(0),
+            queued_requests: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_errors: AtomicU64::new(0),
+            verified_task_turns: AtomicU64::new(0),
+            fallback_chat_turns: AtomicU64::new(0),
+            stall_recoveries: AtomicU64::new(0),
+        });
+        let _ = pool.self_weak.set(Arc::downgrade(&pool));
+        pool
+    }
+
     pub async fn start(config: WebPoolConfig) -> Result<Arc<Self>, BridgeError> {
         let accounts = Arc::new(AccountManager::load_or_init(
             config.accounts_path.clone(),
@@ -1381,15 +1432,26 @@ impl WebPool {
             let _ = apply_thinking_protocol_override(&tab, effective_thinking.as_deref()).await;
             let pre_served_model = detect_active_web_model(&tab, &req.model).await;
 
-            let (prompt_to_send, used_incremental) = if !is_new_chat {
-                if let Some(delta) = req.delta_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                    (delta, true)
+            let (prompt_to_send, attachments_to_send, used_incremental) = if !is_new_chat {
+                let has_delta_text = req
+                    .delta_prompt
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_delta_att = !req.delta_attachments.is_empty();
+                if has_delta_text || has_delta_att {
+                    (
+                        req.delta_prompt.as_deref().unwrap_or(""),
+                        &req.delta_attachments,
+                        true,
+                    )
                 } else {
-                    (req.full_prompt.as_str(), false)
+                    (req.full_prompt.as_str(), &req.full_attachments, false)
                 }
             } else {
-                (req.full_prompt.as_str(), false)
+                (req.full_prompt.as_str(), &req.full_attachments, false)
             };
+            let attachment_paths = attachments_to_send.paths();
 
             let prev_reply_count = count_model_responses(&tab).await.unwrap_or(0);
 
@@ -1406,7 +1468,13 @@ impl WebPool {
                 effective_thinking.as_deref(),
             );
 
-            submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold).await?;
+            submit_prompt(
+                &tab,
+                prompt_to_send,
+                &attachment_paths,
+                self.config.txt_upload_threshold,
+            )
+            .await?;
             let pre_served_effort = resolve_wire_thinking_level(
                 &tab,
                 effective_thinking.as_deref(),
@@ -1489,8 +1557,13 @@ impl WebPool {
                         )
                         .await;
                         let fresh_count = count_model_responses(&tab).await.unwrap_or(0);
-                        submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold)
-                            .await?;
+                        submit_prompt(
+                            &tab,
+                            prompt_to_send,
+                            &attachment_paths,
+                            self.config.txt_upload_threshold,
+                        )
+                        .await?;
                         info!(
                             "Stall self-heal: reset clean chat in-tab and re-submitted prompt on tab {}",
                             tab.target_id
@@ -1499,8 +1572,13 @@ impl WebPool {
                     } else {
                         wait_for_composer(&tab, deadline).await?;
                         let cur_count = count_model_responses(&tab).await.unwrap_or(prev_reply_count);
-                        submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold)
-                            .await?;
+                        submit_prompt(
+                            &tab,
+                            prompt_to_send,
+                            &attachment_paths,
+                            self.config.txt_upload_threshold,
+                        )
+                        .await?;
                         info!(
                             "Stall self-heal: re-submitted prompt in multi-turn session on tab {}",
                             tab.target_id
@@ -1576,6 +1654,7 @@ impl WebPool {
                         submit_prompt(
                             &tab,
                             "请紧接着刚才中断的位置继续输出剩余内容，不要重复已输出的部分。",
+                            &[],
                             self.config.txt_upload_threshold,
                         )
                         .await?;
@@ -3469,38 +3548,141 @@ async fn count_model_responses(tab: &CdpTab) -> Result<usize, BridgeError> {
     Ok(val.as_u64().unwrap_or(0) as usize)
 }
 
+struct SingleTempFileGuard(PathBuf);
+
+impl Drop for SingleTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn upload_files_to_composer(tab: &CdpTab, files: &[PathBuf]) -> Result<(), BridgeError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let selector = "input[type=\"file\"]";
+    if tab.set_file_inputs(selector, files).await.is_err() {
+        let _ = tab
+            .eval_json(
+                r#"(async () => {
+                    const sleep = ms => new Promise(r => setTimeout(r, ms));
+                    const triggers = [
+                        'button[data-test-id*="upload"]',
+                        'button[aria-label*="Upload"]',
+                        'button[aria-label*="上传"]',
+                        'button[aria-label*="Add file"]',
+                        'button[aria-label*="添加文件"]',
+                        'button[mattooltip*="Upload"]',
+                        'button[mattooltip*="上传"]'
+                    ];
+                    for (const s of triggers) {
+                        const btn = document.querySelector(s);
+                        if (btn && btn.offsetParent !== null) {
+                            btn.click();
+                            await sleep(180);
+                            if (document.querySelector('input[type="file"]')) return true;
+                        }
+                    }
+                    return Boolean(document.querySelector('input[type="file"]'));
+                })()"#,
+            )
+            .await;
+        tab.set_file_inputs(selector, files).await?;
+        let _ = tab
+            .eval_json(
+                r#"(() => {
+                    document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing').forEach(b => b.click());
+                    return true;
+                })()"#,
+            )
+            .await;
+    }
+
+    let expected_count = files.len();
+    let wait_script = format!(
+        r#"(async () => {{
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const expected = {expected_count};
+            const previewSel = '[data-test-id*="file"], [data-test-id*="image-preview"], .file-preview, uploader-file-preview, button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"]';
+            const loadingSel = 'mat-progress-spinner, [role="progressbar"], .upload-spinner, [aria-label*="Uploading"], [aria-label*="正在上传"]';
+            let seenAny = false;
+            for (let i = 0; i < 45; i++) {{
+                await sleep(100);
+                const chips = document.querySelectorAll(previewSel).length;
+                const loading = document.querySelectorAll(loadingSel).length;
+                if (chips > 0) seenAny = true;
+                if (chips >= expected && loading === 0) return {{ ready: true, chips }};
+                if (seenAny && loading === 0 && i >= 12) return {{ ready: true, chips }};
+            }}
+            return {{ ready: seenAny, chips: document.querySelectorAll(previewSel).length }};
+        }})()"#
+    );
+    let _ = tab.eval_json(&wait_script).await;
+    Ok(())
+}
+
 async fn submit_prompt(
     tab: &CdpTab,
     prompt: &str,
+    attachments: &[PathBuf],
     txt_upload_threshold: usize,
 ) -> Result<(), BridgeError> {
-    let mut temp_file: Option<PathBuf> = None;
+    let mut _large_prompt_guard: Option<SingleTempFileGuard> = None;
     let mut text_to_type = prompt.to_string();
+    let mut files_to_upload: Vec<PathBuf> = attachments.to_vec();
 
     // Large-prompt fallback: upload as a `.txt` file attachment via CDP `DOM.setFileInputFiles`.
+    let mut large_txt_path: Option<PathBuf> = None;
     if txt_upload_threshold > 0 && prompt.len() > txt_upload_threshold {
         let tmp = std::env::temp_dir().join(format!("gemini_prompt_{}.txt", Uuid::new_v4().simple()));
         if std::fs::write(&tmp, prompt).is_ok() {
-            if tab.set_file_input("input[type=\"file\"]", &tmp).await.is_ok() {
-                debug!("Uploaded large prompt ({} bytes) as TXT attachment", prompt.len());
-                let _ = tab
-                    .eval_json(
-                        r#"(async () => {
-                            const sleep = ms => new Promise(r => setTimeout(r, ms));
-                            for (let i = 0; i < 16; i++) {
-                                await sleep(50);
-                                if (document.querySelector('[data-test-id*="file"], .file-preview, button[aria-label*="Remove"], button[aria-label*="移除"]')) break;
-                            }
-                            return true;
-                        })()"#,
-                    )
-                    .await;
-                text_to_type = "Please read the attached prompt file completely and follow all instructions inside it.".to_string();
-                temp_file = Some(tmp);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+            large_txt_path = Some(tmp.clone());
+            _large_prompt_guard = Some(SingleTempFileGuard(tmp));
+        }
+    }
+
+    if let Some(ref txt_path) = large_txt_path {
+        let mut combined = files_to_upload.clone();
+        combined.push(txt_path.clone());
+        match upload_files_to_composer(tab, &combined).await {
+            Ok(()) => {
+                debug!(
+                    "Uploaded {} multimodal attachment(s) + large prompt ({} bytes) as TXT attachment",
+                    files_to_upload.len(),
+                    prompt.len()
+                );
+                text_to_type = "Please read the attached files and prompt completely and follow all instructions inside them.".to_string();
+                files_to_upload.clear();
+            }
+            Err(err) => {
+                if !files_to_upload.is_empty() {
+                    upload_files_to_composer(tab, &files_to_upload)
+                        .await
+                        .map_err(|e| {
+                            BridgeError::CaptureFailed(format!(
+                                "上传多模态附件到 Gemini Web 失败：{e}（合传失败原因：{err}）"
+                            ))
+                        })?;
+                    files_to_upload.clear();
+                }
             }
         }
+    }
+
+    if !files_to_upload.is_empty() {
+        upload_files_to_composer(tab, &files_to_upload)
+            .await
+            .map_err(|e| {
+                BridgeError::CaptureFailed(format!("上传多模态附件到 Gemini Web 失败：{e}"))
+            })?;
+        debug!(
+            "Uploaded {} multimodal attachment(s) to Gemini Web composer",
+            files_to_upload.len()
+        );
+    }
+
+    if text_to_type.trim().is_empty() && !attachments.is_empty() {
+        text_to_type = "请查看并分析已上传的附件内容。".to_string();
     }
 
     // Dismiss any stray CDK menu backdrop and focus the composer editor.
@@ -3529,9 +3711,6 @@ async fn submit_prompt(
 
     let focused = tab.eval_json(focus_script).await?.as_bool().unwrap_or(false);
     if !focused {
-        if let Some(p) = temp_file {
-            let _ = std::fs::remove_file(p);
-        }
         return Err(BridgeError::CaptureFailed(
             "Could not focus Gemini Web composer input".into(),
         ));
@@ -3688,9 +3867,6 @@ async fn submit_prompt(
         debug!("submit_prompt retry {}/4: composer still holds text", attempt + 1);
     }
 
-    if let Some(p) = temp_file {
-        let _ = std::fs::remove_file(p);
-    }
     if !submitted {
         return Err(BridgeError::CaptureFailed(
             "Could not submit prompt on Gemini Web (send button and Enter did not clear composer)".into(),
