@@ -458,9 +458,7 @@ pub fn extract_tool_calls_with_choice(
     let mut deduped = deduplicate_tool_calls(parsed_calls);
 
     if let ToolChoice::Specific(ref target_name) = directive.choice {
-        if deduped.iter().any(|c| c.name == *target_name) {
-            deduped.retain(|c| c.name == *target_name);
-        }
+        deduped.retain(|c| c.name == *target_name);
     }
     if directive.disable_parallel && deduped.len() > 1 {
         deduped.truncate(1);
@@ -469,6 +467,100 @@ pub fn extract_tool_calls_with_choice(
     let guarded = apply_timeout_fallback(deduped, tools, fallback_timeout_secs);
 
     (cleaned, guarded)
+}
+
+/// Validate that extracted tool calls satisfy `tool_choice` (`required` / `specific`).
+/// Returns `Err(reason)` if the model violated a mandatory tool constraint.
+pub fn validate_tool_choice_result(
+    calls: &[ParsedToolCall],
+    tools: &[ToolSpec],
+    directive: &ToolChoiceDirective,
+) -> Result<(), String> {
+    if tools.is_empty() {
+        return Ok(());
+    }
+    match &directive.choice {
+        ToolChoice::Auto | ToolChoice::None => Ok(()),
+        ToolChoice::Required => {
+            if calls.is_empty() {
+                Err("tool_choice=required violated: model did not invoke any tool".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        ToolChoice::Specific(target_name) => {
+            if calls.iter().any(|c| c.name == *target_name) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "tool_choice=specific({target_name}) violated: model did not invoke `{target_name}`"
+                ))
+            }
+        }
+    }
+}
+
+/// Decorate an incremental multi-turn `delta_prompt` with the current turn's `tool_choice`
+/// constraint whenever the caller switches strategy (`none` / `required` / `specific` / single-call)
+/// on an already-pinned Gemini Web session tab.
+pub fn decorate_delta_prompt_with_tool_choice(
+    delta: String,
+    tools: &[ToolSpec],
+    directive: &ToolChoiceDirective,
+) -> String {
+    let mut prefix = String::new();
+    match &directive.choice {
+        ToolChoice::None => {
+            prefix.push_str(
+                "[TOOL_CHOICE=NONE] Do NOT call any tools in this turn; respond directly in plain text or Markdown.\n\n",
+            );
+        }
+        ToolChoice::Required if !tools.is_empty() => {
+            let names = tools
+                .iter()
+                .map(|t| format!("`{}`", t.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            prefix.push_str(&format!(
+                "[TOOL_CHOICE=REQUIRED] You MUST invoke at least one local tool ({names}) in this turn using a fenced ```json `tool_calls` block. Do NOT answer in plain text without calling a tool.\n"
+            ));
+            if directive.disable_parallel {
+                prefix.push_str("Emit at most ONE tool call in this turn.\n");
+            }
+            prefix.push('\n');
+        }
+        ToolChoice::Specific(target_name) if !tools.is_empty() => {
+            prefix.push_str(&format!(
+                "[TOOL_CHOICE=SPECIFIC] You MUST invoke the local tool `{target_name}` in this turn using a fenced ```json `tool_calls` block. Do NOT call any other tool and do NOT answer in plain text without calling `{target_name}`.\n"
+            ));
+            if let Some(tool) = tools.iter().find(|t| t.name == *target_name) {
+                let params_compact =
+                    serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".into());
+                prefix.push_str(&format!(
+                    "- `{}`: {}\n  parameters: {}\n",
+                    tool.name,
+                    tool.description.trim().replace('\n', " "),
+                    params_compact
+                ));
+            }
+            if directive.disable_parallel {
+                prefix.push_str("Emit at most ONE tool call in this turn.\n");
+            }
+            prefix.push('\n');
+        }
+        ToolChoice::Auto if directive.disable_parallel && !tools.is_empty() => {
+            prefix.push_str(
+                "[TOOL_CHOICE] Emit at most ONE tool call in the `tool_calls` array if calling a tool in this turn.\n\n",
+            );
+        }
+        _ => {}
+    }
+
+    if prefix.is_empty() {
+        delta
+    } else {
+        format!("{prefix}{delta}")
+    }
 }
 
 /// Find the byte span `(start, end)` of the first balanced `{ ... }` JSON object in `s`,
@@ -974,6 +1066,28 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "read");
         assert_eq!(filtered[0].arguments["path"], json!("a.rs"));
+
+        // specific("read") when model only calls wrong tool ("bash") -> 0 calls + validation error
+        let wrong_only = r#"```json
+{"tool_calls":[{"name":"bash","arguments":{"command":"ls"}}]}
+```"#;
+        let (_c_wrong, wrong_calls) =
+            extract_tool_calls_with_choice(wrong_only, &tools, 60, &spec_dir);
+        assert!(wrong_calls.is_empty(), "wrong tool must be dropped for specific tool_choice");
+        assert!(validate_tool_choice_result(&wrong_calls, &tools, &spec_dir).is_err());
+
+        // required when model only emits plain text -> validation error
+        let (_c_plain, no_calls) =
+            extract_tool_calls_with_choice("Just plain text", &tools, 60, &req_dir);
+        assert!(no_calls.is_empty());
+        assert!(validate_tool_choice_result(&no_calls, &tools, &req_dir).is_err());
+
+        // delta_prompt carries per-turn tool_choice switches
+        let d_spec = decorate_delta_prompt_with_tool_choice("Continue".into(), &tools, &spec_dir);
+        assert!(d_spec.contains("[TOOL_CHOICE=SPECIFIC]"));
+        assert!(d_spec.contains("`read`"));
+        let d_none = decorate_delta_prompt_with_tool_choice("Continue".into(), &tools, &none_dir);
+        assert!(d_none.contains("[TOOL_CHOICE=NONE]"));
     }
 
     #[test]

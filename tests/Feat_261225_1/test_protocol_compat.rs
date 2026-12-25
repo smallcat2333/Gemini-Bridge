@@ -37,6 +37,15 @@ enum MockTurnMode {
     Instant { text: String, thought: String },
     SlowStream { partial_text: String, thought: String },
     HangBeforeFirstToken,
+    /// Two-step stream: step 1 emits `step1_text`/`step1_thought` while generating, step 2 settles with `step2_text`/`step2_thought`.
+    TwoStepStream {
+        step1_text: String,
+        step1_thought: String,
+        step2_text: String,
+        step2_thought: String,
+    },
+    /// Shows a pending permission card while waiting for approval.
+    PendingPermissionCard,
 }
 
 #[derive(Default)]
@@ -45,6 +54,9 @@ struct MockCdpState {
     captured_prompts: Vec<String>,
     poll_include_thoughts: Vec<bool>,
     stop_eval_count: usize,
+    stop_clicked_count: usize,
+    stop_appear_after_attempts: usize,
+    stop_active_clicked: bool,
     poll_count: usize,
     current_response_count: usize,
 }
@@ -53,6 +65,7 @@ impl MockCdpState {
     fn set_mode(&mut self, mode: MockTurnMode) {
         self.mode = Some(mode);
         self.poll_count = 0;
+        self.stop_active_clicked = false;
     }
 }
 
@@ -246,6 +259,76 @@ fn handle_mock_eval(expr: &str, state: &Arc<Mutex<MockCdpState>>) -> Value {
                     "settled": false
                 })
             }
+            Some(MockTurnMode::TwoStepStream {
+                step1_text,
+                step1_thought,
+                step2_text,
+                step2_thought,
+            }) => {
+                if poll_n == 1 {
+                    json!({
+                        "generating": true,
+                        "waitingInput": false,
+                        "pendingCard": null,
+                        "count": next_count,
+                        "hasNew": true,
+                        "inPlace": false,
+                        "text": step1_text,
+                        "thoughtText": if inc { step1_thought.clone() } else { String::new() },
+                        "thoughtLen": step1_thought.len(),
+                        "statusSig": "generating",
+                        "alertText": "",
+                        "settled": false
+                    })
+                } else {
+                    g.current_response_count = next_count;
+                    json!({
+                        "generating": false,
+                        "waitingInput": false,
+                        "pendingCard": null,
+                        "count": next_count,
+                        "hasNew": true,
+                        "inPlace": false,
+                        "text": step2_text,
+                        "thoughtText": if inc { step2_thought.clone() } else { String::new() },
+                        "thoughtLen": step2_thought.len(),
+                        "statusSig": "",
+                        "alertText": "",
+                        "settled": true
+                    })
+                }
+            }
+            Some(MockTurnMode::PendingPermissionCard) => {
+                json!({
+                    "generating": true,
+                    "waitingInput": true,
+                    "pendingCard": {
+                        "title": "命令执行",
+                        "summary": "Run mock command",
+                        "hasAllow": true,
+                        "hasDeny": true,
+                        "allowLabel": "允许",
+                        "denyLabel": "跳过",
+                        "allowX": 100.0,
+                        "allowY": 100.0,
+                        "allowW": 60.0,
+                        "allowH": 30.0,
+                        "denyX": 180.0,
+                        "denyY": 100.0,
+                        "denyW": 60.0,
+                        "denyH": 30.0
+                    },
+                    "count": next_count,
+                    "hasNew": true,
+                    "inPlace": false,
+                    "text": "",
+                    "thoughtText": "",
+                    "thoughtLen": 0,
+                    "statusSig": "waiting",
+                    "alertText": "",
+                    "settled": false
+                })
+            }
             Some(MockTurnMode::HangBeforeFirstToken) | None => {
                 json!({
                     "generating": true,
@@ -266,7 +349,19 @@ fn handle_mock_eval(expr: &str, state: &Arc<Mutex<MockCdpState>>) -> Value {
     } else if expr.contains("停止") || expr.to_ascii_lowercase().contains("stop") {
         let mut g = state.lock().unwrap();
         g.stop_eval_count += 1;
-        json!(true)
+        if expr.contains("clicked: true") {
+            if g.stop_appear_after_attempts > 0 {
+                g.stop_appear_after_attempts -= 1;
+                json!({ "clicked": false })
+            } else {
+                g.stop_clicked_count += 1;
+                g.stop_active_clicked = true;
+                json!({ "clicked": true, "x": 100.0, "y": 100.0, "w": 24.0, "h": 24.0 })
+            }
+        } else {
+            // Probe script checking whether Stop button is still visible: false once clicked.
+            json!(!g.stop_active_clicked)
+        }
     } else if expr.contains("window.location.href") {
         json!("https://gemini.google.com/app/mock-conv-1")
     } else if expr.contains("__gbLastSentThinkingEnum") {
@@ -775,7 +870,7 @@ async fn ac3_real_gateway_count_tokens_auth_and_cors() {
         "/v1/messages/count_tokens",
         "/messages/count_tokens",
         "/v1/models",
-        "/api/status",
+        "/health",
     ] {
         let resp = raw_http(
             server.port,
@@ -797,7 +892,7 @@ async fn ac3_real_gateway_count_tokens_auth_and_cors() {
         assert_cors_headers(&resp, &format!("OPTIONS {}", path));
     }
 
-    for path in ["/api/status", "/v1/models"] {
+    for path in ["/health", "/v1/models"] {
         let resp = raw_http(
             server.port,
             "GET",
@@ -810,6 +905,19 @@ async fn ac3_real_gateway_count_tokens_auth_and_cors() {
         assert_eq!(resp.status, 200, "GET {} should return 200", path);
         assert_cors_headers(&resp, &format!("GET {}", path));
     }
+
+    // Management /api/* rejects untrusted cross-origin requests even on OPTIONS / GET.
+    let mgmt_untrusted = raw_http(
+        server.port,
+        "GET",
+        "/api/status",
+        &[("Origin", "http://localhost:5173")],
+        None,
+    )
+    .await
+    .expect("GET /api/status cross-origin");
+    assert_eq!(mgmt_untrusted.status, 403);
+    assert!(mgmt_untrusted.header("access-control-allow-origin").is_none());
 
     let resp_404 = raw_http(
         server.port,
@@ -1871,4 +1979,321 @@ async fn ac1_to_ac4_extended_edge_cases_and_streaming_tool_choice() {
         state.lock().unwrap().stop_eval_count > stops_before,
         "Anthropic mid-stream disconnect did not invoke web stop"
     );
+}
+
+#[tokio::test]
+async fn p1_r1_review_fixes_e2e_regression() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    // Default launch WITHOUT api-key (directly exercises P1.2 default management boundary)
+    let server = spawn_bridge(None, cdp_port, 2).await;
+
+    // --- P1.2: Default launch blocks untrusted cross-origin /api/* while protocol CORS stays open ---
+    let evil_traces = raw_http(
+        server.port,
+        "GET",
+        "/api/traces",
+        &[("Origin", "https://evil.example")],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(evil_traces.status, 403);
+    assert!(evil_traces.header("access-control-allow-origin").is_none());
+
+    let evil_mutate = raw_http(
+        server.port,
+        "POST",
+        "/api/permissions/mode",
+        &[
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"mode":"deny"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(evil_mutate.status, 403);
+    assert!(evil_mutate.header("access-control-allow-origin").is_none());
+
+    // Confirm mode stayed "bypass" via local non-browser call (no Origin)
+    let local_perm = raw_http(server.port, "GET", "/api/permissions", &[], None)
+        .await
+        .unwrap();
+    assert_eq!(local_perm.status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&local_perm.body).unwrap()["permission_mode"],
+        json!("bypass")
+    );
+
+    // Protocol endpoint still allows browser SDK CORS
+    let proto_opt = raw_http(
+        server.port,
+        "OPTIONS",
+        "/v1/messages/count_tokens",
+        &[
+            ("Origin", "https://web-sdk.example"),
+            ("Access-Control-Request-Method", "POST"),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(proto_opt.status, 204);
+    assert_cors_headers(&proto_opt, "P1.2 protocol OPTIONS");
+
+    // --- P1.1(A): Late-appearing Stop button after Send is caught & confirmed within 2s ---
+    {
+        let mut g = state.lock().unwrap();
+        g.stop_appear_after_attempts = 2; // First 2 stop clicks see {clicked:false}, 3rd succeeds
+        g.set_mode(MockTurnMode::SlowStream {
+            partial_text: "Generating with late stop".into(),
+            thought: String::new(),
+        });
+    }
+    let clicked_before = state.lock().unwrap().stop_clicked_count;
+    let stream_req = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "messages": [{"role": "user", "content": "Late stop test"}]
+    })
+    .to_string();
+    let mut s_late = open_sse_stream(server.port, "/v1/chat/completions", &stream_req)
+        .await
+        .unwrap();
+    let mut tmp = vec![0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(5), s_late.read(&mut tmp))
+        .await
+        .unwrap()
+        .unwrap();
+    let t_drop = Instant::now();
+    drop(s_late);
+    let mut freed = None;
+    while t_drop.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        if st["active_slots"].as_u64() == Some(0) && st["queued"].as_u64() == Some(0) {
+            freed = Some(t_drop.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(freed.expect("late Stop slot release") <= 2000);
+    assert!(
+        state.lock().unwrap().stop_clicked_count > clicked_before,
+        "late Stop button must actually receive a confirmed click"
+    );
+
+    // --- P1.1(B): Cancelling SSE during Project permission wait removes pending entry immediately ---
+    let set_proj = raw_http(
+        server.port,
+        "POST",
+        "/api/permissions/mode",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"mode":"project"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set_proj.status, 200);
+    state.lock().unwrap().set_mode(MockTurnMode::PendingPermissionCard);
+    let proj_req = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "messages": [{"role": "user", "content": "Trigger projected permission card"}]
+    })
+    .to_string();
+    let s_proj = open_sse_stream(server.port, "/v1/chat/completions", &proj_req)
+        .await
+        .unwrap();
+    // Wait for pending permission to appear
+    let wait_p = Instant::now();
+    let mut pending_id = None;
+    while wait_p.elapsed() < Duration::from_secs(5) {
+        let pr = raw_http(server.port, "GET", "/api/permissions", &[], None)
+            .await
+            .unwrap();
+        let pv: Value = serde_json::from_str(&pr.body).unwrap();
+        if let Some(id) = pv["pending"].as_array().and_then(|a| a.first()).and_then(|x| x["id"].as_str()) {
+            pending_id = Some(id.to_string());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let pending_id = pending_id.expect("projected permission prompt should appear");
+    let t_cancel_p = Instant::now();
+    drop(s_proj);
+    let mut cleared = false;
+    while t_cancel_p.elapsed() < Duration::from_millis(2500) {
+        let pr = raw_http(server.port, "GET", "/api/permissions", &[], None)
+            .await
+            .unwrap();
+        let pv: Value = serde_json::from_str(&pr.body).unwrap();
+        let st = get_stats(server.port).await;
+        if pv["pending"].as_array().map(|a| a.is_empty()).unwrap_or(false)
+            && st["active_slots"].as_u64() == Some(0)
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(cleared, "pending projected permission and active slot must clear within 2s on SSE cancel");
+    // Late decision for cancelled prompt must NOT succeed (404)
+    let late_dec = raw_http(
+        server.port,
+        "POST",
+        &format!("/api/permissions/{pending_id}/decision"),
+        &[("Content-Type", "application/json")],
+        Some(r#"{"decision":"allow"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(late_dec.status, 404);
+    let _ = raw_http(
+        server.port,
+        "POST",
+        "/api/permissions/mode",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"mode":"bypass"}"#),
+    )
+    .await
+    .unwrap();
+
+    // --- P1.3: Specific tool rejecting wrong tool & required rejecting plain text (sync + SSE) ---
+    let tools_oa = json!([
+        {"type": "function", "function": {"name": "bash", "description": "Shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
+        {"type": "function", "function": {"name": "read", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+    ]);
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "```json\n{\"tool_calls\":[{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]}\n```".into(),
+        thought: String::new(),
+    });
+    let wrong_spec = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "tools": tools_oa,
+                "tool_choice": {"type": "function", "function": {"name": "read"}},
+                "messages": [{"role": "user", "content": "Read file"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong_spec.status, 502, "specific(read) with only bash call must fail, got: {}", wrong_spec.body);
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "Just plain text without any tool call".into(),
+        thought: String::new(),
+    });
+    let req_violated_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": tools_oa,
+                "tool_choice": "required",
+                "messages": [{"role": "user", "content": "Must call tool"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        req_violated_sse.status >= 400 || req_violated_sse.body.contains("\"error\""),
+        "required violation in SSE must surface error, got status={} body={}",
+        req_violated_sse.status,
+        req_violated_sse.body
+    );
+    assert!(
+        !req_violated_sse.body.contains("Just plain text without any tool call"),
+        "required violation must not leak plain prose in SSE: {}",
+        req_violated_sse.body
+    );
+
+    // --- P1.4: Streaming prose + bare JSON tool call does NOT leak bare JSON into prose deltas ---
+    state.lock().unwrap().set_mode(MockTurnMode::TwoStepStream {
+        step1_text: "Checking now. ".into(),
+        step1_thought: String::new(),
+        step2_text: "Checking now. {\"tool_calls\":[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo bare_ok\"}}]}".into(),
+        step2_thought: String::new(),
+    });
+    let bare_oa_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": tools_oa,
+                "messages": [{"role": "user", "content": "Run bare json check"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bare_oa_sse.status, 200);
+    let mut oa_prose = String::new();
+    let mut oa_tool_count = 0usize;
+    for line in bare_oa_sse.body.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(c) = v.pointer("/choices/0/delta/content").and_then(|x| x.as_str()) {
+                    oa_prose.push_str(c);
+                }
+                if let Some(arr) = v.pointer("/choices/0/delta/tool_calls").and_then(|x| x.as_array()) {
+                    oa_tool_count += arr.len();
+                }
+            }
+        }
+    }
+    assert_eq!(oa_prose.trim(), "Checking now.", "bare JSON leaked into OpenAI SSE prose: {oa_prose:?}");
+    assert_eq!(oa_tool_count, 1, "expected exactly 1 structured tool call in OpenAI SSE");
+
+    // --- P1.5: Anthropic SSE preserves late thoughts after text started + emits signature_delta ---
+    state.lock().unwrap().set_mode(MockTurnMode::TwoStepStream {
+        step1_text: "First answer part. ".into(),
+        step1_thought: "Initial thought.".into(),
+        step2_text: "First answer part. Second answer part.".into(),
+        step2_thought: "Initial thought.\nLate thought after text.".into(),
+    });
+    let late_th_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 1024,
+                "stream": true,
+                "thinking": {"type": "enabled", "budget_tokens": 8000},
+                "messages": [{"role": "user", "content": "Think across two steps"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(late_th_sse.status, 200);
+    assert!(late_th_sse.body.contains("Initial thought."), "missing initial thought:\n{}", late_th_sse.body);
+    assert!(late_th_sse.body.contains("Late thought after text."), "late thought after text was dropped:\n{}", late_th_sse.body);
+    assert!(late_th_sse.body.contains("signature_delta"), "missing signature_delta:\n{}", late_th_sse.body);
+    assert!(late_th_sse.body.contains("First answer part."));
+    assert!(late_th_sse.body.contains("Second answer part."));
 }

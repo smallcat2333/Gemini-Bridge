@@ -71,7 +71,34 @@ pub async fn stop_generation_reliable(tab: &CdpTab) -> bool {
         }
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    true
+    let still_showing = tab
+        .eval_json(&probe_script)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    !still_showing
+}
+
+/// Repeatedly attempt to click Gemini Web's Stop (`停止`) button on client cancellation,
+/// waiting briefly for a late-appearing Stop button right after Send, and returning `true`
+/// ONLY when Stop was actually clicked and confirmed disappeared within `max_wait`.
+pub async fn stop_generation_for_cancel(tab: &CdpTab, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if let Ok(true) = tokio::time::timeout(remaining, stop_generation_reliable(tab)).await {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left <= Duration::from_millis(40) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(80).min(left)).await;
+    }
 }
 
 /// Try clicking Gemini Web's in-page Regenerate / Redo (`重新生成` / `重试` / `↻`) button

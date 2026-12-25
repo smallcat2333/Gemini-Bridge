@@ -10,9 +10,10 @@ use crate::web::pool::{
     TurnCancelHandle, TurnRequest, TurnStreamChannels, WebPool, SUPPORTED_MODELS,
 };
 use crate::web::tool_bridge::{
-    build_tool_bridge_instructions_with_choice, extract_tool_calls_with_choice,
-    maybe_generate_local_title, parse_anthropic_tool_choice, parse_openai_tool_choice,
-    ParsedToolCall, ToolChoice, ToolChoiceDirective, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+    build_tool_bridge_instructions_with_choice, decorate_delta_prompt_with_tool_choice,
+    extract_tool_calls_with_choice, maybe_generate_local_title, parse_anthropic_tool_choice,
+    parse_openai_tool_choice, validate_tool_choice_result, ParsedToolCall, ToolChoice,
+    ToolChoiceDirective, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
 };
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -105,17 +106,35 @@ impl GatewayState {
 const SSE_DISCONNECT_GRACE_MS: u64 = 1800;
 const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 1;
 
-fn apply_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
-    );
-    let allow_headers = req_headers
+fn is_protocol_cors_path(path: &str) -> bool {
+    path == "/health"
+        || path == "/models"
+        || path == "/chat/completions"
+        || path == "/messages"
+        || path == "/messages/count_tokens"
+        || path.starts_with("/v1/")
+}
+
+fn is_trusted_console_origin(origin: &str, host_header: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.eq_ignore_ascii_case("tauri://localhost")
+        || trimmed.eq_ignore_ascii_case("http://tauri.localhost")
+        || trimmed.eq_ignore_ascii_case("https://tauri.localhost")
+    {
+        return true;
+    }
+    if let Some(host) = host_header.map(str::trim).filter(|h| !h.is_empty()) {
+        if trimmed.eq_ignore_ascii_case(&format!("http://{host}"))
+            || trimmed.eq_ignore_ascii_case(&format!("https://{host}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_allow_headers(req_headers: &HeaderMap) -> HeaderValue {
+    req_headers
         .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -125,8 +144,23 @@ fn apply_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
             HeaderValue::from_static(
                 "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, x-session-id, x-session-affinity, x-gemini-mode, x-gemini-thinking, x-gemini-permission-mode, x-gemini-account, x-gemini-include-thoughts, x-thinking-level, x-reasoning-effort",
             )
-        });
-    headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+        })
+}
+
+fn apply_protocol_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        resolve_allow_headers(req_headers),
+    );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("x-request-id, x-gemini-served-model, x-gemini-served-effort"),
@@ -137,16 +171,77 @@ fn apply_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
     );
 }
 
+fn apply_trusted_console_cors_headers(
+    resp: &mut Response,
+    origin: &str,
+    req_headers: &HeaderMap,
+) {
+    let headers = resp.headers_mut();
+    if let Ok(origin_val) = HeaderValue::from_str(origin.trim()) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        resolve_allow_headers(req_headers),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
+}
+
 async fn cors_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
     let req_headers = req.headers().clone();
-    if req.method() == Method::OPTIONS {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_headers(&mut resp, &req_headers);
+
+    if is_protocol_cors_path(&path) {
+        if req.method() == Method::OPTIONS {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            apply_protocol_cors_headers(&mut resp, &req_headers);
+            return resp;
+        }
+        let mut resp = next.run(req).await;
+        apply_protocol_cors_headers(&mut resp, &req_headers);
         return resp;
     }
-    let mut resp = next.run(req).await;
-    apply_cors_headers(&mut resp, &req_headers);
-    resp
+
+    // Management console & /api/* endpoints: never expose wildcard CORS to arbitrary web origins.
+    let origin = req_headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let host = req_headers.get(header::HOST).and_then(|v| v.to_str().ok());
+
+    if let Some(orig) = origin {
+        if !is_trusted_console_origin(orig, host) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": {
+                        "code": "FORBIDDEN_ORIGIN",
+                        "message": "Cross-origin access to local management API is forbidden"
+                    }
+                })),
+            )
+                .into_response();
+        }
+        if req.method() == Method::OPTIONS {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            apply_trusted_console_cors_headers(&mut resp, orig, &req_headers);
+            return resp;
+        }
+        let mut resp = next.run(req).await;
+        apply_trusted_console_cors_headers(&mut resp, orig, &req_headers);
+        return resp;
+    }
+
+    next.run(req).await
 }
 
 pub(crate) fn build_gateway_router(state: GatewayState) -> Router {
@@ -877,6 +972,45 @@ async fn cancel_and_reap_turn<T>(
     }
 }
 
+fn find_tool_stream_hold_pos(unstreamed: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut consider = |pos: usize| {
+        best = Some(match best {
+            Some(cur) => cur.min(pos),
+            None => pos,
+        });
+    };
+
+    if let Some(p) = unstreamed.find('`') {
+        consider(p);
+    }
+    if let Some(p) = unstreamed.find('{') {
+        consider(p);
+    }
+    for marker in ["Tree 代码", "Tree Code", "Copy path", "\nJSON\n", "\nJSON\r", "\rJSON\n", "\rJSON\r"] {
+        if let Some(p) = unstreamed.find(marker) {
+            consider(p);
+        }
+    }
+    if unstreamed.starts_with("JSON\n") || unstreamed.starts_with("JSON\r") {
+        consider(0);
+    }
+    if let Some(last_nl) = unstreamed.rfind(['\n', '\r']) {
+        let tail = unstreamed[last_nl + 1..].trim();
+        if tail.eq_ignore_ascii_case("json") || tail.eq_ignore_ascii_case("tree") {
+            consider(last_nl);
+        }
+    }
+    best
+}
+
+fn build_thinking_signature(thinking_text: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    "gemini-bridge-thinking-v1".hash(&mut hasher);
+    thinking_text.hash(&mut hasher);
+    format!("gb_sig_{:016x}", hasher.finish())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_streaming_turn(
     state: GatewayState,
@@ -891,6 +1025,11 @@ fn spawn_streaming_turn(
     user_agent: Option<String>,
 ) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
     let has_tools = !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None;
+    let mandatory_tool_choice = has_tools
+        && matches!(
+            tool_directive.choice,
+            ToolChoice::Required | ToolChoice::Specific(_)
+        );
     let include_thoughts = turn_req.include_thoughts;
     let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<String>();
@@ -926,7 +1065,7 @@ fn spawn_streaming_turn(
         let mut accumulated = String::new();
         let mut streamed_prose = String::new();
         let mut streamed_thoughts = String::new();
-        let mut hold_for_tool_fence = false;
+        let mut hold_for_tool_fence = mandatory_tool_choice;
         let mut emitted_any_plain = false;
 
         let forward_delta = |delta: String,
@@ -969,9 +1108,9 @@ fn spawn_streaming_turn(
             }
 
             let unstreamed = &accumulated[streamed_prose.len()..];
-            if let Some(backtick_pos) = unstreamed.find('`') {
-                if backtick_pos > 0 {
-                    let safe = unstreamed[..backtick_pos].to_string();
+            if let Some(trigger_pos) = find_tool_stream_hold_pos(unstreamed) {
+                if trigger_pos > 0 {
+                    let safe = unstreamed[..trigger_pos].to_string();
                     streamed_prose.push_str(&safe);
                     let _ = tx.send(Ok(TurnStreamItem::TextDelta(safe)));
                 }
@@ -1134,6 +1273,65 @@ fn spawn_streaming_turn(
                 } else {
                     (resp.content.clone(), Vec::new())
                 };
+
+                if let Err(violation_msg) =
+                    validate_tool_choice_result(&calls, &tool_specs, &tool_directive)
+                {
+                    let err = BridgeError::CaptureFailed(violation_msg);
+                    let final_effort = resp.effort_used.clone().or(trace_effort);
+                    let served_model = resp.model_used.clone();
+                    state.magpie_usage.record(&MagpieUsageRecord {
+                        session: trace_session.clone().unwrap_or_default(),
+                        native_session: native_session.clone(),
+                        response_id: Some(response_id),
+                        harness,
+                        provider_account: resp.account_display.clone(),
+                        requested_model: trace_model.clone(),
+                        served_model: served_model.clone(),
+                        effort: final_effort.clone(),
+                        status: error_http_status_code(&err),
+                        error: Some(err.to_string()),
+                        tries: resp.tries,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        duration_ms: resp.duration_ms,
+                        ttft_ms: resp.ttft_ms,
+                        stop_reason: String::new(),
+                        user_agent,
+                    });
+                    state
+                        .push_trace(TraceEntry {
+                            id: format!("tr_{}", Uuid::new_v4().simple()),
+                            ts: now_unix_ts(),
+                            protocol: protocol.to_string(),
+                            model: trace_model,
+                            served_model,
+                            effort: final_effort,
+                            account: resp.account_display,
+                            tries: resp.tries,
+                            input_tokens: resp.input_tokens,
+                            output_tokens: resp.output_tokens,
+                            session_key: trace_session,
+                            stream: true,
+                            used_incremental: resp.used_incremental,
+                            used_standby_tab: resp.used_standby_tab,
+                            task_mode_active: resp.task_mode_active,
+                            permission_mode: resp.permission_mode_used,
+                            permissions_handled: resp.permissions_handled,
+                            tool_calls_count: 0,
+                            ttft_ms: resp.ttft_ms,
+                            duration_ms: resp.duration_ms,
+                            status: "error".to_string(),
+                            error: Some(err.to_string()),
+                            input_preview: preview_text(&last_user_text, 120),
+                            output_preview: preview_text(&clean_text, 220),
+                            full_input: full_input_trace,
+                            full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                        })
+                        .await;
+                    let _ = item_tx.send(Err(err));
+                    return;
+                }
 
                 let remaining_thoughts = if include_thoughts {
                     match resp.thoughts.as_deref() {
@@ -1423,7 +1621,8 @@ async fn openai_chat_completions(
         build_openai_full_prompt_with_choice(&tool_specs, &tool_directive, &system_text, &non_sys_msgs);
     let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
 
-    let delta_prompt = build_openai_delta_prompt(&non_sys_msgs);
+    let delta_prompt = build_openai_delta_prompt(&non_sys_msgs)
+        .map(|d| decorate_delta_prompt_with_tool_choice(d, &tool_specs, &tool_directive));
     let (session_key, native_session) = resolve_session_identity(
         &headers,
         req.session_id.as_deref(),
@@ -1508,6 +1707,63 @@ async fn openai_chat_completions(
                 } else {
                     (resp.content, Vec::new())
                 };
+            if let Err(violation_msg) =
+                validate_tool_choice_result(&calls, &tool_specs, &tool_directive)
+            {
+                let err = BridgeError::CaptureFailed(violation_msg);
+                let final_effort = resp.effort_used.clone().or(effective_effort);
+                let served_model = resp.model_used.clone();
+                state.magpie_usage.record(&MagpieUsageRecord {
+                    session: session_key.clone().unwrap_or_default(),
+                    native_session,
+                    response_id: Some(response_id),
+                    harness,
+                    provider_account: resp.account_display.clone(),
+                    requested_model: req.model.clone(),
+                    served_model: served_model.clone(),
+                    effort: final_effort.clone(),
+                    status: error_http_status_code(&err),
+                    error: Some(err.to_string()),
+                    tries: resp.tries,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                    duration_ms: resp.duration_ms,
+                    ttft_ms: resp.ttft_ms,
+                    stop_reason: String::new(),
+                    user_agent,
+                });
+                state
+                    .push_trace(TraceEntry {
+                        id: format!("tr_{}", Uuid::new_v4().simple()),
+                        ts: now_unix_ts(),
+                        protocol: "openai".to_string(),
+                        model: req.model.clone(),
+                        served_model,
+                        effort: final_effort,
+                        account: resp.account_display,
+                        tries: resp.tries,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        session_key,
+                        stream: false,
+                        used_incremental: resp.used_incremental,
+                        used_standby_tab: resp.used_standby_tab,
+                        task_mode_active: resp.task_mode_active,
+                        permission_mode: resp.permission_mode_used,
+                        permissions_handled: resp.permissions_handled,
+                        tool_calls_count: 0,
+                        ttft_ms: resp.ttft_ms,
+                        duration_ms: resp.duration_ms,
+                        status: "error".to_string(),
+                        error: Some(err.to_string()),
+                        input_preview: preview_text(&last_user_text, 120),
+                        output_preview: preview_text(&clean_text, 220),
+                        full_input: full_input_trace,
+                        full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                    })
+                    .await;
+                return map_bridge_error_http(err);
+            }
             let thoughts = if include_thoughts { resp.thoughts } else { None };
             let stop_reason = if calls.is_empty() { "stop" } else { "tool_calls" };
             let final_effort = resp.effort_used.clone().or(effective_effort);
@@ -2172,11 +2428,12 @@ async fn anthropic_messages(
 
     let delta_prompt = req.messages.last().map(|m| {
         let raw = extract_text_content(&m.content);
-        if m.role == "user" && !raw.contains("[Tool Result ") {
+        let base = if m.role == "user" && !raw.contains("[Tool Result ") {
             raw
         } else {
             format_anthropic_message(m)
-        }
+        };
+        decorate_delta_prompt_with_tool_choice(base, &tool_specs, &tool_directive)
     });
 
     let (session_key, native_session) = resolve_session_identity(
@@ -2272,6 +2529,63 @@ async fn anthropic_messages(
                 } else {
                     (resp.content, Vec::new())
                 };
+            if let Err(violation_msg) =
+                validate_tool_choice_result(&calls, &tool_specs, &tool_directive)
+            {
+                let err = BridgeError::CaptureFailed(violation_msg);
+                let final_effort = resp.effort_used.clone().or(effective_effort);
+                let served_model = resp.model_used.clone();
+                state.magpie_usage.record(&MagpieUsageRecord {
+                    session: session_key.clone().unwrap_or_default(),
+                    native_session,
+                    response_id: Some(response_id),
+                    harness,
+                    provider_account: resp.account_display.clone(),
+                    requested_model: req.model.clone(),
+                    served_model: served_model.clone(),
+                    effort: final_effort.clone(),
+                    status: error_http_status_code(&err),
+                    error: Some(err.to_string()),
+                    tries: resp.tries,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                    duration_ms: resp.duration_ms,
+                    ttft_ms: resp.ttft_ms,
+                    stop_reason: String::new(),
+                    user_agent,
+                });
+                state
+                    .push_trace(TraceEntry {
+                        id: format!("tr_{}", Uuid::new_v4().simple()),
+                        ts: now_unix_ts(),
+                        protocol: "anthropic".to_string(),
+                        model: req.model.clone(),
+                        served_model,
+                        effort: final_effort,
+                        account: resp.account_display,
+                        tries: resp.tries,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        session_key,
+                        stream: false,
+                        used_incremental: resp.used_incremental,
+                        used_standby_tab: resp.used_standby_tab,
+                        task_mode_active: resp.task_mode_active,
+                        permission_mode: resp.permission_mode_used,
+                        permissions_handled: resp.permissions_handled,
+                        tool_calls_count: 0,
+                        ttft_ms: resp.ttft_ms,
+                        duration_ms: resp.duration_ms,
+                        status: "error".to_string(),
+                        error: Some(err.to_string()),
+                        input_preview: preview_text(&last_user_text, 120),
+                        output_preview: preview_text(&clean_text, 220),
+                        full_input: full_input_trace,
+                        full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
+                    })
+                    .await;
+                return map_bridge_error_http(err);
+            }
             let thoughts = if include_thoughts { resp.thoughts } else { None };
             let stop_reason = if calls.is_empty() { "end_turn" } else { "tool_use" };
             let final_effort = resp.effort_used.clone().or(effective_effort);
@@ -2437,6 +2751,7 @@ fn build_anthropic_live_sse(
         first: Option<TurnStreamItem>,
         started_msg: bool,
         thinking_block_open: bool,
+        current_thinking_buf: String,
         text_block_open: bool,
         next_block_idx: usize,
         done: bool,
@@ -2470,6 +2785,7 @@ fn build_anthropic_live_sse(
     let ensure_thinking_block_open = |st: &mut AnthropicSseState| {
         if !st.thinking_block_open {
             st.thinking_block_open = true;
+            st.current_thinking_buf.clear();
             let idx = st.next_block_idx;
             st.pending
                 .push_back(Event::default().event("content_block_start").data(
@@ -2486,11 +2802,22 @@ fn build_anthropic_live_sse(
     let close_thinking_block_if_open = |st: &mut AnthropicSseState| {
         if st.thinking_block_open {
             let idx = st.next_block_idx;
+            let sig = build_thinking_signature(&st.current_thinking_buf);
+            st.pending
+                .push_back(Event::default().event("content_block_delta").data(
+                    json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "signature_delta", "signature": sig }
+                    })
+                    .to_string(),
+                ));
             st.pending
                 .push_back(Event::default().event("content_block_stop").data(
                     json!({ "type": "content_block_stop", "index": idx }).to_string(),
                 ));
             st.thinking_block_open = false;
+            st.current_thinking_buf.clear();
             st.next_block_idx += 1;
         }
     };
@@ -2508,6 +2835,18 @@ fn build_anthropic_live_sse(
                     })
                     .to_string(),
                 ));
+        }
+    };
+
+    let close_text_block_if_open = |st: &mut AnthropicSseState| {
+        if st.text_block_open {
+            let idx = st.next_block_idx;
+            st.pending
+                .push_back(Event::default().event("content_block_stop").data(
+                    json!({ "type": "content_block_stop", "index": idx }).to_string(),
+                ));
+            st.text_block_open = false;
+            st.next_block_idx += 1;
         }
     };
 
@@ -2534,10 +2873,12 @@ fn build_anthropic_live_sse(
         match item {
             TurnStreamItem::Meta { .. } => {}
             TurnStreamItem::ThoughtDelta(thought) => {
-                if thought.is_empty() || st.text_block_open {
+                if thought.is_empty() {
                     return;
                 }
+                close_text_block_if_open(st);
                 ensure_thinking_block_open(st);
+                st.current_thinking_buf.push_str(&thought);
                 let idx = st.next_block_idx;
                 st.pending
                     .push_back(Event::default().event("content_block_delta").data(
@@ -2575,8 +2916,10 @@ fn build_anthropic_live_sse(
                 input_tokens: _,
                 output_tokens,
             } => {
-                if !remaining_thoughts.is_empty() && !st.text_block_open {
+                if !remaining_thoughts.is_empty() {
+                    close_text_block_if_open(st);
                     ensure_thinking_block_open(st);
+                    st.current_thinking_buf.push_str(&remaining_thoughts);
                     let idx = st.next_block_idx;
                     st.pending
                         .push_back(Event::default().event("content_block_delta").data(
@@ -2590,7 +2933,9 @@ fn build_anthropic_live_sse(
                 }
                 close_thinking_block_if_open(st);
 
-                if !remaining_text.is_empty() || (tool_calls.is_empty() && !st.text_block_open) {
+                if !remaining_text.is_empty()
+                    || (tool_calls.is_empty() && !st.text_block_open && st.next_block_idx == 0)
+                {
                     ensure_text_block_open(st);
                     if !remaining_text.is_empty() {
                         let idx = st.next_block_idx;
@@ -2606,15 +2951,7 @@ fn build_anthropic_live_sse(
                     }
                 }
 
-                if st.text_block_open {
-                    let idx = st.next_block_idx;
-                    st.pending
-                        .push_back(Event::default().event("content_block_stop").data(
-                            json!({ "type": "content_block_stop", "index": idx }).to_string(),
-                        ));
-                    st.text_block_open = false;
-                    st.next_block_idx += 1;
-                }
+                close_text_block_if_open(st);
 
                 for call in &tool_calls {
                     let idx = st.next_block_idx;
@@ -2682,6 +3019,7 @@ fn build_anthropic_live_sse(
         first: queued_first,
         started_msg: false,
         thinking_block_open: false,
+        current_thinking_buf: String::new(),
         text_block_open: false,
         next_block_idx: 0,
         done: false,
@@ -2754,7 +3092,8 @@ fn build_anthropic_sync_or_static_response(
 
     let mut content_blocks: Vec<Value> = Vec::new();
     if let Some(th) = thoughts.filter(|s| !s.trim().is_empty()) {
-        content_blocks.push(json!({ "type": "thinking", "thinking": th }));
+        let sig = build_thinking_signature(&th);
+        content_blocks.push(json!({ "type": "thinking", "thinking": th, "signature": sig }));
     }
     if !text.is_empty() || tool_calls.is_empty() {
         content_blocks.push(json!({ "type": "text", "text": text }));
@@ -2805,6 +3144,11 @@ fn build_anthropic_sync_or_static_response(
         let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("text");
         if block_type == "thinking" {
             let th = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+            let sig = block
+                .get("signature")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| build_thinking_signature(th));
             events.push(Ok(Event::default().event("content_block_start").data(
                 json!({
                     "type": "content_block_start",
@@ -2818,6 +3162,14 @@ fn build_anthropic_sync_or_static_response(
                     "type": "content_block_delta",
                     "index": idx,
                     "delta": { "type": "thinking_delta", "thinking": th }
+                })
+                .to_string(),
+            )));
+            events.push(Ok(Event::default().event("content_block_delta").data(
+                json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": { "type": "signature_delta", "signature": sig }
                 })
                 .to_string(),
             )));
@@ -3060,6 +3412,7 @@ fn extract_text_content(val: &Value) -> String {
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match kind {
                     "text" => item.get("text").and_then(|v| v.as_str()).map(String::from),
+                    "thinking" | "redacted_thinking" => None,
                     "tool_result" => {
                         let id = item.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
                         let inner = item
@@ -3759,17 +4112,25 @@ mod tests {
         let anth_json: Value = serde_json::from_slice(&anth_bytes).unwrap();
         assert_eq!(anth_json["content"][0]["type"], json!("thinking"));
         assert_eq!(anth_json["content"][0]["thinking"], json!("Deep thought"));
+        assert!(
+            anth_json["content"][0]["signature"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "Anthropic thinking block must include non-empty signature"
+        );
         assert_eq!(anth_json["content"][1]["type"], json!("text"));
         assert_eq!(anth_json["content"][1]["text"], json!("Concise reply"));
 
-        // Anthropic live SSE streams thinking block (index 0) then text block (index 1)
+        // Anthropic live SSE streams thinking block (index 0) -> text (index 1) -> late thinking (index 2) -> text (index 3)
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(Ok(TurnStreamItem::ThoughtDelta("Part A ".into()))).unwrap();
         tx.send(Ok(TurnStreamItem::TextDelta("Hello".into()))).unwrap();
+        tx.send(Ok(TurnStreamItem::ThoughtDelta("Late thought ".into())))
+            .unwrap();
         tx.send(Ok(TurnStreamItem::Completed {
             served_model: "gemini-4-neon".into(),
             served_effort: Some("high".into()),
-            remaining_thoughts: String::new(),
+            remaining_thoughts: "Tail thought".into(),
             remaining_text: " world".into(),
             tool_calls: Vec::new(),
             input_tokens: 12,
@@ -3796,10 +4157,44 @@ mod tests {
         .unwrap();
         assert!(sse_text.contains("\"type\":\"thinking\""), "sse_text:\n{sse_text}");
         assert!(sse_text.contains("\"type\":\"thinking_delta\""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"type\":\"signature_delta\""), "sse_text:\n{sse_text}");
         assert!(sse_text.contains("\"thinking\":\"Part A \""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"thinking\":\"Late thought \""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"thinking\":\"Tail thought\""), "sse_text:\n{sse_text}");
         assert!(sse_text.contains("\"type\":\"text_delta\""), "sse_text:\n{sse_text}");
         assert!(sse_text.contains("\"text\":\"Hello\""), "sse_text:\n{sse_text}");
         assert!(sse_text.contains("\"text\":\" world\""), "sse_text:\n{sse_text}");
+
+        // Anthropic multi-turn history containing prior thinking + tool_use + tool_result skips thinking text
+        let anth_hist_msgs = vec![
+            AnthropicMessage {
+                role: "user".into(),
+                content: json!("Inspect Cargo.toml"),
+            },
+            AnthropicMessage {
+                role: "assistant".into(),
+                content: json!([
+                    {"type": "thinking", "thinking": "secret internal thought", "signature": "gb_sig_123"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "Cargo.toml"}}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".into(),
+                content: json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "[package]"}
+                ]),
+            },
+        ];
+        let anth_prompt = build_anthropic_full_prompt(&[], "", &anth_hist_msgs);
+        assert!(!anth_prompt.contains("secret internal thought"));
+        assert!(anth_prompt.contains("[Assistant Tool Call read (toolu_1)]"));
+        assert!(anth_prompt.contains("[Tool Result toolu_1]"));
+
+        // Stream hold trigger catches bare JSON `{` after prose prefix
+        assert_eq!(
+            find_tool_stream_hold_pos("Checking now. {\"tool_calls\":[]}"),
+            Some("Checking now. ".len())
+        );
 
         // OpenAI live SSE streams reasoning_content delta then content delta
         let (otx, orx) = mpsc::unbounded_channel();
@@ -3914,6 +4309,95 @@ mod tests {
         let json_tools: Value =
             serde_json::from_str(ok_tools.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
         assert!(json_tools["input_tokens"].as_u64().unwrap_or(0) > tokens);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn default_no_apikey_gateway_blocks_untrusted_cross_origin_management_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pool = WebPool::dummy_for_test();
+        let usage = Arc::new(MagpieUsageWriter::new(false, None));
+        // Default launch: NO API key configured!
+        let state = GatewayState::new(pool, usage, true, None);
+        let app = build_gateway_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let send_raw = |raw_req: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+                .await
+                .expect("HTTP response within 5s")
+                .unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        };
+
+        // 1. Untrusted Origin on GET /api/traces -> 403 Forbidden, NO Access-Control-Allow-Origin
+        let evil_get = send_raw(format!(
+            "GET /api/traces HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(evil_get.starts_with("HTTP/1.1 403"), "expected 403, got:\n{evil_get}");
+        assert!(!evil_get.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 2. Untrusted Origin on POST /api/permissions/mode -> 403 Forbidden (blocks simple CSRF too)
+        let perm_body = r#"{"mode":"deny"}"#;
+        let evil_post = send_raw(format!(
+            "POST /api/permissions/mode HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr.port(),
+            perm_body.len(),
+            perm_body
+        ))
+        .await;
+        assert!(evil_post.starts_with("HTTP/1.1 403"), "expected 403, got:\n{evil_post}");
+        assert!(!evil_post.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 3. Untrusted Origin on OPTIONS /api/permissions/mode -> 403 Forbidden
+        let evil_opt = send_raw(format!(
+            "OPTIONS /api/permissions/mode HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(evil_opt.starts_with("HTTP/1.1 403"), "expected 403, got:\n{evil_opt}");
+        assert!(!evil_opt.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // 4. Local non-browser caller (no Origin) still accesses /api/permissions and confirms mode unchanged ("bypass")
+        let local_perm = send_raw(format!(
+            "GET /api/permissions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(local_perm.starts_with("HTTP/1.1 200"), "local /api/permissions failed:\n{local_perm}");
+        assert!(local_perm.contains("\"permission_mode\":\"bypass\""));
+        assert!(!local_perm.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+
+        // 5. Same-origin console & Tauri harness Origin are allowed on /api/status (echoed origin, never *)
+        let tauri_resp = send_raw(format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://tauri.localhost\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(tauri_resp.starts_with("HTTP/1.1 200"));
+        assert!(tauri_resp.to_ascii_lowercase().contains("access-control-allow-origin: http://tauri.localhost"));
+
+        // 6. Protocol endpoints still allow cross-origin browser SDKs with wildcard CORS
+        let proto_opt = send_raw(format!(
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(proto_opt.starts_with("HTTP/1.1 204"));
+        assert!(proto_opt.to_ascii_lowercase().contains("access-control-allow-origin: *"));
 
         server.abort();
     }

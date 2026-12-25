@@ -11,9 +11,9 @@ use crate::web::permissions::{
     PermissionMode, FINGERPRINT_COOLDOWN_MS, MAX_AUTO_APPROVALS_PER_TURN,
 };
 use crate::web::stall::{
-    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs, stop_generation_reliable,
-    try_click_continue_button, try_click_regenerate_button, DomProgressSnapshot,
-    DomProgressTracker, WaitStreamOutcome,
+    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs, stop_generation_for_cancel,
+    stop_generation_reliable, try_click_continue_button, try_click_regenerate_button,
+    DomProgressSnapshot, DomProgressTracker, WaitStreamOutcome,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -320,9 +320,99 @@ struct ManagedTabSlot {
     last_used: Instant,
 }
 
+struct TabSlotCheckoutGuard {
+    slot_id: usize,
+    tab: CdpTab,
+    tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
+    submitted_prompt: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl TabSlotCheckoutGuard {
+    fn new(slot_id: usize, tab: CdpTab, tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>) -> Self {
+        Self {
+            slot_id,
+            tab,
+            tab_slots,
+            submitted_prompt: Arc::new(AtomicBool::new(false)),
+            armed: true,
+        }
+    }
+
+    fn mark_submitted(&self) {
+        self.submitted_prompt.store(true, Ordering::SeqCst);
+    }
+
+    fn was_submitted(&self) -> bool {
+        self.submitted_prompt.load(Ordering::SeqCst)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TabSlotCheckoutGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let slot_id = self.slot_id;
+        let tab = self.tab.clone();
+        let tab_slots = Arc::clone(&self.tab_slots);
+        let submitted = self.submitted_prompt.load(Ordering::SeqCst);
+
+        if !submitted {
+            if let Ok(mut slots) = tab_slots.try_lock() {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                    s.in_use = false;
+                    s.last_used = Instant::now();
+                }
+                return;
+            }
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut should_close = false;
+                if submitted {
+                    let stopped =
+                        stop_generation_for_cancel(&tab, Duration::from_millis(800)).await;
+                    if !stopped {
+                        should_close = true;
+                    }
+                }
+                let removed_tab = {
+                    let mut slots = tab_slots.lock().await;
+                    if should_close {
+                        slots
+                            .iter()
+                            .position(|s| s.id == slot_id)
+                            .map(|pos| slots.remove(pos).tab)
+                    } else {
+                        if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                            s.in_use = false;
+                            if submitted {
+                                s.current_session = None;
+                                s.is_blank = false;
+                            }
+                            s.last_used = Instant::now();
+                        }
+                        None
+                    }
+                };
+                if let Some(t) = removed_tab {
+                    t.close().await;
+                }
+            });
+        }
+    }
+}
+
 struct CheckedOutSlot {
     slot_id: usize,
     tab: CdpTab,
+    guard: TabSlotCheckoutGuard,
     is_new_chat: bool,
     used_reused_tab: bool,
     composer_verified: bool,
@@ -355,7 +445,7 @@ pub struct WebPool {
     max_tabs: usize,
     semaphore: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Arc<Mutex<SessionBinding>>>>,
-    tab_slots: Mutex<Vec<ManagedTabSlot>>,
+    tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
     next_slot_id: AtomicUsize,
     self_weak: OnceLock<Weak<Self>>,
     last_send_at: Mutex<Option<Instant>>,
@@ -454,7 +544,7 @@ impl WebPool {
             max_tabs,
             semaphore: Arc::new(Semaphore::new(max_conc)),
             sessions: Mutex::new(HashMap::new()),
-            tab_slots: Mutex::new(initial_slots),
+            tab_slots: Arc::new(Mutex::new(initial_slots)),
             next_slot_id: AtomicUsize::new(next_id),
             self_weak: OnceLock::new(),
             last_send_at: Mutex::new(None),
@@ -497,7 +587,7 @@ impl WebPool {
             max_tabs: 1,
             semaphore: Arc::new(Semaphore::new(1)),
             sessions: Mutex::new(HashMap::new()),
-            tab_slots: Mutex::new(Vec::new()),
+            tab_slots: Arc::new(Mutex::new(Vec::new())),
             next_slot_id: AtomicUsize::new(1),
             self_weak: OnceLock::new(),
             last_send_at: Mutex::new(None),
@@ -689,6 +779,7 @@ impl WebPool {
         session_key: Option<&str>,
         saved_chat_url: Option<&str>,
         deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
     ) -> Result<CheckedOutSlot, BridgeError> {
         enum PickAction {
             /// Exact same session already loaded in this idle tab (0ms hit).
@@ -831,10 +922,18 @@ impl WebPool {
                 tab,
                 prev_task_mode,
             } => {
+                let mut guard =
+                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during tab checkout".into(),
+                    ));
+                }
                 if composer_is_ready(&tab).await {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: false,
                         used_reused_tab: true,
                         composer_verified: true,
@@ -845,6 +944,7 @@ impl WebPool {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: false,
                         used_reused_tab: true,
                         composer_verified: false,
@@ -852,18 +952,28 @@ impl WebPool {
                     });
                 }
                 // Dead tab: remove slot and replace with a fresh tab.
+                guard.disarm();
                 self.remove_slot(slot_id).await;
-                self.open_new_slot(account, saved_chat_url, deadline).await
+                self.open_new_slot(account, saved_chat_url, deadline, cancel)
+                    .await
             }
             PickAction::ReuseBlank {
                 slot_id,
                 tab,
                 prev_task_mode,
             } => {
+                let mut guard =
+                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during blank tab checkout".into(),
+                    ));
+                }
                 if composer_is_ready(&tab).await {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: true,
                         used_reused_tab: true,
                         composer_verified: true,
@@ -874,30 +984,44 @@ impl WebPool {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: true,
                         used_reused_tab: true,
                         composer_verified: false,
                         prev_task_mode_active: prev_task_mode,
                     });
                 }
+                guard.disarm();
                 self.remove_slot(slot_id).await;
-                self.open_new_slot(account, None, deadline).await
+                self.open_new_slot(account, None, deadline, cancel).await
             }
             PickAction::ReuseIdleSameAccount { slot_id, tab } => {
+                let mut guard =
+                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected before reusing idle tab".into(),
+                    ));
+                }
                 if !tab_is_alive(&tab).await {
+                    guard.disarm();
                     self.remove_slot(slot_id).await;
-                    return self.open_new_slot(account, saved_chat_url, deadline).await;
+                    return self
+                        .open_new_slot(account, saved_chat_url, deadline, cancel)
+                        .await;
                 }
                 if let Some(url) = saved_chat_url {
                     debug!("Reusing slot #{slot_id} in-place for saved chat {url}");
                     if let Err(e) = tab.navigate(url).await {
+                        guard.disarm();
                         self.release_slot_idle(slot_id).await;
                         return Err(e);
                     }
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    sleep_cancellable(Duration::from_millis(450), cancel).await?;
                     Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: false,
                         used_reused_tab: true,
                         composer_verified: false,
@@ -907,16 +1031,20 @@ impl WebPool {
                     // Click in-page「临时对话」or「新对话」SPA button instead of creating a new tab!
                     let prefer_temp = self.temporary_chat_enabled();
                     debug!("Reusing slot #{slot_id} via in-page New Chat button (temp_chat={prefer_temp})");
-                    match click_new_chat_button(&tab, &account.app_url, prefer_temp, deadline).await {
+                    match click_new_chat_button(&tab, &account.app_url, prefer_temp, deadline, cancel)
+                        .await
+                    {
                         Ok(composer_ready) => Ok(CheckedOutSlot {
                             slot_id,
                             tab,
+                            guard,
                             is_new_chat: true,
                             used_reused_tab: true,
                             composer_verified: composer_ready,
                             prev_task_mode_active: false,
                         }),
                         Err(e) => {
+                            guard.disarm();
                             self.release_slot_idle(slot_id).await;
                             Err(e)
                         }
@@ -924,18 +1052,34 @@ impl WebPool {
                 }
             }
             PickAction::ReuseIdleOtherAccount { slot_id, tab } => {
+                let mut guard =
+                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected before cross-account tab reuse".into(),
+                    ));
+                }
                 if !tab_is_alive(&tab).await {
+                    guard.disarm();
                     self.remove_slot(slot_id).await;
-                    return self.open_new_slot(account, saved_chat_url, deadline).await;
+                    return self
+                        .open_new_slot(account, saved_chat_url, deadline, cancel)
+                        .await;
                 }
                 let jitter_ms = random_jitter_ms(TAB_OPEN_JITTER_MIN_MS, TAB_OPEN_JITTER_MAX_MS);
-                sleep_until_or_deadline(Duration::from_millis(jitter_ms), deadline).await?;
+                sleep_until_or_deadline_cancellable(
+                    Duration::from_millis(jitter_ms),
+                    deadline,
+                    cancel,
+                )
+                .await?;
                 let target_url = saved_chat_url.unwrap_or(&account.app_url);
                 if let Err(e) = tab.navigate(target_url).await {
+                    guard.disarm();
                     self.release_slot_idle(slot_id).await;
                     return Err(e);
                 }
-                tokio::time::sleep(Duration::from_millis(450)).await;
+                sleep_cancellable(Duration::from_millis(450), cancel).await?;
                 {
                     let mut slots = self.tab_slots.lock().await;
                     if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
@@ -947,6 +1091,7 @@ impl WebPool {
                 Ok(CheckedOutSlot {
                     slot_id,
                     tab,
+                    guard,
                     is_new_chat: saved_chat_url.is_none(),
                     used_reused_tab: true,
                     composer_verified: false,
@@ -954,7 +1099,8 @@ impl WebPool {
                 })
             }
             PickAction::CreateNewSlot => {
-                self.open_new_slot(account, saved_chat_url, deadline).await
+                self.open_new_slot(account, saved_chat_url, deadline, cancel)
+                    .await
             }
         }
     }
@@ -964,11 +1110,13 @@ impl WebPool {
         account: &AccountTarget,
         saved_chat_url: Option<&str>,
         deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
     ) -> Result<CheckedOutSlot, BridgeError> {
         // Stagger new tab creation with 1~3s random jitter to avoid anti-bot bursts.
         let jitter_ms = random_jitter_ms(TAB_OPEN_JITTER_MIN_MS, TAB_OPEN_JITTER_MAX_MS);
         debug!("Opening new managed tab slot after {jitter_ms}ms jitter");
-        sleep_until_or_deadline(Duration::from_millis(jitter_ms), deadline).await?;
+        sleep_until_or_deadline_cancellable(Duration::from_millis(jitter_ms), deadline, cancel)
+            .await?;
 
         let target_url = saved_chat_url.unwrap_or(&account.app_url);
         let tab = self.browser.create_tab(target_url).await?;
@@ -987,9 +1135,11 @@ impl WebPool {
                 last_used: Instant::now(),
             });
         }
+        let guard = TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
         Ok(CheckedOutSlot {
             slot_id,
             tab,
+            guard,
             is_new_chat: saved_chat_url.is_none(),
             used_reused_tab: false,
             composer_verified: false,
@@ -1026,6 +1176,8 @@ impl WebPool {
         account_id: &str,
         session_key: Option<&str>,
         exec_res: &Result<TurnResponse, BridgeError>,
+        submitted_prompt: bool,
+        stop_confirmed: bool,
     ) {
         match exec_res {
             Ok(resp) => {
@@ -1040,6 +1192,13 @@ impl WebPool {
                     s.last_used = Instant::now();
                 }
             }
+            Err(BridgeError::Cancelled(_)) if submitted_prompt && !stop_confirmed => {
+                warn!(
+                    "Closing tab slot #{slot_id} ({}) on cancel because in-page Stop was not confirmed",
+                    tab.target_id
+                );
+                self.remove_slot(slot_id).await;
+            }
             Err(BridgeError::Blocked { reason, detail }) if reason == "CAPTCHA_REQUIRED" => {
                 self.activate_captcha_cooldown(detail).await;
                 let mut slots = self.tab_slots.lock().await;
@@ -1051,7 +1210,6 @@ impl WebPool {
                 }
             }
             Err(_) => {
-                // Keep the tab in the pool if still alive so we don't churn tabs; close only if dead.
                 let alive = tokio::time::timeout(Duration::from_millis(250), tab_is_alive(tab))
                     .await
                     .unwrap_or(false);
@@ -1059,8 +1217,10 @@ impl WebPool {
                     let mut slots = self.tab_slots.lock().await;
                     if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                         s.in_use = false;
-                        s.current_session = None;
-                        s.is_blank = false;
+                        if submitted_prompt {
+                            s.current_session = None;
+                            s.is_blank = false;
+                        }
                         s.last_used = Instant::now();
                     }
                 } else {
@@ -1492,10 +1652,12 @@ impl WebPool {
                 req.session_key.as_deref(),
                 saved_chat_url.as_deref(),
                 deadline,
+                cancel,
             )
             .await?;
         let slot_id = checked.slot_id;
         let tab = checked.tab;
+        let mut slot_guard = checked.guard;
         let is_new_chat = checked.is_new_chat;
         let used_standby_tab = checked.used_reused_tab;
         let composer_verified = checked.composer_verified;
@@ -1504,6 +1666,7 @@ impl WebPool {
             .map(|b| b.task_mode_active)
             .unwrap_or(checked.prev_task_mode_active);
         let host = self.browser.host_info();
+        let mut stop_confirmed = false;
 
         let exec_res = async {
             if is_turn_cancelled(cancel) {
@@ -1526,7 +1689,7 @@ impl WebPool {
             }
 
             if is_new_chat && self.temporary_chat_enabled() {
-                let _ = ensure_temporary_chat(&tab, deadline).await;
+                let _ = ensure_temporary_chat(&tab, deadline, cancel).await?;
             }
 
             let task_mode_active = if is_new_chat {
@@ -1609,14 +1772,39 @@ impl WebPool {
                 effective_thinking.as_deref(),
             );
 
+            slot_guard.mark_submitted();
             submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold).await?;
-            let pre_served_effort = resolve_wire_thinking_level(
-                &tab,
-                effective_thinking.as_deref(),
-                task_mode_active,
-                &pre_served_model,
-            )
-            .await;
+            if is_turn_cancelled(cancel) {
+                info!(
+                    "SSE client disconnected right after prompt submission; stopping tab {}",
+                    tab.target_id
+                );
+                stop_confirmed =
+                    stop_generation_for_cancel(&tab, Duration::from_millis(1200)).await;
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected right after prompt submission".into(),
+                ));
+            }
+            let pre_served_effort = tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected while resolving wire effort; stopping tab {}",
+                        tab.target_id
+                    );
+                    stop_confirmed =
+                        stop_generation_for_cancel(&tab, Duration::from_millis(1200)).await;
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected after prompt submission".into(),
+                    ));
+                }
+                eff = resolve_wire_thinking_level(
+                    &tab,
+                    effective_thinking.as_deref(),
+                    task_mode_active,
+                    &pre_served_model,
+                ) => eff,
+            };
             if let Some(mtx) = meta_tx {
                 let _ = mtx.send((pre_served_model.clone(), pre_served_effort.clone()));
             }
@@ -1629,6 +1817,7 @@ impl WebPool {
                 thought_tx,
                 req.include_thoughts,
                 cancel,
+                &mut stop_confirmed,
                 emitted_any,
                 &account.id,
                 &req.model,
@@ -1687,7 +1876,7 @@ impl WebPool {
                             wait_for_composer(&tab, deadline).await?;
                         }
                         if self.temporary_chat_enabled() {
-                            let _ = ensure_temporary_chat(&tab, deadline).await;
+                            let _ = ensure_temporary_chat(&tab, deadline, cancel).await?;
                         }
                         if task_mode_active {
                             let _ = ensure_task_mode(&tab, host.kind.is_gemini_desktop()).await;
@@ -1729,6 +1918,7 @@ impl WebPool {
                         thought_tx,
                         req.include_thoughts,
                         cancel,
+                        &mut stop_confirmed,
                         emitted_any,
                         &account.id,
                         &req.model,
@@ -1817,6 +2007,7 @@ impl WebPool {
                         thought_tx,
                         req.include_thoughts,
                         cancel,
+                        &mut stop_confirmed,
                         emitted_any,
                         &account.id,
                         &req.model,
@@ -1903,12 +2094,16 @@ impl WebPool {
         }
         .await;
 
+        let submitted_prompt = slot_guard.was_submitted();
+        slot_guard.disarm();
         self.checkin_tab_slot(
             slot_id,
             &tab,
             &account.id,
             req.session_key.as_deref(),
             &exec_res,
+            submitted_prompt,
+            stop_confirmed,
         )
         .await;
 
@@ -2758,6 +2953,7 @@ fn random_jitter_ms(min_ms: u64, max_ms: u64) -> u64 {
     min_ms + (raw % (max_ms - min_ms + 1))
 }
 
+#[allow(dead_code)]
 async fn sleep_until_or_deadline(dur: Duration, deadline: Instant) -> Result<(), BridgeError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -2772,6 +2968,58 @@ async fn sleep_until_or_deadline(dur: Duration, deadline: Instant) -> Result<(),
     }
     tokio::time::sleep(dur).await;
     Ok(())
+}
+
+async fn sleep_cancellable(
+    dur: Duration,
+    cancel: &mut Option<TurnCancelToken>,
+) -> Result<(), BridgeError> {
+    if is_turn_cancelled(cancel) {
+        return Err(BridgeError::Cancelled(
+            "Client disconnected during tab preparation".into(),
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_turn_cancelled(cancel) => {
+            Err(BridgeError::Cancelled(
+                "Client disconnected during tab preparation".into(),
+            ))
+        }
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
+}
+
+async fn sleep_until_or_deadline_cancellable(
+    dur: Duration,
+    deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
+) -> Result<(), BridgeError> {
+    if is_turn_cancelled(cancel) {
+        return Err(BridgeError::Cancelled(
+            "Client disconnected before jitter completed".into(),
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(BridgeError::Timeout(
+            "Operation timed out before jitter completed".into(),
+        ));
+    }
+    if dur >= remaining {
+        return Err(BridgeError::Timeout(
+            "Operation timed out during anti-bot jitter".into(),
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_turn_cancelled(cancel) => {
+            Err(BridgeError::Cancelled(
+                "Client disconnected during anti-bot jitter".into(),
+            ))
+        }
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
 }
 
 fn is_sorry_url(url: &str) -> bool {
@@ -2966,9 +3214,18 @@ const EXPAND_SIDEBAR_IF_COLLAPSED_JS: &str = r#"(() => {
 /// Attempt to switch the current tab into Gemini Web's Temporary Chat (临时对话) mode
 /// so automated conversations do not clutter sidebar Recent history.
 /// Returns `true` if Temporary Chat is active (and composer is ready with 0 replies).
-async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
+async fn ensure_temporary_chat(
+    tab: &CdpTab,
+    deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
+) -> Result<bool, BridgeError> {
+    if is_turn_cancelled(cancel) {
+        return Err(BridgeError::Cancelled(
+            "Client disconnected before temporary chat switch".into(),
+        ));
+    }
     if count_model_responses(tab).await.unwrap_or(1) == 0 && is_temporary_chat_active(tab).await {
-        return true;
+        return Ok(true);
     }
 
     let mut res = tab.eval_json(CLICK_TEMP_CHAT_JS).await.unwrap_or(Value::Null);
@@ -2981,24 +3238,24 @@ async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            sleep_cancellable(Duration::from_millis(220), cancel).await?;
             res = tab.eval_json(CLICK_TEMP_CHAT_JS).await.unwrap_or(Value::Null);
         }
     }
 
     if !res.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return false;
+        return Ok(false);
     }
 
     let wait_until = (Instant::now() + Duration::from_secs(3)).min(deadline);
     let mut tried_cdp_click = false;
     while Instant::now() < wait_until {
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        sleep_cancellable(Duration::from_millis(160), cancel).await?;
         let replies = count_model_responses(tab).await.unwrap_or(1);
         if replies == 0 && composer_is_ready(tab).await && is_temporary_chat_active(tab).await {
-            tokio::time::sleep(Duration::from_millis(180)).await;
+            sleep_cancellable(Duration::from_millis(180), cancel).await?;
             debug!("Temporary Chat (临时对话) activated on tab {}", tab.target_id);
-            return true;
+            return Ok(true);
         }
         if !tried_cdp_click {
             tried_cdp_click = true;
@@ -3011,7 +3268,7 @@ async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
             }
         }
     }
-    count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await
+    Ok(count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await)
 }
 
 /// Switch an existing Gemini Web tab to a fresh blank conversation by clicking the in-page
@@ -3022,9 +3279,10 @@ async fn click_new_chat_button(
     app_url: &str,
     prefer_temp_chat: bool,
     deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
 ) -> Result<bool, BridgeError> {
     if prefer_temp_chat {
-        if ensure_temporary_chat(tab, deadline).await {
+        if ensure_temporary_chat(tab, deadline, cancel).await? {
             return Ok(true);
         }
         debug!(
@@ -3088,10 +3346,10 @@ async fn click_new_chat_button(
         let wait_until = (Instant::now() + Duration::from_secs(4)).min(deadline);
         let mut tried_cdp_click = false;
         while Instant::now() < wait_until {
-            tokio::time::sleep(Duration::from_millis(160)).await;
+            sleep_cancellable(Duration::from_millis(160), cancel).await?;
             if count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await {
                 // Brief settle so Angular finishes binding the fresh composer before submit_prompt.
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                sleep_cancellable(Duration::from_millis(180), cancel).await?;
                 debug!(
                     "In-page「新对话」SPA switch succeeded on tab {}",
                     tab.target_id
@@ -4072,6 +4330,7 @@ async fn wait_for_reply_stream(
     thought_tx: Option<&mpsc::UnboundedSender<String>>,
     include_thoughts: bool,
     cancel: &mut Option<TurnCancelToken>,
+    stop_confirmed: &mut bool,
     emitted_any: &mut bool,
     account_id: &str,
     model: &str,
@@ -4109,7 +4368,8 @@ async fn wait_for_reply_stream(
                 "SSE client disconnected mid-generation; clicking Stop on tab {}",
                 tab.target_id
             );
-            let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+            *stop_confirmed =
+                stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
             return Err(BridgeError::Cancelled(
                 "SSE client disconnected mid-generation".into(),
             ));
@@ -4374,7 +4634,8 @@ async fn wait_for_reply_stream(
                     "SSE client disconnected during DOM wait; clicking Stop on tab {}",
                     tab.target_id
                 );
-                let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+                *stop_confirmed =
+                    stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
                 return Err(BridgeError::Cancelled(
                     "SSE client disconnected during DOM wait".into(),
                 ));
@@ -4536,14 +4797,18 @@ async fn wait_for_reply_stream(
                 });
             }
 
+            let prompt_id_for_cancel = prompt.id.clone();
             let decision = tokio::select! {
                 biased;
                 _ = wait_turn_cancelled(cancel) => {
                     info!(
-                        "SSE client disconnected during permission wait; clicking Stop on tab {}",
+                        "SSE client disconnected during permission wait; cancelling pending prompt {} and clicking Stop on tab {}",
+                        prompt_id_for_cancel,
                         tab.target_id
                     );
-                    let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+                    permission_broker.cancel_projected(&prompt_id_for_cancel).await;
+                    *stop_confirmed =
+                        stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
                     return Err(BridgeError::Cancelled(
                         "SSE client disconnected during permission confirmation".into(),
                     ));
@@ -4673,7 +4938,8 @@ async fn wait_for_reply_stream(
                         "SSE client disconnected during stream coalesce; clicking Stop on tab {}",
                         tab.target_id
                     );
-                    let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+                    *stop_confirmed =
+                        stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
                     return Err(BridgeError::Cancelled(
                         "SSE client disconnected mid-stream".into(),
                     ));
