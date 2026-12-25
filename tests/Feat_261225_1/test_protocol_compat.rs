@@ -2297,3 +2297,622 @@ async fn p1_r1_review_fixes_e2e_regression() {
     assert!(late_th_sse.body.contains("First answer part."));
     assert!(late_th_sse.body.contains("Second answer part."));
 }
+
+#[tokio::test]
+async fn tt136_ac1_multi_round_order_and_edge_shapes() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "Multi-round summary complete.".to_string(),
+        thought: String::new(),
+    });
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 2).await;
+
+    let payload = json!({
+        "model": "gemini-4-neon",
+        "messages": [
+            {"role": "user", "content": "Run two sequential tools."},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_seq_1",
+                    "type": "function",
+                    "function": {
+                        "name": "tool_alpha",
+                        "arguments": "{}"
+                    }
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_seq_1",
+                "name": "tool_alpha",
+                "content": [{"type": "text", "text": "RESULT_ALPHA_ARRAY"}]
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_seq_2",
+                    "type": "function",
+                    "function": {
+                        "name": "tool_beta",
+                        "arguments": "{\"nested\":{\"items\":[1,2,3]}}"
+                    }
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_seq_2",
+                "name": "tool_beta",
+                "content": "RESULT_BETA_PLAIN"
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": []
+            },
+            {"role": "user", "content": "FINAL_ORDER_CHECK"}
+        ]
+    })
+    .to_string();
+
+    let resp = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&payload),
+    )
+    .await
+    .expect("POST multi-round");
+    assert_eq!(resp.status, 200, "status={}, body={}", resp.status, resp.body);
+
+    let full_prompt = state
+        .lock()
+        .unwrap()
+        .captured_prompts
+        .last()
+        .cloned()
+        .expect("captured prompt");
+
+    let idx_c1 = full_prompt.find("call_seq_1").expect("missing call_seq_1");
+    let idx_r1 = full_prompt.find("RESULT_ALPHA_ARRAY").expect("missing RESULT_ALPHA_ARRAY");
+    let idx_c2 = full_prompt.find("call_seq_2").expect("missing call_seq_2");
+    let idx_r2 = full_prompt.find("RESULT_BETA_PLAIN").expect("missing RESULT_BETA_PLAIN");
+    let idx_end = full_prompt.find("FINAL_ORDER_CHECK").expect("missing FINAL_ORDER_CHECK");
+
+    assert!(
+        idx_c1 < idx_r1 && idx_r1 < idx_c2 && idx_c2 < idx_r2 && idx_r2 < idx_end,
+        "Multi-round tool order broken: c1={idx_c1}, r1={idx_r1}, c2={idx_c2}, r2={idx_r2}, end={idx_end}\nPrompt:\n{full_prompt}"
+    );
+    assert!(full_prompt.contains("tool_alpha"));
+    assert!(full_prompt.contains("tool_beta"));
+    assert!(full_prompt.contains("[1,2,3]") || full_prompt.contains("[1, 2, 3]"));
+}
+
+#[tokio::test]
+async fn tt136_ac2_openai_first_token_and_anthropic_queued_disconnect_2s() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    // 1. OpenAI SSE disconnect while waiting for first token
+    state.lock().unwrap().set_mode(MockTurnMode::HangBeforeFirstToken);
+    let oa_hang = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "messages": [{"role": "user", "content": "OpenAI hang before first token"}]
+    })
+    .to_string();
+    let s_oa = open_sse_stream(server.port, "/v1/chat/completions", &oa_hang)
+        .await
+        .expect("open oa hang sse");
+
+    let wait_act = Instant::now();
+    loop {
+        let st = get_stats(server.port).await;
+        if st["active_slots"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(wait_act.elapsed() < Duration::from_secs(5), "oa slot never active: {st}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let t0 = Instant::now();
+    drop(s_oa);
+    let mut freed_oa = None;
+    while t0.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        if st["active_slots"].as_u64() == Some(0) && st["queued"].as_u64() == Some(0) {
+            freed_oa = Some(t0.elapsed().as_millis());
+            assert_eq!(st["total_errors"].as_u64(), Some(0));
+            assert_eq!(st["cooldown_remaining_ms"].as_u64(), Some(0));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let ms_oa = freed_oa.expect("OpenAI first-token disconnect did not free slot within 2.5s");
+    assert!(ms_oa <= 2000, "OpenAI first-token disconnect took {ms_oa}ms (> 2000ms)");
+
+    // 2. Anthropic SSE disconnect while QUEUED (queued=1)
+    let s_hold = open_sse_stream(server.port, "/v1/chat/completions", &oa_hang)
+        .await
+        .expect("open holder");
+    let wait_h = Instant::now();
+    loop {
+        let st = get_stats(server.port).await;
+        if st["active_slots"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(wait_h.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let ant_queued = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 512,
+        "stream": true,
+        "messages": [{"role": "user", "content": "Anthropic queued distinct session"}]
+    })
+    .to_string();
+    let s_ant_q = open_sse_stream(server.port, "/v1/messages", &ant_queued)
+        .await
+        .expect("open anthropic queued sse");
+    let wait_q = Instant::now();
+    loop {
+        let st = get_stats(server.port).await;
+        if st["queued"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(wait_q.elapsed() < Duration::from_secs(5), "anthropic request never queued: {st}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let t1 = Instant::now();
+    drop(s_ant_q);
+    let mut freed_q = None;
+    while t1.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        if st["queued"].as_u64() == Some(0) {
+            freed_q = Some(t1.elapsed().as_millis());
+            assert_eq!(st["total_errors"].as_u64(), Some(0));
+            assert_eq!(st["cooldown_remaining_ms"].as_u64(), Some(0));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let ms_q = freed_q.expect("Anthropic queued disconnect did not clear queued count");
+    assert!(ms_q <= 2000, "Anthropic queued disconnect took {ms_q}ms (> 2000ms)");
+
+    drop(s_hold);
+    let wait_clean = Instant::now();
+    loop {
+        let st = get_stats(server.port).await;
+        if st["active_slots"].as_u64() == Some(0) && st["queued"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(wait_clean.elapsed() < Duration::from_secs(3));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 3. Subsequent Anthropic sync request succeeds immediately
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "ANTHROPIC_AFTER_CANCEL_OK".to_string(),
+        thought: String::new(),
+    });
+    let ok_ant = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "Ping Anthropic after cancel"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_ant.status, 200, "body={}", ok_ant.body);
+    assert!(ok_ant.body.contains("ANTHROPIC_AFTER_CANCEL_OK"));
+}
+
+#[tokio::test]
+async fn tt136_ac3_no_apikey_count_tokens_and_error_cors() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 2).await;
+
+    // 1. No-api-key mode: count_tokens works without auth headers on both paths
+    let short_body = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let long_body = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "You are a Rust systems programmer.",
+        "messages": [{"role": "user", "content": "请详细分析 Rust 异步运行时与任务取消机制。".repeat(20)}]
+    })
+    .to_string();
+
+    for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
+        let r_short = raw_http(
+            server.port,
+            "POST",
+            path,
+            &[("Content-Type", "application/json"), ("Origin", "http://localhost:3000")],
+            Some(&short_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_short.status, 200, "path={path}, body={}", r_short.body);
+        assert_cors_headers(&r_short, &format!("no-key 200 {path}"));
+        let n_short = serde_json::from_str::<Value>(&r_short.body).unwrap()["input_tokens"]
+            .as_u64()
+            .unwrap();
+
+        let r_long = raw_http(
+            server.port,
+            "POST",
+            path,
+            &[("Content-Type", "application/json"), ("Origin", "http://localhost:3000")],
+            Some(&long_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_long.status, 200);
+        let n_long = serde_json::from_str::<Value>(&r_long.body).unwrap()["input_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(n_long > n_short, "long({n_long}) should exceed short({n_short}) on {path}");
+    }
+
+    // 2. OPTIONS on unknown non-/api route still returns 204 + CORS
+    let opt_unknown = raw_http(
+        server.port,
+        "OPTIONS",
+        "/v1/nonexistent_tt136",
+        &[
+            ("Origin", "http://localhost:3000"),
+            ("Access-Control-Request-Method", "POST"),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(opt_unknown.status, 204);
+    assert_cors_headers(&opt_unknown, "OPTIONS unknown /v1 route");
+
+    // 3. 400 invalid JSON on OpenAI / Anthropic carries CORS headers
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let r_400 = raw_http(
+            server.port,
+            "POST",
+            path,
+            &[("Content-Type", "application/json"), ("Origin", "http://localhost:3000")],
+            Some("{broken_json"),
+        )
+        .await
+        .unwrap();
+        assert!(r_400.status >= 400 && r_400.status < 500, "expected 4xx on {path}, got {}", r_400.status);
+        assert_cors_headers(&r_400, &format!("400 {path}"));
+    }
+
+    // 4. 502 tool_choice violation response also carries CORS headers
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "Plain text violating required tool_choice".to_string(),
+        thought: String::new(),
+    });
+    let r_502 = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json"), ("Origin", "http://localhost:3000")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "tools": [{"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object"}}}],
+                "tool_choice": "required",
+                "messages": [{"role": "user", "content": "Must call read_file"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_502.status, 502, "expected 502 on required violation, got {}: {}", r_502.status, r_502.body);
+    assert_cors_headers(&r_502, "502 required violation");
+}
+
+#[tokio::test]
+async fn tt136_ac4_tolerant_json_url_in_string_tool_choice_violations_and_thoughts_with_tools() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 2).await;
+
+    let oa_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "fetch_doc",
+                "description": "Fetch URL or glob",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "glob": {"type": "string"},
+                        "note": {"type": "string"}
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List dir",
+                "parameters": {"type": "object", "properties": {"dir": {"type": "string"}}}
+            }
+        }
+    ]);
+    let ant_tools = json!([
+        {
+            "name": "fetch_doc",
+            "description": "Fetch URL or glob",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "glob": {"type": "string"},
+                    "note": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "list_dir",
+            "description": "List dir",
+            "input_schema": {"type": "object", "properties": {"dir": {"type": "string"}}}
+        }
+    ]);
+
+    // 1. Comment-like sequences (// and /* */) INSIDE JSON strings must NOT be stripped!
+    let tricky_json = "Sure, calling now:\n{\"tool_calls\": [\n  // real outer line comment\n  {\n    \"name\": \"fetch_doc\",\n    \"arguments\": {\n      \"url\": \"https://example.com/a//b\",\n      \"glob\": \"src/*/*.rs\",\n      \"note\": \"lineA\nlineB\",\n    },\n  },\n]}\nDone.";
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: tricky_json.to_string(),
+        thought: String::new(),
+    });
+    let r_tricky = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "tools": oa_tools,
+                "messages": [{"role": "user", "content": "Fetch doc with URL and glob"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_tricky.status, 200, "body={}", r_tricky.body);
+    let j_tricky: Value = serde_json::from_str(&r_tricky.body).unwrap();
+    assert_eq!(j_tricky["choices"][0]["finish_reason"].as_str(), Some("tool_calls"), "j={}", j_tricky);
+    let tc = j_tricky["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(tc.len(), 1);
+    let args: Value = serde_json::from_str(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["url"].as_str(), Some("https://example.com/a//b"), "URL corrupted: {args}");
+    assert_eq!(args["glob"].as_str(), Some("src/*/*.rs"), "glob corrupted: {args}");
+    assert!(args["note"].as_str().unwrap_or("").contains("lineA\nlineB"), "newline corrupted: {args}");
+
+    // 2. Anthropic tool_choice: {"type": "any"} violation (plain text) -> sync 502 + SSE error
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "I refuse to call tools.".to_string(),
+        thought: String::new(),
+    });
+    let ant_any_sync = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "tools": ant_tools,
+                "tool_choice": {"type": "any"},
+                "messages": [{"role": "user", "content": "Must call any tool"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ant_any_sync.status, 502, "Anthropic any violation sync should 502, got {}: {}", ant_any_sync.status, ant_any_sync.body);
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "I refuse to call tools in SSE.".to_string(),
+        thought: String::new(),
+    });
+    let ant_any_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "stream": true,
+                "tools": ant_tools,
+                "tool_choice": {"type": "any"},
+                "messages": [{"role": "user", "content": "Must call any tool SSE"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        ant_any_sse.status >= 400 || ant_any_sse.body.contains("error"),
+        "Anthropic any violation SSE must error, got status={} body={}",
+        ant_any_sse.status,
+        ant_any_sse.body
+    );
+    assert!(
+        !ant_any_sse.body.contains("I refuse to call tools in SSE."),
+        "Anthropic any violation SSE leaked prose: {}",
+        ant_any_sse.body
+    );
+
+    // 3. Anthropic tool_choice: {"type": "tool", "name": "fetch_doc"} violation (model calls list_dir)
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "```tool_calls\n{\"tool_calls\":[{\"name\":\"list_dir\",\"arguments\":{\"dir\":\"src\"}}]}\n```".to_string(),
+        thought: String::new(),
+    });
+    let ant_wrong_tool = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "tools": ant_tools,
+                "tool_choice": {"type": "tool", "name": "fetch_doc"},
+                "messages": [{"role": "user", "content": "Must call fetch_doc"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ant_wrong_tool.status, 502, "Anthropic specific tool mismatch must 502, got {}: {}", ant_wrong_tool.status, ant_wrong_tool.body);
+
+    // 4. Anthropic specific tool + disable_parallel_tool_use: true with 2 distinct calls to same tool -> truncated to 1
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "```tool_calls\n{\"tool_calls\":[{\"name\":\"fetch_doc\",\"arguments\":{\"url\":\"https://a.test\"}},{\"name\":\"fetch_doc\",\"arguments\":{\"url\":\"https://b.test\"}}]}\n```".to_string(),
+        thought: String::new(),
+    });
+    let ant_single = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "tools": ant_tools,
+                "tool_choice": {"type": "tool", "name": "fetch_doc", "disable_parallel_tool_use": true},
+                "messages": [{"role": "user", "content": "Call fetch_doc once"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ant_single.status, 200, "body={}", ant_single.body);
+    let j_single: Value = serde_json::from_str(&ant_single.body).unwrap();
+    let tu_single: Vec<&Value> = j_single["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "tool_use")
+        .collect();
+    assert_eq!(tu_single.len(), 1, "disable_parallel_tool_use must limit 2 same-tool calls to 1: {j_single}");
+
+    // 5. OpenAI tool_choice: "none" in SSE stream must NOT emit tool_calls
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "```tool_calls\n{\"tool_calls\":[{\"name\":\"list_dir\",\"arguments\":{\"dir\":\"src\"}}]}\n```".to_string(),
+        thought: String::new(),
+    });
+    let oa_none_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": oa_tools,
+                "tool_choice": "none",
+                "messages": [{"role": "user", "content": "Do not call tool in SSE"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oa_none_sse.status, 200);
+    assert!(!oa_none_sse.body.contains("\"finish_reason\":\"tool_calls\""), "OpenAI none SSE emitted tool_calls finish_reason: {}", oa_none_sse.body);
+    assert!(!oa_none_sse.body.contains("\"delta\":{\"tool_calls\""), "OpenAI none SSE emitted delta.tool_calls: {}", oa_none_sse.body);
+
+    // 6. Opt-in thoughts + tool_calls together in sync & SSE (OpenAI & Anthropic)
+    let combo_thought = "Need to inspect directory before answering.".to_string();
+    let combo_text = "```tool_calls\n{\"tool_calls\":[{\"name\":\"list_dir\",\"arguments\":{\"dir\":\"docs\"}}]}\n```".to_string();
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: combo_text.clone(),
+        thought: combo_thought.clone(),
+    });
+    let oa_combo_sync = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "include_thoughts": true,
+                "tools": oa_tools,
+                "messages": [{"role": "user", "content": "Think and list docs"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oa_combo_sync.status, 200);
+    let j_ocs: Value = serde_json::from_str(&oa_combo_sync.body).unwrap();
+    assert_eq!(j_ocs["choices"][0]["finish_reason"].as_str(), Some("tool_calls"));
+    assert!(j_ocs["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("").contains("Need to inspect directory"));
+    assert_eq!(j_ocs["choices"][0]["message"]["tool_calls"][0]["function"]["name"].as_str(), Some("list_dir"));
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: combo_text.clone(),
+        thought: combo_thought.clone(),
+    });
+    let ant_combo_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 1024,
+                "stream": true,
+                "thinking": {"type": "enabled", "budget_tokens": 2048},
+                "tools": ant_tools,
+                "messages": [{"role": "user", "content": "Think and list docs SSE"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ant_combo_sse.status, 200);
+    assert!(ant_combo_sse.body.contains("thinking_delta") && ant_combo_sse.body.contains("Need to inspect directory"));
+    assert!(ant_combo_sse.body.contains("tool_use") && ant_combo_sse.body.contains("list_dir"));
+}
