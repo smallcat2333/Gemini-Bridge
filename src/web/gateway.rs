@@ -4,6 +4,10 @@ use crate::web::accounts::AccountConfig;
 use crate::web::magpie_usage::{
     estimate_tokens, infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
 };
+use crate::web::multimodal::{
+    extract_anthropic_content, extract_openai_content, materialize_attachments, AttachmentBatch,
+    MultimodalError, PendingAttachment, GATEWAY_BODY_LIMIT_BYTES,
+};
 use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
 use crate::web::pi_config::{inspect_pi_provider, install_pi_provider};
 use crate::web::pool::{
@@ -15,7 +19,7 @@ use crate::web::tool_bridge::{
     parse_openai_tool_choice, validate_tool_choice_result, ParsedToolCall, ToolChoice,
     ToolChoiceDirective, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
 };
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -244,7 +248,7 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-pub(crate) fn build_gateway_router(state: GatewayState) -> Router {
+pub fn build_gateway_router(state: GatewayState) -> Router {
     Router::new()
         .route("/", get(console_page))
         .route("/health", get(public_health_handler))
@@ -278,6 +282,7 @@ pub(crate) fn build_gateway_router(state: GatewayState) -> Router {
         .route("/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/messages/count_tokens", post(anthropic_count_tokens))
+        .layer(DefaultBodyLimit::max(GATEWAY_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
 }
@@ -1051,7 +1056,8 @@ fn spawn_streaming_turn(
         .clone()
         .or_else(|| state.pool.default_thinking_level());
     let trace_perm_mode = turn_req.permission_mode.map(|m| m.as_str().to_string());
-    let full_input_trace = cap_text(&turn_req.full_prompt, MAX_TRACE_BODY_CHARS);
+    let trace_raw_input = format_trace_full_input(&turn_req.full_prompt, &turn_req.full_attachments);
+    let full_input_trace = cap_text(&trace_raw_input, MAX_TRACE_BODY_CHARS);
 
     tokio::spawn(async move {
         let started = Instant::now();
@@ -1587,29 +1593,6 @@ async fn openai_chat_completions(
         .collect::<Vec<_>>()
         .join("\n\n");
 
-    let last_user_text = req
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| extract_text_content(&m.content))
-        .unwrap_or_default();
-
-    // Fast-path local title generation without consuming Gemini Web quota.
-    if let Some(local_title) = maybe_generate_local_title(&system_text, &last_user_text) {
-        return build_openai_sync_or_static_response(
-            &response_id,
-            &req.model,
-            None,
-            req.stream,
-            None,
-            local_title,
-            Vec::new(),
-            0,
-            0,
-        );
-    }
-
     let tool_directive =
         parse_openai_tool_choice(req.tool_choice.as_ref(), req.parallel_tool_calls);
     let tool_specs = if state.tool_bridge_enabled && tool_directive.choice != ToolChoice::None {
@@ -1624,22 +1607,46 @@ async fn openai_chat_completions(
         .filter(|m| m.role != "system" && m.role != "developer")
         .collect();
 
-    let full_prompt =
-        build_openai_full_prompt_with_choice(&tool_specs, &tool_directive, &system_text, &non_sys_msgs);
-    let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
+    let prepared = match prepare_openai_turn_payload_with_choice(
+        &tool_specs,
+        &tool_directive,
+        &system_text,
+        &non_sys_msgs,
+    ) {
+        Ok(p) => p,
+        Err(err) => return map_multimodal_error_http(err),
+    };
 
-    let delta_prompt = build_openai_delta_prompt(&non_sys_msgs)
-        .map(|d| decorate_delta_prompt_with_tool_choice(d, &tool_specs, &tool_directive));
+    // Fast-path local title generation without consuming Gemini Web quota (only for plain-text requests).
+    if prepared.full_attachments.is_empty() {
+        if let Some(local_title) =
+            maybe_generate_local_title(&system_text, &prepared.last_user_plain_text)
+        {
+            return build_openai_sync_or_static_response(
+                &response_id,
+                &req.model,
+                None,
+                req.stream,
+                None,
+                local_title,
+                Vec::new(),
+                0,
+                0,
+            );
+        }
+    }
+
+    let last_user_text = prepared.last_user_trace_preview.clone();
+    let full_input_trace = cap_text(
+        &format_trace_full_input(&prepared.full_prompt, &prepared.full_attachments),
+        MAX_TRACE_BODY_CHARS,
+    );
     let (session_key, native_session) = resolve_session_identity(
         &headers,
         req.session_id.as_deref(),
         req.prompt_cache_key.as_deref(),
         &system_text,
-        req.messages
-            .iter()
-            .find(|m| m.role == "user")
-            .map(|m| extract_text_content(&m.content))
-            .as_deref(),
+        prepared.first_user_fingerprint_text.as_deref(),
     );
 
     let task_mode = resolve_task_mode(&headers, req.task_mode);
@@ -1668,8 +1675,10 @@ async fn openai_chat_completions(
         model: req.model.clone(),
         thinking_level: resolved_thinking,
         include_thoughts,
-        full_prompt,
-        delta_prompt,
+        full_prompt: prepared.full_prompt,
+        delta_prompt: prepared.delta_prompt,
+        full_attachments: prepared.full_attachments,
+        delta_attachments: prepared.delta_attachments,
         task_mode,
         permission_mode,
         account_id,
@@ -2396,27 +2405,6 @@ async fn anthropic_messages(
 
     let response_id = format!("msg_{}", Uuid::new_v4().simple());
     let system_text = extract_text_content(&req.system);
-    let last_user_text = req
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| extract_text_content(&m.content))
-        .unwrap_or_default();
-
-    if let Some(local_title) = maybe_generate_local_title(&system_text, &last_user_text) {
-        return build_anthropic_sync_or_static_response(
-            &response_id,
-            &req.model,
-            None,
-            req.stream,
-            None,
-            local_title,
-            Vec::new(),
-            0,
-            0,
-        );
-    }
 
     let tool_directive = parse_anthropic_tool_choice(req.tool_choice.as_ref());
     let tool_specs = if state.tool_bridge_enabled && tool_directive.choice != ToolChoice::None {
@@ -2425,34 +2413,46 @@ async fn anthropic_messages(
         Vec::new()
     };
 
-    let full_prompt = build_anthropic_full_prompt_with_choice(
+    let prepared = match prepare_anthropic_turn_payload_with_choice(
         &tool_specs,
         &tool_directive,
         &system_text,
         &req.messages,
-    );
-    let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
+    ) {
+        Ok(p) => p,
+        Err(err) => return map_multimodal_error_http(err),
+    };
 
-    let delta_prompt = req.messages.last().map(|m| {
-        let raw = extract_text_content(&m.content);
-        let base = if m.role == "user" && !raw.contains("[Tool Result ") {
-            raw
-        } else {
-            format_anthropic_message(m)
-        };
-        decorate_delta_prompt_with_tool_choice(base, &tool_specs, &tool_directive)
-    });
+    if prepared.full_attachments.is_empty() {
+        if let Some(local_title) =
+            maybe_generate_local_title(&system_text, &prepared.last_user_plain_text)
+        {
+            return build_anthropic_sync_or_static_response(
+                &response_id,
+                &req.model,
+                None,
+                req.stream,
+                None,
+                local_title,
+                Vec::new(),
+                0,
+                0,
+            );
+        }
+    }
+
+    let last_user_text = prepared.last_user_trace_preview.clone();
+    let full_input_trace = cap_text(
+        &format_trace_full_input(&prepared.full_prompt, &prepared.full_attachments),
+        MAX_TRACE_BODY_CHARS,
+    );
 
     let (session_key, native_session) = resolve_session_identity(
         &headers,
         None,
         None,
         &system_text,
-        req.messages
-            .iter()
-            .find(|m| m.role == "user")
-            .map(|m| extract_text_content(&m.content))
-            .as_deref(),
+        prepared.first_user_fingerprint_text.as_deref(),
     );
 
     let task_mode = resolve_task_mode(&headers, req.task_mode);
@@ -2486,8 +2486,10 @@ async fn anthropic_messages(
         model: req.model.clone(),
         thinking_level: resolved_thinking,
         include_thoughts,
-        full_prompt,
-        delta_prompt,
+        full_prompt: prepared.full_prompt,
+        delta_prompt: prepared.delta_prompt,
+        full_attachments: prepared.full_attachments,
+        delta_attachments: prepared.delta_attachments,
         task_mode,
         permission_mode,
         account_id,
@@ -3642,6 +3644,258 @@ fn resolve_session_identity(
     (Some(format!("fp_{:016x}", hasher.finish())), None)
 }
 
+struct PreparedTurnPayload {
+    full_prompt: String,
+    delta_prompt: Option<String>,
+    full_attachments: AttachmentBatch,
+    delta_attachments: AttachmentBatch,
+    last_user_plain_text: String,
+    last_user_trace_preview: String,
+    first_user_fingerprint_text: Option<String>,
+}
+
+fn format_trace_full_input(full_prompt: &str, attachments: &AttachmentBatch) -> String {
+    if attachments.is_empty() {
+        return full_prompt.to_string();
+    }
+    let summary = attachments.summary_line();
+    if full_prompt.trim().is_empty() {
+        summary
+    } else {
+        format!("{full_prompt}\n\n[Attachments] {summary}")
+    }
+}
+
+fn map_multimodal_error_http(err: MultimodalError) -> Response {
+    let status = StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": err.error_code(),
+                "message": err.to_string()
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn build_first_user_fingerprint(
+    text: &str,
+    attachments: &AttachmentBatch,
+    att_range: (usize, usize),
+) -> Option<String> {
+    let trimmed = text.trim();
+    let att_fp = if att_range.1 > att_range.0 {
+        attachments.slice_fingerprint(att_range.0, att_range.1)
+    } else {
+        String::new()
+    };
+    match (trimmed.is_empty(), att_fp.is_empty()) {
+        (false, true) => Some(trimmed.to_string()),
+        (true, false) => Some(format!("[att_fp:{att_fp}]")),
+        (false, false) => Some(format!("{trimmed}\n[att_fp:{att_fp}]")),
+        (true, true) => None,
+    }
+}
+
+#[allow(dead_code)]
+fn prepare_openai_turn_payload(
+    tool_specs: &[ToolSpec],
+    system_text: &str,
+    non_sys_msgs: &[&OpenAiMessage],
+) -> Result<PreparedTurnPayload, MultimodalError> {
+    prepare_openai_turn_payload_with_choice(
+        tool_specs,
+        &ToolChoiceDirective::default(),
+        system_text,
+        non_sys_msgs,
+    )
+}
+
+fn prepare_openai_turn_payload_with_choice(
+    tool_specs: &[ToolSpec],
+    tool_directive: &ToolChoiceDirective,
+    system_text: &str,
+    non_sys_msgs: &[&OpenAiMessage],
+) -> Result<PreparedTurnPayload, MultimodalError> {
+    let mut parsed_texts: Vec<String> = Vec::with_capacity(non_sys_msgs.len());
+    let mut msg_att_ranges: Vec<(usize, usize)> = Vec::with_capacity(non_sys_msgs.len());
+    let mut all_pending: Vec<PendingAttachment> = Vec::new();
+
+    for msg in non_sys_msgs {
+        let extracted = extract_openai_content(&msg.content)?;
+        let start = all_pending.len();
+        all_pending.extend(extracted.attachments);
+        msg_att_ranges.push((start, all_pending.len()));
+        parsed_texts.push(extracted.text);
+    }
+
+    let delta_start = if let Some(last) = non_sys_msgs.last() {
+        if last.role == "tool" {
+            non_sys_msgs
+                .iter()
+                .rposition(|m| m.role == "assistant")
+                .map(|idx| idx + 1)
+                .unwrap_or(non_sys_msgs.len().saturating_sub(1))
+        } else {
+            non_sys_msgs.len().saturating_sub(1)
+        }
+    } else {
+        0
+    };
+    let delta_att_count: usize = msg_att_ranges
+        .get(delta_start..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|(s, e)| e - s)
+        .sum();
+
+    let full_attachments = materialize_attachments(&all_pending)?;
+    let delta_attachments = full_attachments.tail_subset(delta_att_count);
+
+    let full_prompt = build_openai_full_prompt_with_choice(
+        tool_specs,
+        tool_directive,
+        system_text,
+        non_sys_msgs,
+    );
+    let delta_prompt = build_openai_delta_prompt(non_sys_msgs)
+        .map(|d| decorate_delta_prompt_with_tool_choice(d, tool_specs, tool_directive));
+
+    let last_user_plain_text = non_sys_msgs
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == "user")
+        .map(|(i, _)| parsed_texts[i].clone())
+        .unwrap_or_default();
+
+    let att_summary = if !delta_attachments.is_empty() {
+        delta_attachments.summary_line()
+    } else {
+        full_attachments.summary_line()
+    };
+    let last_user_trace_preview = match (last_user_plain_text.trim().is_empty(), att_summary.is_empty()) {
+        (false, true) => last_user_plain_text.clone(),
+        (true, false) => att_summary.clone(),
+        (false, false) => format!("{att_summary} {last_user_plain_text}"),
+        (true, true) => String::new(),
+    };
+
+    let first_user_fingerprint_text = non_sys_msgs
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.role == "user")
+        .and_then(|(i, _)| {
+            build_first_user_fingerprint(&parsed_texts[i], &full_attachments, msg_att_ranges[i])
+        });
+
+    Ok(PreparedTurnPayload {
+        full_prompt,
+        delta_prompt,
+        full_attachments,
+        delta_attachments,
+        last_user_plain_text,
+        last_user_trace_preview,
+        first_user_fingerprint_text,
+    })
+}
+
+#[allow(dead_code)]
+fn prepare_anthropic_turn_payload(
+    tool_specs: &[ToolSpec],
+    system_text: &str,
+    messages: &[AnthropicMessage],
+) -> Result<PreparedTurnPayload, MultimodalError> {
+    prepare_anthropic_turn_payload_with_choice(
+        tool_specs,
+        &ToolChoiceDirective::default(),
+        system_text,
+        messages,
+    )
+}
+
+fn prepare_anthropic_turn_payload_with_choice(
+    tool_specs: &[ToolSpec],
+    tool_directive: &ToolChoiceDirective,
+    system_text: &str,
+    messages: &[AnthropicMessage],
+) -> Result<PreparedTurnPayload, MultimodalError> {
+    let mut parsed_texts: Vec<String> = Vec::with_capacity(messages.len());
+    let mut msg_att_ranges: Vec<(usize, usize)> = Vec::with_capacity(messages.len());
+    let mut all_pending: Vec<PendingAttachment> = Vec::new();
+
+    for msg in messages {
+        let extracted = extract_anthropic_content(&msg.content)?;
+        let start = all_pending.len();
+        all_pending.extend(extracted.attachments);
+        msg_att_ranges.push((start, all_pending.len()));
+        parsed_texts.push(extracted.text);
+    }
+
+    let delta_att_count = msg_att_ranges
+        .last()
+        .map(|(s, e)| e - s)
+        .unwrap_or(0);
+    let full_attachments = materialize_attachments(&all_pending)?;
+    let delta_attachments = full_attachments.tail_subset(delta_att_count);
+
+    let full_prompt = build_anthropic_full_prompt_with_choice(
+        tool_specs,
+        tool_directive,
+        system_text,
+        messages,
+    );
+    let delta_prompt = messages.last().map(|m| {
+        let raw = extract_text_content(&m.content);
+        let base = if m.role == "user" && !raw.contains("[Tool Result ") {
+            raw
+        } else {
+            format_anthropic_message(m)
+        };
+        decorate_delta_prompt_with_tool_choice(base, tool_specs, tool_directive)
+    });
+
+    let last_user_plain_text = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == "user")
+        .map(|(i, _)| parsed_texts[i].clone())
+        .unwrap_or_default();
+
+    let att_summary = if !delta_attachments.is_empty() {
+        delta_attachments.summary_line()
+    } else {
+        full_attachments.summary_line()
+    };
+    let last_user_trace_preview = match (last_user_plain_text.trim().is_empty(), att_summary.is_empty()) {
+        (false, true) => last_user_plain_text.clone(),
+        (true, false) => att_summary.clone(),
+        (false, false) => format!("{att_summary} {last_user_plain_text}"),
+        (true, true) => String::new(),
+    };
+
+    let first_user_fingerprint_text = messages
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.role == "user")
+        .and_then(|(i, _)| {
+            build_first_user_fingerprint(&parsed_texts[i], &full_attachments, msg_att_ranges[i])
+        });
+
+    Ok(PreparedTurnPayload {
+        full_prompt,
+        delta_prompt,
+        full_attachments,
+        delta_attachments,
+        last_user_plain_text,
+        last_user_trace_preview,
+        first_user_fingerprint_text,
+    })
+}
+
 fn map_bridge_error_http(err: BridgeError) -> Response {
     let status = match &err {
         BridgeError::QuotaExhausted { .. } | BridgeError::Blocked { .. } => {
@@ -4316,6 +4570,309 @@ mod tests {
         let json_tools: Value =
             serde_json::from_str(ok_tools.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
         assert!(json_tools["input_tokens"].as_u64().unwrap_or(0) > tokens);
+
+        server.abort();
+    }
+
+    #[test]
+    fn openai_multimodal_payload_splits_full_and_delta_and_redacts_trace() {
+        const SAMPLE_PNG_B64: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const SAMPLE_PDF_B64: &str = "JVBERi0xLjQKJSUlRU9GCg==";
+
+        let u1 = OpenAiMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "text", "text": "第一轮看图" },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{SAMPLE_PNG_B64}") } }
+            ]),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
+        };
+        let a1 = OpenAiMessage {
+            role: "assistant".to_string(),
+            content: Value::String("这是一张红色像素图".to_string()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
+        };
+        let u2 = OpenAiMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "text", "text": "第二轮分析文档" },
+                { "type": "file", "file": { "filename": "spec.pdf", "file_data": format!("data:application/pdf;base64,{SAMPLE_PDF_B64}") } }
+            ]),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
+        };
+        let msgs = vec![&u1, &a1, &u2];
+        let prepared = prepare_openai_turn_payload(&[], "", &msgs).unwrap();
+        assert_eq!(prepared.full_attachments.len(), 2);
+        assert_eq!(prepared.delta_attachments.len(), 1);
+        assert_eq!(prepared.delta_attachments.items[0].mime_type, "application/pdf");
+        assert!(prepared.delta_attachments.items[0].filename.ends_with("_spec.pdf"));
+
+        let trace_full = format_trace_full_input(&prepared.full_prompt, &prepared.full_attachments);
+        assert!(trace_full.contains("[Attachments]"));
+        assert!(!trace_full.contains(SAMPLE_PNG_B64));
+        assert!(!trace_full.contains(SAMPLE_PDF_B64));
+        assert!(prepared.last_user_trace_preview.contains("spec.pdf"));
+        assert!(!prepared.last_user_trace_preview.contains(SAMPLE_PDF_B64));
+
+        let temp_dir = prepared.full_attachments.dir_path().unwrap().to_path_buf();
+        assert!(temp_dir.exists());
+        drop(prepared);
+        assert!(!temp_dir.exists());
+
+        // Pure-attachment single-turn without user text still produces stable fingerprint
+        let pure_img = OpenAiMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{SAMPLE_PNG_B64}") } }
+            ]),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
+        };
+        let pure = prepare_openai_turn_payload(&[], "", &[&pure_img]).unwrap();
+        assert_eq!(pure.delta_attachments.len(), 1);
+        assert!(pure.first_user_fingerprint_text.is_some());
+        assert!(!pure.last_user_trace_preview.is_empty());
+
+        // Turn 2 adding a PDF must preserve the exact same implicit session fingerprint (no re-upload of turn 1 image)
+        let pure_turn2 = prepare_openai_turn_payload(&[], "", &[&pure_img, &a1, &u2]).unwrap();
+        assert_eq!(
+            pure.first_user_fingerprint_text,
+            pure_turn2.first_user_fingerprint_text,
+            "implicit session key must stay stable across turns when later turns add attachments"
+        );
+        let empty_hdrs = HeaderMap::new();
+        let (sk1, _) = resolve_session_identity(&empty_hdrs, None, None, "", pure.first_user_fingerprint_text.as_deref());
+        let (sk2, _) = resolve_session_identity(&empty_hdrs, None, None, "", pure_turn2.first_user_fingerprint_text.as_deref());
+        assert_eq!(sk1, sk2);
+
+        // Two distinct pure-image conversations with identical byte size must NOT collide on session key
+        const SAMPLE_PNG_B64_ALT: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let pure_img_alt = OpenAiMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{SAMPLE_PNG_B64_ALT}") } }
+            ]),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
+        };
+        let pure_alt = prepare_openai_turn_payload(&[], "", &[&pure_img_alt]).unwrap();
+        let (sk_alt, _) = resolve_session_identity(&empty_hdrs, None, None, "", pure_alt.first_user_fingerprint_text.as_deref());
+        assert_ne!(sk1, sk_alt, "distinct pure-image conversations must not share the same session key");
+    }
+
+    #[test]
+    fn anthropic_multimodal_payload_handles_image_document_and_nested_tool_result() {
+        const SAMPLE_PNG_B64: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const SAMPLE_JPEG_B64: &str = "/9j/4AAQSkZJRg==";
+
+        let messages = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "text", "text": "先看这张 JPG" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+                ]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: json!([
+                    { "type": "tool_use", "id": "toolu_01", "name": "capture", "input": {} }
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "document", "title": "log.txt", "source": { "type": "text", "media_type": "text/plain", "data": "error line 42" } },
+                    { "type": "tool_result", "tool_use_id": "toolu_01", "content": [
+                        { "type": "text", "text": "captured screen" },
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": SAMPLE_PNG_B64 } }
+                    ]}
+                ]),
+            },
+        ];
+
+        let prepared = prepare_anthropic_turn_payload(&[], "system", &messages).unwrap();
+        assert_eq!(prepared.full_attachments.len(), 3);
+        assert_eq!(prepared.delta_attachments.len(), 2);
+        assert_eq!(prepared.delta_attachments.items[0].mime_type, "text/plain");
+        assert_eq!(prepared.delta_attachments.items[1].mime_type, "image/png");
+        let trace_full = format_trace_full_input(&prepared.full_prompt, &prepared.full_attachments);
+        assert!(!trace_full.contains(SAMPLE_JPEG_B64));
+        assert!(!trace_full.contains(SAMPLE_PNG_B64));
+
+        let temp_dir = prepared.full_attachments.dir_path().unwrap().to_path_buf();
+        assert!(temp_dir.exists());
+        drop(prepared);
+        assert!(!temp_dir.exists());
+
+        // Implicit session key stability for Anthropic pure-attachment first turn + second turn adding document
+        let pure_anth_t1 = vec![AnthropicMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+            ]),
+        }];
+        let pure_anth_t2 = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+                ]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: Value::String("ok".to_string()),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "document", "title": "extra.txt", "source": { "type": "text", "media_type": "text/plain", "data": "more" } }
+                ]),
+            },
+        ];
+        let p1 = prepare_anthropic_turn_payload(&[], "system", &pure_anth_t1).unwrap();
+        let p2 = prepare_anthropic_turn_payload(&[], "system", &pure_anth_t2).unwrap();
+        assert_eq!(p1.first_user_fingerprint_text, p2.first_user_fingerprint_text);
+        assert_eq!(p2.delta_attachments.len(), 1);
+
+        // Cold-start recovery (e.g. gateway restart or account relay): when turn 2 is text-only follow-up
+        // after an image turn, full_attachments preserves turn 1's image while delta_attachments is empty (hot turn skips re-upload)
+        let follow_up_anth = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "text", "text": "看这张图" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+                ]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: Value::String("已看到图片".to_string()),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: Value::String("请放大描述右上角细节".to_string()),
+            },
+        ];
+        let cold_vs_hot = prepare_anthropic_turn_payload(&[], "", &follow_up_anth).unwrap();
+        assert_eq!(cold_vs_hot.full_attachments.len(), 1);
+        assert_eq!(cold_vs_hot.delta_attachments.len(), 0);
+    }
+
+    async fn send_raw_http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_part = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body_part)
+    }
+
+    #[tokio::test]
+    async fn gateway_http_routes_enforce_multimodal_validation_and_64mb_body_limit() {
+        let pool = WebPool::new_offline_for_test(crate::web::pool::WebPoolConfig::default());
+        let usage = Arc::new(MagpieUsageWriter::new(false, None));
+        let state = GatewayState::new(pool, usage, true, None);
+        let app = build_gateway_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. OpenAI external URL must be rejected with 400 EXTERNAL_URL_NOT_SUPPORTED
+        let oai_ext = json!({
+            "model": "gemini-web-auto",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "https://example.com/pic.png" } }
+                ]
+            }]
+        })
+        .to_string();
+        let (st, body) = send_raw_http_post(addr, "/v1/chat/completions", &oai_ext).await;
+        assert_eq!(st, 400);
+        assert!(body.contains("EXTERNAL_URL_NOT_SUPPORTED"), "body={body}");
+
+        // 2. Anthropic source.type="url" must be rejected with 400 EXTERNAL_URL_NOT_SUPPORTED
+        let anth_ext = json!({
+            "model": "gemini-web-auto",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image", "source": { "type": "url", "url": "https://example.com/pic.png" } }
+                ]
+            }]
+        })
+        .to_string();
+        let (st, body) = send_raw_http_post(addr, "/v1/messages", &anth_ext).await;
+        assert_eq!(st, 400);
+        assert!(body.contains("EXTERNAL_URL_NOT_SUPPORTED"), "body={body}");
+
+        // 3. Large >2MB body (3.2MB base64 payload) passes Axum 64MB limit and hits application-level magic-byte validation (400 INVALID_FILE_CONTENT, NOT Axum default 2MB 413)
+        let big_fake_png_b64 = "AAAA".repeat(800_000); // 3.2 MB base64 string (> Axum default 2MB)
+        let big_oai = json!({
+            "model": "gemini-web-auto",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{big_fake_png_b64}") } }
+                ]
+            }]
+        })
+        .to_string();
+        let (st, body) = send_raw_http_post(addr, "/v1/chat/completions", &big_oai).await;
+        assert_eq!(st, 400, "expected 400 from app magic validation, got {st}: {body}");
+        assert!(body.contains("INVALID_FILE_CONTENT"), "body={body}");
+
+        // 4. Single document >20MB passes Axum 64MB limit and returns application-level 413 ATTACHMENT_TOO_LARGE
+        let over_20mb_txt = "X".repeat(20 * 1024 * 1024 + 64);
+        let over_anth = json!({
+            "model": "gemini-web-auto",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "document", "title": "huge.txt", "source": { "type": "text", "media_type": "text/plain", "data": over_20mb_txt } }
+                ]
+            }]
+        })
+        .to_string();
+        let (st, body) = send_raw_http_post(addr, "/v1/messages", &over_anth).await;
+        assert_eq!(st, 413, "expected 413 from app limit, got {st}: {body}");
+        assert!(body.contains("ATTACHMENT_TOO_LARGE"), "body={body}");
 
         server.abort();
     }

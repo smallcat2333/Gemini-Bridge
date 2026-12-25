@@ -392,6 +392,8 @@ async fn run_web_cdp_command(
                     include_thoughts: false,
                     full_prompt: current_prompt.clone(),
                     delta_prompt: Some(current_prompt.clone()),
+                    full_attachments: Default::default(),
+                    delta_attachments: Default::default(),
                     task_mode: Some(task_mode),
                     permission_mode: Some(args.permission_mode),
                     account_id: args.account.clone(),
