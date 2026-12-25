@@ -5243,3 +5243,516 @@ async fn p1_r5_count_tokens_pure_document_and_growth_on_both_routes() {
     let tr_d = count_on("/v1/messages/count_tokens", tr_with_doc).await;
     assert!(tr_d > tr_p, "tool_result nested document must increase tokens: plain={} with_doc={}", tr_p, tr_d);
 }
+
+#[tokio::test]
+async fn tt160_ac1_mixed_legacy_function_call_and_modern_tool_calls_sse_history() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "TT160_MIXED_HISTORY_OK".into(),
+        thought: String::new(),
+    });
+
+    // Multi-turn history mixing legacy function_call + role=function AND modern tool_calls + role=tool
+    let body = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": "You are a helpful tool-calling assistant."},
+            {"role": "user", "content": "Check legacy status then modern metrics."},
+            {
+                "role": "assistant",
+                "content": null,
+                "function_call": {
+                    "name": "legacy_ping",
+                    "arguments": "{\"host\":\"db-legacy-01\",\"timeout\":5}"
+                }
+            },
+            {
+                "role": "function",
+                "name": "legacy_ping",
+                "content": "{\"alive\":true,\"rtt_ms\":12}"
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_tt160_modern_1",
+                        "type": "function",
+                        "function": {
+                            "name": "fetch_metrics",
+                            "arguments": "{\"service\":\"gateway-api\",\"window\":\"5m\"}"
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_tt160_modern_1",
+                "name": "fetch_metrics",
+                "content": "{\"qps\":420,\"p99_ms\":38}"
+            },
+            {"role": "user", "content": "Summarize both results."}
+        ]
+    })
+    .to_string();
+
+    let resp = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200, "Mixed history SSE failed: {}", resp.body);
+    assert!(resp.body.contains("TT160_MIXED_HISTORY_OK"), "Missing final SSE text: {}", resp.body);
+
+    let prompts = state.lock().unwrap().captured_prompts.clone();
+    assert_eq!(prompts.len(), 1, "Expected 1 captured prompt");
+    let p = &prompts[0];
+
+    let idx_legacy_call = p.find("legacy_ping").expect("legacy function_call name missing");
+    let idx_legacy_arg = p.find("db-legacy-01").expect("legacy function_call args missing");
+    let idx_legacy_res = p.find("rtt_ms").expect("legacy role=function result missing");
+    let idx_modern_id = p.find("call_tt160_modern_1").expect("modern tool_call id missing");
+    let idx_modern_name = p.find("fetch_metrics").expect("modern tool_call name missing");
+    let idx_modern_arg = p.find("gateway-api").expect("modern tool_call args missing");
+    let idx_modern_res = p.find("p99_ms").expect("modern role=tool result missing");
+
+    assert!(
+        idx_legacy_call < idx_legacy_arg
+            && idx_legacy_arg < idx_legacy_res
+            && idx_legacy_res < idx_modern_name
+            && idx_modern_name < idx_modern_id
+            && idx_modern_id < idx_modern_arg
+            && idx_modern_arg < idx_modern_res,
+        "Mixed legacy+modern tool history order corrupted in full_prompt:\n{}",
+        p
+    );
+}
+
+#[tokio::test]
+async fn tt160_ac2_sse_disconnect_during_active_thinking_stream_both_protocols_2s() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    // 1. OpenAI SSE with include_thoughts=true, disconnect while actively streaming thoughts
+    state.lock().unwrap().set_mode(MockTurnMode::SlowStream {
+        partial_text: String::new(),
+        thought: "Deep chain-of-thought reasoning in progress...".into(),
+    });
+    let oai_body = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "include_thoughts": true,
+        "messages": [{"role": "user", "content": "Think deeply and solve this"}]
+    })
+    .to_string();
+
+    let mut stream_oai = open_sse_stream(server.port, "/v1/chat/completions", &oai_body)
+        .await
+        .unwrap();
+    let mut oai_buf = vec![0u8; 4096];
+    let n_oai = tokio::time::timeout(Duration::from_secs(5), stream_oai.read(&mut oai_buf))
+        .await
+        .expect("timeout waiting initial OpenAI thinking SSE")
+        .expect("read OpenAI SSE");
+    assert!(n_oai > 0, "expected initial OpenAI SSE headers/data");
+    let st_oai_active = get_stats(server.port).await;
+    assert_eq!(st_oai_active["active_slots"].as_u64(), Some(1), "OpenAI slot should be active: {}", st_oai_active);
+    let _ = stream_oai.shutdown().await;
+    drop(stream_oai);
+
+    let t0 = std::time::Instant::now();
+    loop {
+        let stats = get_stats(server.port).await;
+        let active = stats["active_slots"].as_u64().unwrap_or(99);
+        let queued = stats["queued"].as_u64().unwrap_or(99);
+        let stops = state.lock().unwrap().stop_eval_count;
+        if active == 0 && queued == 0 && stops >= 1 {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(2000),
+            "OpenAI thinking SSE disconnect exceeded 2s: stats={}, stop_eval_count={}",
+            stats,
+            stops
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let stats_after_oai = get_stats(server.port).await;
+    assert_eq!(stats_after_oai["total_errors"].as_u64().unwrap_or(99), 0);
+    assert_eq!(stats_after_oai["cooldown_remaining_ms"].as_u64().unwrap_or(99), 0);
+    let stops_after_oai = state.lock().unwrap().stop_eval_count;
+
+    // 2. Anthropic SSE with thinking.enabled, disconnect while actively streaming thoughts + text
+    state.lock().unwrap().set_mode(MockTurnMode::SlowStream {
+        partial_text: "Partial answer...".into(),
+        thought: "Anthropic thinking delta streaming...".into(),
+    });
+    let anth_body = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 256,
+        "stream": true,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [{"role": "user", "content": "Think deeply for Anthropic"}]
+    })
+    .to_string();
+
+    let mut stream_anth = open_sse_stream(server.port, "/v1/messages", &anth_body)
+        .await
+        .unwrap();
+    let mut anth_buf = vec![0u8; 4096];
+    let n_anth = tokio::time::timeout(Duration::from_secs(5), stream_anth.read(&mut anth_buf))
+        .await
+        .expect("timeout waiting initial Anthropic thinking SSE")
+        .expect("read Anthropic SSE");
+    assert!(n_anth > 0, "expected initial Anthropic SSE headers/data");
+    let st_anth_active = get_stats(server.port).await;
+    assert_eq!(st_anth_active["active_slots"].as_u64(), Some(1), "Anthropic slot should be active: {}", st_anth_active);
+    let _ = stream_anth.shutdown().await;
+    drop(stream_anth);
+
+    let t1 = std::time::Instant::now();
+    loop {
+        let stats = get_stats(server.port).await;
+        let active = stats["active_slots"].as_u64().unwrap_or(99);
+        let queued = stats["queued"].as_u64().unwrap_or(99);
+        let stops = state.lock().unwrap().stop_eval_count;
+        if active == 0 && queued == 0 && stops > stops_after_oai {
+            break;
+        }
+        assert!(
+            t1.elapsed() < Duration::from_millis(2000),
+            "Anthropic thinking SSE disconnect exceeded 2s: stats={}, stop_eval_count={}",
+            stats,
+            stops
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let stats_after_anth = get_stats(server.port).await;
+    assert_eq!(stats_after_anth["total_errors"].as_u64().unwrap_or(99), 0);
+    assert_eq!(stats_after_anth["cooldown_remaining_ms"].as_u64().unwrap_or(99), 0);
+
+    // 3. Immediate follow-up request succeeds cleanly
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "AFTER_THINKING_DISCONNECT_OK".into(),
+        thought: String::new(),
+    });
+    let follow = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "messages": [{"role": "user", "content": "ping"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(follow.status, 200, "Follow-up after thinking disconnect failed: {}", follow.body);
+    assert!(follow.body.contains("AFTER_THINKING_DISCONNECT_OK"));
+}
+
+#[tokio::test]
+async fn tt160_ac3_count_tokens_pure_image_nested_image_tools_and_alias_preflight_cors() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(Some("tt160-secret"), cdp_port, 1).await;
+
+    // 1. OPTIONS preflight on BOTH /v1/messages/count_tokens and alias /messages/count_tokens without auth
+    for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
+        let opt = raw_http(
+            server.port,
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", "https://web-client.example.com"),
+                ("Access-Control-Request-Method", "POST"),
+                ("Access-Control-Request-Headers", "x-api-key, anthropic-version, content-type"),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opt.status, 204, "OPTIONS {} must return 204, got {}", path, opt.status);
+        let acao = opt.header("access-control-allow-origin").unwrap_or("");
+        assert!(!acao.is_empty(), "OPTIONS {} missing ACAO", path);
+        let acam = opt.header("access-control-allow-methods").unwrap_or("").to_ascii_uppercase();
+        assert!(acam.contains("POST") && acam.contains("OPTIONS"), "OPTIONS {} missing POST/OPTIONS: {}", path, acam);
+        let acah = opt.header("access-control-allow-headers").unwrap_or("").to_ascii_lowercase();
+        assert!(
+            acah == "*" || (acah.contains("x-api-key") && acah.contains("anthropic-version") && acah.contains("content-type")),
+            "OPTIONS {} did not allow requested headers: {}",
+            path,
+            acah
+        );
+    }
+
+    // 2. Wrong Bearer token on alias /messages/count_tokens must return 401 WITH CORS headers
+    let bad_auth = raw_http(
+        server.port,
+        "POST",
+        "/messages/count_tokens",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer wrong-tt160-key"),
+            ("Origin", "https://web-client.example.com"),
+        ],
+        Some(&json!({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]}).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_auth.status, 401, "Wrong Bearer key must return 401: {}", bad_auth.body);
+    assert_cors_headers(&bad_auth, "POST /messages/count_tokens 401");
+
+    let count_on = |path: &'static str, body: String| {
+        let port = server.port;
+        async move {
+            let resp = raw_http(
+                port,
+                "POST",
+                path,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", "Bearer tt160-secret"),
+                    ("Origin", "https://web-client.example.com"),
+                ],
+                Some(&body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status, 200, "POST {} failed: {}", path, resp.body);
+            assert_cors_headers(&resp, &format!("POST {} tt160", path));
+            let v: Value = serde_json::from_str(&resp.body).unwrap();
+            v["input_tokens"].as_u64().unwrap_or(0)
+        }
+    };
+
+    // 3. Pure image block (NO system, NO text) — positive, route-consistent, and scales with multiple images
+    let one_img = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": TT154_TINY_PNG_B64
+                }
+            }]
+        }]
+    })
+    .to_string();
+    let two_imgs = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": TT154_TINY_PNG_B64
+                    }
+                },
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": TT154_TINY_PNG_B64
+                    }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let v1_one_img = count_on("/v1/messages/count_tokens", one_img.clone()).await;
+    let alias_one_img = count_on("/messages/count_tokens", one_img).await;
+    assert!(v1_one_img > 0, "Pure image block must return positive input_tokens, got 0");
+    assert_eq!(v1_one_img, alias_one_img, "Both routes must agree on pure image count");
+
+    let v1_two_imgs = count_on("/v1/messages/count_tokens", two_imgs.clone()).await;
+    let alias_two_imgs = count_on("/messages/count_tokens", two_imgs).await;
+    assert_eq!(v1_two_imgs, alias_two_imgs);
+    assert!(
+        v1_two_imgs > v1_one_img,
+        "Two images must yield more input_tokens than one image: one={} two={}",
+        v1_one_img,
+        v1_two_imgs
+    );
+
+    // 4. Image nested inside tool_result must increase input_tokens
+    let tr_no_img = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_img_1", "name": "screenshot", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_img_1", "content": [{"type": "text", "text": "done"}]}]}
+        ]
+    })
+    .to_string();
+    let tr_with_img = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_img_1", "name": "screenshot", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_img_1", "content": [
+                {"type": "text", "text": "done"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": TT154_TINY_PNG_B64}}
+            ]}]}
+        ]
+    })
+    .to_string();
+    let c_no_img = count_on("/v1/messages/count_tokens", tr_no_img).await;
+    let c_with_img = count_on("/v1/messages/count_tokens", tr_with_img).await;
+    assert!(
+        c_with_img > c_no_img,
+        "Nested tool_result image must increase input_tokens: without={} with={}",
+        c_no_img,
+        c_with_img
+    );
+
+    // 5. Tools definition increases input_tokens vs same message without tools
+    let no_tools = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "Read file"}]
+    })
+    .to_string();
+    let with_tools = json!({
+        "model": "claude-sonnet-4-5",
+        "tool_choice": {"type": "auto"},
+        "tools": [{
+            "name": "read_file",
+            "description": "Reads UTF-8 text content from a file path on disk.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Absolute path"}},
+                "required": ["path"]
+            }
+        }],
+        "messages": [{"role": "user", "content": "Read file"}]
+    })
+    .to_string();
+    let c_no_tools = count_on("/v1/messages/count_tokens", no_tools).await;
+    let c_with_tools = count_on("/v1/messages/count_tokens", with_tools).await;
+    assert!(
+        c_with_tools > c_no_tools,
+        "Tools schema must increase input_tokens: without={} with={}",
+        c_no_tools,
+        c_with_tools
+    );
+}
+
+#[tokio::test]
+async fn tt160_ac4_anthropic_sync_thinking_with_unclosed_fence_comments_and_specific_single_tool() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    // Unclosed fence + // comment + /* */ comment + trailing commas + raw newline + wrong tool + duplicate target tool
+    let messy_reply = "```json\n{\n  // pick target tool\n  \"tool_calls\": [\n    {\"name\": \"wrong_tool\", \"arguments\": {\"x\": 1},},\n    /* primary fetch_doc call */\n    {\"name\": \"fetch_doc\", \"arguments\": {\"url\": \"https://docs.example.com/a/*b*/c\", \"note\": \"line1\nline2\",}},\n    {\"name\": \"fetch_doc\", \"arguments\": {\"url\": \"https://docs.example.com/second\",}},\n  ],\n}";
+
+    let make_req = |thinking_val: Option<Value>| {
+        let mut obj = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "stream": false,
+            "tool_choice": {
+                "type": "tool",
+                "name": "fetch_doc",
+                "disable_parallel_tool_use": true
+            },
+            "tools": [
+                {
+                    "name": "fetch_doc",
+                    "description": "Fetch a document",
+                    "input_schema": {"type": "object", "properties": {"url": {"type": "string"}, "note": {"type": "string"}}}
+                },
+                {
+                    "name": "wrong_tool",
+                    "description": "Should be filtered out",
+                    "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                }
+            ],
+            "messages": [{"role": "user", "content": "Fetch the doc"}]
+        });
+        if let Some(tv) = thinking_val {
+            obj["thinking"] = tv;
+        }
+        obj.to_string()
+    };
+
+    // 1. Explicit thinking.enabled -> sync response includes thinking block + single filtered fetch_doc tool_use
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: messy_reply.into(),
+        thought: "Analyzing URL and preparing single fetch_doc call.".into(),
+    });
+    let resp_on = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(&make_req(Some(json!({"type": "enabled", "budget_tokens": 1024})))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_on.status, 200, "Anthropic sync thinking+tool failed: {}", resp_on.body);
+    let v_on: Value = serde_json::from_str(&resp_on.body).unwrap();
+    assert_eq!(v_on["stop_reason"].as_str(), Some("tool_use"), "Expected stop_reason=tool_use: {}", resp_on.body);
+    let blocks_on = v_on["content"].as_array().expect("content must be array");
+    let thinking_blocks: Vec<&Value> = blocks_on.iter().filter(|b| b["type"] == "thinking").collect();
+    let tool_blocks: Vec<&Value> = blocks_on.iter().filter(|b| b["type"] == "tool_use").collect();
+    assert_eq!(thinking_blocks.len(), 1, "Expected 1 thinking block: {}", resp_on.body);
+    assert_eq!(
+        thinking_blocks[0]["thinking"].as_str(),
+        Some("Analyzing URL and preparing single fetch_doc call.")
+    );
+    assert_eq!(tool_blocks.len(), 1, "disable_parallel_tool_use + specific tool must yield exactly 1 tool_use: {}", resp_on.body);
+    assert_eq!(tool_blocks[0]["name"].as_str(), Some("fetch_doc"));
+    assert_eq!(
+        tool_blocks[0]["input"]["url"].as_str(),
+        Some("https://docs.example.com/a/*b*/c"),
+        "URL with // and /* */ inside string must NOT be corrupted by comment stripping"
+    );
+    assert_eq!(
+        tool_blocks[0]["input"]["note"].as_str(),
+        Some("line1\nline2"),
+        "Raw newline inside JSON string must be preserved"
+    );
+
+    // 2. thinking.disabled -> NO thinking block in sync response, single fetch_doc still parsed
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: messy_reply.into(),
+        thought: "HIDDEN_THOUGHT_MUST_NOT_APPEAR".into(),
+    });
+    let resp_off = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(&make_req(Some(json!({"type": "disabled"})))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_off.status, 200, "Anthropic sync thinking.disabled failed: {}", resp_off.body);
+    assert!(!resp_off.body.contains("HIDDEN_THOUGHT_MUST_NOT_APPEAR"), "Disabled thinking leaked: {}", resp_off.body);
+    let v_off: Value = serde_json::from_str(&resp_off.body).unwrap();
+    let blocks_off = v_off["content"].as_array().expect("content must be array");
+    assert!(blocks_off.iter().all(|b| b["type"] != "thinking"), "Must not emit thinking block when disabled: {}", resp_off.body);
+    let tool_blocks_off: Vec<&Value> = blocks_off.iter().filter(|b| b["type"] == "tool_use").collect();
+    assert_eq!(tool_blocks_off.len(), 1);
+    assert_eq!(tool_blocks_off[0]["name"].as_str(), Some("fetch_doc"));
+}
