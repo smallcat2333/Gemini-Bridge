@@ -1701,6 +1701,7 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, cd
     if (restartBtn) restartBtn.style.display = gwConfigDirty ? 'inline-block' : 'none';
     stopBtn.textContent = '停止';
     kpiGrid.classList.remove('is-offline');
+    invoke('set_tray_gateway_state', { running: true }).catch(() => {});
     return;
   }
 
@@ -1721,6 +1722,7 @@ function applyGatewayUi({ phase, managed = false, pid = null, cdpPort = null, cd
   stopBtn.title = managed ? '强制终止托管进程' : '网关未运行';
   stopBtn.textContent = '停止';
   kpiGrid.classList.add('is-offline');
+  invoke('set_tray_gateway_state', { running: false }).catch(() => {});
 }
 
 async function launchGatewayInternal(customStatusText = null) {
@@ -1782,7 +1784,7 @@ async function restartGateway(customMsg = null) {
   gwTransition = 'starting';
   applyGatewayUi({ phase: 'stopping', statusText: customMsg || '正在重启网关以应用新配置...' });
   try {
-    await invoke('stop_gateway');
+    await invoke('stop_gateway', { port: gatewayPort() });
     await new Promise(r => setTimeout(r, 380));
     const { res, online, wantHeadless } = await launchGatewayInternal(customMsg || '正在重新拉起网关与 Chrome CDP...');
     gwTransition = null;
@@ -1802,10 +1804,14 @@ async function restartGateway(customMsg = null) {
 
 async function stopGateway() {
   if (gwTransition) return;
+  if (!gwRuntimeState.online && !gwRuntimeState.managed) {
+    showToast('当前端口网关未运行，无需停止', 'warn');
+    return;
+  }
   gwTransition = 'stopping';
   applyGatewayUi({ phase: 'stopping' });
   try {
-    await invoke('stop_gateway');
+    await invoke('stop_gateway', { port: gatewayPort() });
     await new Promise(r => setTimeout(r, 450));
     gwTransition = null;
     await refreshAll();
@@ -2080,6 +2086,13 @@ function renderClientSnippets() {
   setTxt('cursorBaseUrl', oaUrl);
   setTxt('cursorApiKey', hasCustomKey ? `${key.slice(0, 4)}••••${key.length > 6 ? key.slice(-2) : ''} (点击复制原文)` : key);
 
+  const piModelDefs = [
+    ['gemini-4-neon', 'Gemini 4 Neon (Thinking / Pro)'],
+    ['gemini-4-carbon', 'Gemini 4 Carbon (Ultra / Coding)'],
+    ['gemini-4-helium', 'Gemini 4 Helium (Fast)'],
+    ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
+    ['gemini-web-auto', 'Gemini Web Auto (Actual Active Model)'],
+  ];
   const piPreview = {
     providers: {
       'gemini-bridge': {
@@ -2092,7 +2105,27 @@ function renderClientSnippets() {
           sessionAffinityFormat: 'openrouter',
           supportsStore: false,
         },
-        models: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-helium', 'gemini-4-hydrogen', 'gemini-web-auto'],
+        models: piModelDefs.map(([id, name]) => ({
+          type: 'chat',
+          id,
+          name,
+          reasoning: true,
+          thinkingLevelMap: {
+            minimal: null,
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+          },
+          input: ['text'],
+          cost: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+          },
+          contextWindow: 1000000,
+          maxTokens: 65536,
+        })),
       }
     }
   };
@@ -2445,11 +2478,96 @@ function getFilteredTraces() {
   });
 }
 
+function isTraceReplayIncomplete(t) {
+  if (!t) return true;
+  if (Boolean(t.replay_truncated)) return true;
+  if (!t.replay_body && typeof t.full_input === 'string' && t.full_input.includes('...[truncated')) {
+    return true;
+  }
+  return false;
+}
+
+function extractTextFromContent(val) {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    return val
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          if (typeof part.text === 'string') return part.text;
+          if (typeof part.content === 'string') return part.content;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function inspectStreamReplayError(bodyStr, isAnthropic = false) {
+  const raw = String(bodyStr || '');
+  const lines = raw.split(/\r?\n/);
+  let currentEvent = '';
+  let sawErrorEvent = false;
+  let errorMsg = '';
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = '';
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim().toLowerCase();
+      if (currentEvent === 'error') {
+        sawErrorEvent = true;
+      }
+      continue;
+    }
+    if (!line.startsWith('data:')) continue;
+    const dataPart = line.slice(5).trim();
+    if (!dataPart || dataPart === '[DONE]') continue;
+    try {
+      const obj = JSON.parse(dataPart);
+      if (currentEvent === 'error' || obj?.type === 'error' || obj?.error) {
+        const msg = obj?.error?.message
+          || (typeof obj?.error === 'string' ? obj.error : '')
+          || obj?.message
+          || JSON.stringify(obj?.error || obj);
+        return { failed: true, message: msg || '流式返回错误事件' };
+      }
+    } catch (_) {
+      if (currentEvent === 'error') {
+        errorMsg = dataPart;
+      }
+    }
+  }
+
+  if (sawErrorEvent) {
+    return { failed: true, message: errorMsg || '流式返回错误事件' };
+  }
+  if (!raw.trim()) {
+    return { failed: true, message: '流式响应为空' };
+  }
+  if (isAnthropic && !raw.includes('message_stop') && raw.includes('"error"')) {
+    return { failed: true, message: 'Anthropic 流式响应异常中断' };
+  }
+  return null;
+}
+
 function syncTraceActionButtons() {
-  const hasSel = Boolean(getSelectedTrace());
+  const sel = getSelectedTrace();
+  const hasSel = Boolean(sel);
+  const incomplete = isTraceReplayIncomplete(sel);
   const replayBtn = document.getElementById('traceReplayBtn');
   const pgBtn = document.getElementById('traceToPgBtn');
-  if (replayBtn) replayBtn.disabled = !hasSel || Boolean(traceReplayingId);
+  if (replayBtn) {
+    replayBtn.disabled = !hasSel || Boolean(traceReplayingId) || incomplete;
+    replayBtn.title = incomplete
+      ? '该请求内容超长已被截断保存，无法原样重放；请点「带入 Playground」补全后发送'
+      : '按原协议、模型与生效参数一键重放当前请求';
+  }
   if (pgBtn) pgBtn.disabled = !hasSel;
 }
 
@@ -2478,6 +2596,8 @@ function renderTracesTable() {
     const effortTag = t.effort ? ` <span class="badge pass" style="font-size:10.5px;padding:1px 5px;" title="实际生效思考强度">${esc(t.effort)}</span>` : '';
     const isSel = t.id === selectedTraceId;
     const isReplaying = t.id === traceReplayingId;
+    const incomplete = isTraceReplayIncomplete(t);
+    const truncTag = incomplete ? ' <span class="badge running" style="font-size:10.5px;padding:1px 5px;" title="内容超长已截断，请带入 Playground 补全后调试">已截断</span>' : '';
     const safeId = esc(t.id);
     return `
       <tr class="${isSel ? 'row-selected' : ''}" style="cursor:pointer;" onclick="showTraceById('${safeId}')">
@@ -2489,11 +2609,11 @@ function renderTracesTable() {
         <td>${t.used_incremental ? '<span class="badge pass">增量</span>' : (t.used_standby_tab ? '<span class="badge pass">预热</span>' : '<span class="badge idle">全量</span>')}</td>
         <td>${t.tool_calls_count}</td>
         <td class="mono" title="TTFT / 总耗时">${t.ttft_ms ? `${t.ttft_ms}/${t.duration_ms}ms` : `${t.duration_ms}ms`}</td>
-        <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span></td>
+        <td><span class="badge ${t.status === 'ok' ? 'pass' : 'fail'}">${esc(t.status)}</span>${truncTag}</td>
         <td class="muted">${esc(t.input_preview)}</td>
         <td>
           <div class="row" style="gap:4px;flex-wrap:nowrap;">
-            <button class="ok" data-testid="trace-replay-row-btn" style="padding:3px 7px;font-size:11px;" ${isReplaying ? 'disabled' : ''} onclick="event.stopPropagation();replayTraceById('${safeId}')">${isReplaying ? '重放中' : '重放'}</button>
+            <button class="ok" data-testid="trace-replay-row-btn" style="padding:3px 7px;font-size:11px;" ${(isReplaying || incomplete) ? 'disabled' : ''} title="${incomplete ? '该记录内容已被截断，无法原样重放，请点「带入」补全后调试' : '原样重放本条请求'}" onclick="event.stopPropagation();replayTraceById('${safeId}')">${isReplaying ? '重放中' : (incomplete ? '已截断' : '重放')}</button>
             <button class="secondary" data-testid="trace-to-pg-row-btn" style="padding:3px 7px;font-size:11px;" onclick="event.stopPropagation();loadTraceIntoPlayground('${safeId}')">带入</button>
           </div>
         </td>
@@ -2553,6 +2673,10 @@ async function replayTraceById(id) {
     showToast('未找到要重放的流水记录', 'warn');
     return;
   }
+  if (isTraceReplayIncomplete(t)) {
+    showToast('该请求内容超长已被截断保存，无法原样重放，请点击「带入 Playground」补全后发送', 'warn');
+    return;
+  }
   if (!gwRuntimeState.online) {
     showToast('网关未运行，请先启动网关后再重放请求', 'warn');
     return;
@@ -2566,7 +2690,7 @@ async function replayTraceById(id) {
   const box = document.getElementById('traceReplayResultBox');
   const titleEl = document.getElementById('traceReplayResultTitle');
   const bodyEl = document.getElementById('traceReplayResultBody');
-  const { path, payload } = buildReplayRequestFromTrace(t);
+  const { path, payload, isAnthropic } = buildReplayRequestFromTrace(t);
   if (box) box.style.display = 'block';
   if (titleEl) titleEl.textContent = `正在重放 ${t.protocol} · ${payload.model || t.model} (${path})...`;
   if (bodyEl) bodyEl.textContent = '已发送重放请求，等待网关返回...';
@@ -2591,15 +2715,24 @@ async function replayTraceById(id) {
       r = await gwFetch('POST', path, payload);
     }
 
+    const streamErr = (r.ok && payload.stream) ? inspectStreamReplayError(r.body, isAnthropic) : null;
+    const replayOk = Boolean(r.ok) && !streamErr;
+
     if (titleEl) {
-      titleEl.textContent = `重放${r.ok ? '成功' : '失败'} · HTTP ${r.status} · ${r.duration_ms}ms · ${path}`;
+      const errNote = streamErr ? ` · 流式错误: ${streamErr.message}` : '';
+      titleEl.textContent = `重放${replayOk ? '成功' : '失败'} · HTTP ${r.status}${errNote} · ${r.duration_ms}ms · ${path}`;
     }
     let formatted = r.body;
     try {
       formatted = JSON.stringify(JSON.parse(r.body), null, 2);
     } catch (_) {}
     if (bodyEl) bodyEl.textContent = formatted || '(空响应)';
-    showToast(r.ok ? `请求重放成功 (${r.duration_ms}ms)` : `请求重放失败 (HTTP ${r.status})`, r.ok ? 'ok' : 'err');
+    showToast(
+      replayOk
+        ? `请求重放成功 (${r.duration_ms}ms)`
+        : (streamErr ? `请求重放失败: ${streamErr.message}` : `请求重放失败 (HTTP ${r.status})`),
+      replayOk ? 'ok' : 'err'
+    );
   } catch (e) {
     if (titleEl) titleEl.textContent = '重放异常';
     if (bodyEl) bodyEl.textContent = String(e);
@@ -2623,8 +2756,12 @@ function loadTraceIntoPlayground(id) {
   const modelEl = document.getElementById('pgModel');
   const thinkEl = document.getElementById('pgThinking');
   const streamEl = document.getElementById('pgStream');
+  const toolsEl = document.getElementById('pgTools');
   const sysEl = document.getElementById('pgSystem');
   const inputEl = document.getElementById('pgInput');
+
+  // Always isolate from any previous Playground conversation & session
+  newPgSession();
 
   if (protoEl) protoEl.value = isAnthropic ? 'anthropic' : 'openai';
   if (modelEl) {
@@ -2634,28 +2771,48 @@ function loadTraceIntoPlayground(id) {
     }
   }
   if (thinkEl) {
-    const eff = (t.effort || '').toLowerCase();
+    const bodyEff = t.replay_body?.thinking_level
+      || t.replay_body?.reasoning_effort
+      || t.replay_body?.output_config?.effort
+      || t.effort
+      || '';
+    const eff = String(bodyEff).toLowerCase();
     thinkEl.value = ['low', 'medium', 'high'].includes(eff) ? eff : '';
   }
   if (streamEl) streamEl.checked = Boolean(t.stream);
+  if (toolsEl) toolsEl.checked = Boolean(Array.isArray(t.replay_body?.tools) && t.replay_body.tools.length > 0);
 
   let sysPrompt = '';
   let userPrompt = t.full_input || t.input_preview || '';
   if (t.replay_body && typeof t.replay_body === 'object') {
-    if (isAnthropic && typeof t.replay_body.system === 'string') {
-      sysPrompt = t.replay_body.system;
+    if (isAnthropic && t.replay_body.system !== undefined && t.replay_body.system !== null) {
+      sysPrompt = extractTextFromContent(t.replay_body.system);
     }
     const msgs = Array.isArray(t.replay_body.messages) ? t.replay_body.messages : [];
-    const sysMsg = msgs.find(m => m && (m.role === 'system' || m.role === 'developer'));
-    if (!sysPrompt && sysMsg && typeof sysMsg.content === 'string') {
-      sysPrompt = sysMsg.content;
+    const sysParts = msgs
+      .filter(m => m && (m.role === 'system' || m.role === 'developer'))
+      .map(m => extractTextFromContent(m.content))
+      .filter(Boolean);
+    if (!sysPrompt && sysParts.length) {
+      sysPrompt = sysParts.join('\n\n');
     }
-    const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
-    if (lastUser) {
-      if (typeof lastUser.content === 'string') {
-        userPrompt = lastUser.content;
-      } else if (Array.isArray(lastUser.content)) {
-        userPrompt = lastUser.content.map(c => (typeof c === 'string' ? c : (c?.text || ''))).filter(Boolean).join('\n');
+    const nonSys = msgs.filter(m => m && m.role !== 'system' && m.role !== 'developer');
+    let lastUserIdx = -1;
+    for (let idx = nonSys.length - 1; idx >= 0; idx--) {
+      if (nonSys[idx].role === 'user') {
+        lastUserIdx = idx;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      userPrompt = extractTextFromContent(nonSys[lastUserIdx].content);
+      const priorMsgs = nonSys.slice(0, lastUserIdx);
+      for (const pm of priorMsgs) {
+        const text = extractTextFromContent(pm.content);
+        if (!text) continue;
+        const role = pm.role === 'assistant' ? 'assistant' : 'user';
+        appendMsg(role, text, `${role} · 历史导入`);
+        pgHistory.push({ role, content: text });
       }
     }
   }
@@ -2664,7 +2821,11 @@ function loadTraceIntoPlayground(id) {
 
   switchTab('playground', document.getElementById('navPlaygroundBtn'));
   if (inputEl) inputEl.focus();
-  showToast('已将请求参数带入 Playground，可直接修改或发送', 'ok');
+  if (isTraceReplayIncomplete(t)) {
+    showToast('该记录内容曾被截断，已清空旧会话并带入 Playground，请补全后发送', 'warn');
+  } else {
+    showToast('已清空旧会话并将请求参数带入 Playground，可直接修改或发送', 'ok');
+  }
 }
 
 function loadSelectedTraceToPlayground() {
@@ -3472,8 +3633,16 @@ async function runCliTask() {
 }
 
 async function stopCliTask() {
-  await invoke('stop_cli_task');
-  appendCliCard('已手动中止 CLI 任务', 'idle', 'STOPPED', '');
+  try {
+    const stopped = await invoke('stop_cli_task');
+    if (stopped) {
+      appendCliCard('已请求中止 CLI 任务（等待进程退出）', 'idle', 'STOPPING', '');
+    } else {
+      showToast('当前没有正在运行的 CLI 任务', 'warn');
+    }
+  } catch (e) {
+    showToast('中止 CLI 任务失败: ' + e, 'err');
+  }
 }
 
 function esc(s) {
@@ -3571,7 +3740,13 @@ async function init() {
   });
   await listen('tray-action', (ev) => {
     if (ev.payload === 'start-gateway') startGateway();
-    else if (ev.payload === 'stop-gateway') stopGateway();
+    else if (ev.payload === 'stop-gateway') {
+      if (gwRuntimeState.online || gwRuntimeState.managed) {
+        stopGateway();
+      } else {
+        showToast('当前端口网关未运行，无需停止', 'warn');
+      }
+    }
     else if (ev.payload === 'open-browser') openBrowserWindow();
   });
   await listen('window-restored-from-tray', () => {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -16,21 +16,30 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_LOG_LINES: usize = 300;
 
+struct ActiveCliHandle {
+    run_id: u64,
+    pid: Option<u32>,
+    kill_tx: Option<oneshot::Sender<()>>,
+}
+
 struct AppState {
     gateway_child: Mutex<Option<Child>>,
     gateway_pid: Mutex<Option<u32>>,
-    cli_child: Mutex<Option<Child>>,
+    cli_run_seq: AtomicU64,
+    cli_active: Mutex<Option<ActiveCliHandle>>,
     logs: Mutex<VecDeque<String>>,
     http: reqwest::Client,
     minimize_to_tray: AtomicBool,
     is_exiting: AtomicBool,
+    tray_start_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    tray_stop_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
 
 impl AppState {
@@ -42,11 +51,14 @@ impl AppState {
         Self {
             gateway_child: Mutex::new(None),
             gateway_pid: Mutex::new(None),
-            cli_child: Mutex::new(None),
+            cli_run_seq: AtomicU64::new(0),
+            cli_active: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             http,
             minimize_to_tray: AtomicBool::new(true),
             is_exiting: AtomicBool::new(false),
+            tray_start_item: Mutex::new(None),
+            tray_stop_item: Mutex::new(None),
         }
     }
 
@@ -447,10 +459,165 @@ async fn start_gateway(
     Ok(GatewayProcStatus { running: true, pid })
 }
 
+#[cfg(windows)]
+mod proc_control {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const NO_ERROR: u32 = 0;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcpRowOwnerPid {
+        state: u32,
+        local_addr: u32,
+        local_port: u32,
+        remote_addr: u32,
+        remote_port: u32,
+        owning_pid: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            tcp_table: *mut c_void,
+            size: *mut u32,
+            order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: *mut c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub fn find_listening_pid_on_port(port: u16) -> Option<u32> {
+        let mut size: u32 = 0;
+        let first = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if first != ERROR_INSUFFICIENT_BUFFER || size < 4 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut c_void,
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if ret != NO_ERROR {
+            return None;
+        }
+        let count = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+        for i in 0..count {
+            let offset = 4 + i * row_size;
+            if offset + row_size > buf.len() {
+                break;
+            }
+            let row = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid)
+            };
+            let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
+            if local_port == port && row.owning_pid != 0 {
+                return Some(row.owning_pid);
+            }
+        }
+        None
+    }
+
+    pub fn process_image_basename(pid: u32) -> Option<String> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut wide = vec![0u16; 1024];
+        let mut len = wide.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len) };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&wide[..len as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    }
+
+    pub fn terminate_pid(pid: u32) -> bool {
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let ok = unsafe { TerminateProcess(handle, 1) } != 0;
+        unsafe { CloseHandle(handle) };
+        ok
+    }
+
+    pub fn terminate_external_gateway_on_port(port: u16) -> Result<Option<u32>, String> {
+        let Some(pid) = find_listening_pid_on_port(port) else {
+            return Ok(None);
+        };
+        let basename = process_image_basename(pid).unwrap_or_default();
+        if basename != "gemini-bridge.exe" {
+            return Err(format!(
+                "端口 :{port} 当前监听进程为 '{}' (PID {pid})，非 gemini-bridge.exe，已拒绝终止",
+                if basename.is_empty() { "unknown" } else { &basename }
+            ));
+        }
+        if terminate_pid(pid) {
+            Ok(Some(pid))
+        } else {
+            Err(format!("无法终止端口 :{port} 上的外部网关进程 (PID {pid})"))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod proc_control {
+    pub fn terminate_pid(_pid: u32) -> bool {
+        false
+    }
+
+    pub fn terminate_external_gateway_on_port(_port: u16) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 async fn stop_gateway(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    port: Option<u16>,
 ) -> Result<GatewayProcStatus, String> {
     let taken_child = {
         let mut guard = state.gateway_child.lock().await;
@@ -465,23 +632,17 @@ async fn stop_gateway(
     };
     *state.gateway_pid.lock().await = None;
 
-    // If the gateway was running externally (unmanaged), also terminate external gemini-bridge.exe
-    // so clicking "强制停止" reliably frees port 14328 for a clean restart.
-    #[cfg(windows)]
-    if !stopped_managed {
-        let mut kill_cmd = Command::new("taskkill");
-        kill_cmd
-            .args(["/F", "/IM", "gemini-bridge.exe"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-        let _ = kill_cmd.status().await;
-    }
-
     let msg = if stopped_managed {
         "[harness] stopped managed gemini-bridge serve process".to_string()
+    } else if let Some(target_port) = port {
+        match proc_control::terminate_external_gateway_on_port(target_port)? {
+            Some(pid) => format!(
+                "[harness] stopped external gemini-bridge.exe (pid={pid}) on port :{target_port}"
+            ),
+            None => format!("[harness] no running gateway found on port :{target_port}"),
+        }
     } else {
-        "[harness] terminated external gemini-bridge.exe process".to_string()
+        "[harness] no managed gateway process to stop".to_string()
     };
     state.push_log(msg.clone()).await;
     let _ = app.emit("gateway-log", msg);
@@ -627,9 +788,17 @@ async fn run_cli_task(
     args: RunCliArgs,
 ) -> Result<i32, String> {
     {
-        let mut guard = state.cli_child.lock().await;
-        if let Some(mut old) = guard.take() {
-            let _ = old.kill().await;
+        let prior = {
+            let mut guard = state.cli_active.lock().await;
+            guard.take()
+        };
+        if let Some(mut old) = prior {
+            if let Some(tx) = old.kill_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(pid) = old.pid {
+                let _ = proc_control::terminate_pid(pid);
+            }
         }
     }
 
@@ -684,9 +853,19 @@ async fn run_cli_task(
         .spawn()
         .map_err(|e| format!("无法执行 {}: {e}", args.binary_path))?;
 
+    let child_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    *state.cli_child.lock().await = Some(child);
+    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+    let run_id = state.cli_run_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut guard = state.cli_active.lock().await;
+        *guard = Some(ActiveCliHandle {
+            run_id,
+            pid: child_pid,
+            kill_tx: Some(kill_tx),
+        });
+    }
 
     let app_out = app.clone();
     let out_task = tokio::spawn(async move {
@@ -720,18 +899,23 @@ async fn run_cli_task(
         }
     });
 
-    let taken_cli = {
-        let mut guard = state.cli_child.lock().await;
-        guard.take()
+    let exit_code = tokio::select! {
+        status = child.wait() => {
+            status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)
+        }
+        _ = kill_rx => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            -1
+        }
     };
-    let exit_code = if let Some(mut c) = taken_cli {
-        c.wait()
-            .await
-            .map(|s| s.code().unwrap_or(-1))
-            .unwrap_or(-1)
-    } else {
-        -1
-    };
+
+    {
+        let mut guard = state.cli_active.lock().await;
+        if guard.as_ref().is_some_and(|h| h.run_id == run_id) {
+            *guard = None;
+        }
+    }
 
     let _ = out_task.await;
     let _ = err_task.await;
@@ -739,13 +923,35 @@ async fn run_cli_task(
 }
 
 #[tauri::command]
-async fn stop_cli_task(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+async fn stop_cli_task(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     let taken = {
-        let mut guard = state.cli_child.lock().await;
+        let mut guard = state.cli_active.lock().await;
         guard.take()
     };
-    if let Some(mut c) = taken {
-        let _ = c.kill().await;
+    let Some(mut handle) = taken else {
+        return Ok(false);
+    };
+    let mut signaled = false;
+    if let Some(tx) = handle.kill_tx.take() {
+        signaled = tx.send(()).is_ok();
+    }
+    if !signaled {
+        if let Some(pid) = handle.pid {
+            signaled = proc_control::terminate_pid(pid);
+        }
+    }
+    Ok(signaled)
+}
+
+#[tauri::command]
+async fn set_tray_gateway_state(state: State<'_, Arc<AppState>>, running: bool) -> Result<(), String> {
+    let start_item = state.tray_start_item.lock().await.clone();
+    let stop_item = state.tray_stop_item.lock().await.clone();
+    if let Some(item) = start_item {
+        let _ = item.set_enabled(!running);
+    }
+    if let Some(item) = stop_item {
+        let _ = item.set_enabled(running);
     }
     Ok(())
 }
@@ -792,19 +998,33 @@ fn kill_managed_children_nonblocking(state: &Arc<AppState>) {
     if let Some(mut child) = gw {
         let _ = child.start_kill();
     }
-    let cli = state.cli_child.try_lock().ok().and_then(|mut g| g.take());
-    if let Some(mut child) = cli {
-        let _ = child.start_kill();
+    let cli = state.cli_active.try_lock().ok().and_then(|mut g| g.take());
+    if let Some(mut handle) = cli {
+        if let Some(tx) = handle.kill_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(pid) = handle.pid {
+            let _ = proc_control::terminate_pid(pid);
+        }
     }
 }
 
-fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+fn setup_system_tray(
+    app: &tauri::App,
+    state: &Arc<AppState>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
     let clients_item =
         MenuItem::with_id(app, "tray_clients", "打开客户端接入中心", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let start_gw_item = MenuItem::with_id(app, "tray_start_gw", "启动网关", true, None::<&str>)?;
-    let stop_gw_item = MenuItem::with_id(app, "tray_stop_gw", "停止网关", true, None::<&str>)?;
+    let stop_gw_item = MenuItem::with_id(app, "tray_stop_gw", "停止网关", false, None::<&str>)?;
+    if let Ok(mut guard) = state.tray_start_item.try_lock() {
+        *guard = Some(start_gw_item.clone());
+    }
+    if let Ok(mut guard) = state.tray_stop_item.try_lock() {
+        *guard = Some(stop_gw_item.clone());
+    }
     let browser_item =
         MenuItem::with_id(app, "tray_open_browser", "打开浏览器", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -898,6 +1118,7 @@ fn main() {
     };
 
     let state = Arc::new(AppState::new());
+    let state_for_setup = Arc::clone(&state);
     let state_for_exit = Arc::clone(&state);
     let state_for_window = Arc::clone(&state);
 
@@ -908,7 +1129,7 @@ fn main() {
                 let _ = appearance::apply(&window, true);
                 let _ = appearance::refresh(&window);
             }
-            if let Err(err) = setup_system_tray(app) {
+            if let Err(err) = setup_system_tray(app, &state_for_setup) {
                 eprintln!("[harness] system tray setup failed: {err}");
             }
             if let Some(guard) = single_guard.as_mut() {
@@ -947,6 +1168,7 @@ fn main() {
             gateway_http_stream,
             run_cli_task,
             stop_cli_task,
+            set_tray_gateway_state,
             set_minimize_to_tray,
             get_minimize_to_tray,
             show_main_window,
@@ -964,4 +1186,75 @@ fn main() {
             kill_managed_children_nonblocking(&state_for_exit);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_port_lookup_identifies_listener_and_refuses_non_gateway_process() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let pid = proc_control::find_listening_pid_on_port(port);
+        assert_eq!(pid, Some(std::process::id()));
+
+        // Current test binary is NOT gemini-bridge.exe, so scoped stop MUST refuse to kill it.
+        let err = proc_control::terminate_external_gateway_on_port(port).unwrap_err();
+        assert!(err.contains("非 gemini-bridge.exe"));
+
+        drop(listener);
+        assert_eq!(proc_control::find_listening_pid_on_port(port), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn active_cli_kill_channel_actually_terminates_running_child() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+
+        let state = Arc::new(AppState::new());
+        {
+            let mut guard = state.cli_active.lock().await;
+            *guard = Some(ActiveCliHandle {
+                run_id: 1,
+                pid,
+                kill_tx: Some(kill_tx),
+            });
+        }
+
+        let runner = tokio::spawn(async move {
+            tokio::select! {
+                status = child.wait() => status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1),
+                _ = kill_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    -1
+                }
+            }
+        });
+
+        // Give child a moment to start, then trigger cancellation through AppState
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let taken = state.cli_active.lock().await.take();
+        assert!(taken.is_some());
+        if let Some(mut h) = taken {
+            assert!(h.kill_tx.take().unwrap().send(()).is_ok());
+        }
+
+        let code = tokio::time::timeout(Duration::from_secs(3), runner)
+            .await
+            .expect("child should exit promptly after cancel")
+            .unwrap();
+        assert_eq!(code, -1);
+    }
 }

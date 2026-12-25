@@ -354,6 +354,14 @@ def run_all():
             page.click("#clientPingBtn")
             page.wait_for_function("document.getElementById('clientPingBadge').textContent.includes('连通正常')", timeout=6000)
 
+            # RV389-R1: Verify Pi JSON preview outputs structured model objects compatible with inspect_pi_provider_at
+            pi_preview_obj = json.loads(page.text_content("#piConfigPreview") or "{}")
+            pi_models = pi_preview_obj.get("providers", {}).get("gemini-bridge", {}).get("models", [])
+            assert len(pi_models) == 5 and all(
+                isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("reasoning") is True
+                for m in pi_models
+            ), f"Pi preview JSON models must be structured objects: {pi_models}"
+
             # Capture screenshot of Client Hub
             page.screenshot(path=str(EVIDENCE_DIR / "ui_clients_hub.png"), full_page=False)
             print("[PASS] UI-AC4 Client Hub cards, format tabs, Claude install, ping & screenshot")
@@ -415,6 +423,13 @@ def run_all():
             page.evaluate("window.__TAURI_EMIT__('tray-navigate', 'clients')")
             assert page.is_visible("#tab-clients.active"), "AC3 tray-navigate 'clients' failed"
 
+            # RV389-R1: Tray stop-gateway while offline must NOT invoke stop_gateway
+            before_stops = page.evaluate("window.__TAURI_CALLS__.filter(c => c.cmd === 'stop_gateway').length")
+            page.evaluate("gwRuntimeState = { online: false, managed: false, headless: null }; window.__TAURI_EMIT__('tray-action', 'stop-gateway');")
+            time.sleep(0.15)
+            after_stops = page.evaluate("window.__TAURI_CALLS__.filter(c => c.cmd === 'stop_gateway').length")
+            assert after_stops == before_stops, f"Offline tray stop must not invoke stop_gateway ({before_stops} -> {after_stops})"
+
             # High-DPI 960x480 check
             page.set_viewport_size({"width": 960, "height": 480})
             time.sleep(0.15)
@@ -439,12 +454,18 @@ def run_all():
                   stream: false, status: 'error', duration_ms: 85, input_preview: 'Anthropic Beta Prompt',
                   full_input: 'Anthropic Beta Prompt', error: 'Upstream timeout',
                   replay_path: '/v1/messages',
-                  replay_body: { model: 'gemini-4-carbon', max_tokens: 512, stream: false, system: 'Be brief', messages: [{ role: 'user', content: 'Anthropic Beta Prompt' }] }
+                  replay_body: {
+                    model: 'gemini-4-carbon', max_tokens: 512, stream: false,
+                    system: [{ type: 'text', text: 'Be brief' }, { type: 'text', text: 'Use Chinese' }],
+                    messages: [{ role: 'user', content: 'Anthropic Beta Prompt' }]
+                  }
                 },
                 {
                   id: 'tr-3', ts: 1798175010, protocol: 'openai', model: 'gemini-4-helium', effort: 'low',
-                  stream: false, status: 'ok', duration_ms: 60, input_preview: 'Legacy Trace Gamma',
-                  full_input: 'Legacy Trace Gamma', output_preview: 'Gamma OK', full_output: 'Gamma OK'
+                  stream: false, status: 'ok', duration_ms: 60, input_preview: 'Truncated Gamma',
+                  full_input: 'Truncated Gamma', output_preview: 'Gamma OK', full_output: 'Gamma OK',
+                  replay_truncated: true,
+                  replay_body: { model: 'gemini-4-helium', stream: false, messages: [{ role: 'user', content: 'Truncated...[truncated 10 chars]' }] }
                 }
               ];
             }""")
@@ -473,18 +494,24 @@ def run_all():
                 f"AC5 replay request mismatch: {replays}"
             )
 
+            # RV389-R1: Truncated trace disables direct replay button
+            assert page.locator("[data-testid='trace-replay-row-btn']").nth(2).is_disabled(), "Truncated trace must disable blind replay button"
+
             # Screenshot of Traces & Replay result
             page.screenshot(path=str(EVIDENCE_DIR / "ui_traces_replay.png"), full_page=False)
 
-            # Click "带入 Playground" on Anthropic trace (tr-2)
+            # RV389-R1: Seed prior Playground history & session, then click "带入 Playground" on Anthropic array-system trace (tr-2)
+            page.evaluate("pgHistory = [{ role: 'user', content: 'stale old msg' }]; document.getElementById('pgSession').value = 'old_sess_123';")
             page.select_option("#traceFilterProto", "anthropic")
             page.locator("[data-testid='trace-to-pg-row-btn']").first.click()
             page.wait_for_selector("#tab-playground.active", timeout=5000)
             assert page.input_value("#pgProto") == "anthropic"
             assert page.input_value("#pgModel") == "gemini-4-carbon"
             assert page.input_value("#pgThinking") == "medium"
-            assert page.input_value("#pgSystem") == "Be brief"
+            assert page.input_value("#pgSystem") == "Be brief\nUse Chinese"
             assert page.input_value("#pgInput") == "Anthropic Beta Prompt"
+            assert page.evaluate("pgHistory.length") == 0, "Playground history must be reset on trace handoff"
+            assert page.input_value("#pgSession") != "old_sess_123", "Playground session ID must be refreshed on trace handoff"
             print("[PASS] UI-AC5 Traces filter, replay, Playground handoff & screenshot")
 
             assert len(console_errors) == 0, f"Unexpected page errors: {console_errors}"

@@ -1,8 +1,114 @@
 use crate::web::pool::SUPPORTED_MODELS;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "原子替换 {} 失败: {}",
+            dst.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::rename(src, dst).map_err(|e| format!("原子替换 {} 失败: {e}", dst.display()))
+}
+
+/// Write bytes to a unique sibling temporary file, fsync, and atomically replace `path`.
+/// Never truncates `path` in place; cleans up the temporary file on any error.
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path.is_dir() {
+        return Err(format!("目标路径 {} 是目录，无法覆盖写入", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0u32..16 {
+        let candidate = parent.join(format!(".{stem}.gb-tmp-{pid}-{nanos}-{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "创建临时文件 {} 失败: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    let tmp_path = tmp_path.ok_or_else(|| "无法生成唯一临时文件名".to_string())?;
+    let mut tmp_file = tmp_file.expect("tmp_file set with tmp_path");
+
+    let write_res = tmp_file
+        .write_all(bytes)
+        .and_then(|_| tmp_file.sync_all())
+        .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_path.display()));
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file_atomically(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
 
 pub const PI_PROVIDER_NAME: &str = "gemini-bridge";
 pub const DEFAULT_LOCAL_API_KEY: &str = "gemini-bridge-local";
@@ -254,15 +360,9 @@ pub fn install_pi_provider_at(
         .ok_or_else(|| "models.json 中的 providers 字段不是对象".to_string())?;
     providers_obj.insert(PI_PROVIDER_NAME.to_string(), entry);
 
-    if let Some(parent) = models_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
-    }
-
     let formatted = serde_json::to_string_pretty(&Value::Object(root_map))
         .map_err(|e| format!("序列化 models.json 失败: {e}"))?;
-    fs::write(models_path, format!("{formatted}\n"))
-        .map_err(|e| format!("写入 {} 失败: {e}", models_path.display()))?;
+    atomic_write_file(models_path, format!("{formatted}\n").as_bytes())?;
 
     Ok(inspect_pi_provider_at(models_path))
 }
@@ -398,15 +498,9 @@ pub fn install_claude_code_at(
         Value::String(model_id.to_string()),
     );
 
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
-    }
-
     let formatted = serde_json::to_string_pretty(&Value::Object(root_map))
         .map_err(|e| format!("序列化 settings.json 失败: {e}"))?;
-    fs::write(settings_path, format!("{formatted}\n"))
-        .map_err(|e| format!("写入 {} 失败: {e}", settings_path.display()))?;
+    atomic_write_file(settings_path, format!("{formatted}\n").as_bytes())?;
 
     Ok(inspect_claude_code_at(settings_path))
 }
@@ -539,6 +633,53 @@ mod tests {
         assert_eq!(merged["env"]["ANTHROPIC_AUTH_TOKEN"], "secret-token-123");
         assert_eq!(merged["env"]["ANTHROPIC_MODEL"], "gemini-4-carbon");
 
+        // Ensure no sibling temp files remain after atomic write.
+        let leftover_tmp: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".gb-tmp-"))
+            .collect();
+        assert!(leftover_tmp.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_preserves_original_file_when_replace_fails() {
+        let dir = std::env::temp_dir().join(format!("gb_atomic_fail_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: invalid existing JSON must fail before touching the original file.
+        let settings_path = dir.join("settings.json");
+        let original = "{ corrupted json";
+        fs::write(&settings_path, original).unwrap();
+        let err = install_claude_code_at(&settings_path, "127.0.0.1", 14328, None, None).unwrap_err();
+        assert!(err.contains("JSON"));
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), original);
+
+        // Case 2: target is a read-only file -> atomic replace fails cleanly, original intact, zero temp residue.
+        let ro_path = dir.join("readonly_settings.json");
+        let ro_orig = "{\n  \"permissions\": {\"defaultMode\": \"plan\"}\n}\n";
+        fs::write(&ro_path, ro_orig).unwrap();
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_path, perms).unwrap();
+
+        let ro_res = install_claude_code_at(&ro_path, "127.0.0.1", 14328, Some("k"), None);
+        // On Windows MoveFileExW fails with access denied on read-only target; verify original untouched if failed.
+        if ro_res.is_err() {
+            assert_eq!(fs::read_to_string(&ro_path).unwrap(), ro_orig);
+        }
+        let leftover_tmp: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".gb-tmp-"))
+            .collect();
+        assert!(leftover_tmp.is_empty());
+
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&ro_path, perms);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -68,6 +68,8 @@ pub struct TraceEntry {
     pub replay_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay_body: Option<Value>,
+    #[serde(default)]
+    pub replay_truncated: bool,
 }
 
 #[derive(Clone)]
@@ -964,27 +966,56 @@ fn error_http_status_code(err: &BridgeError) -> u16 {
     }
 }
 
-fn cap_json_value(v: &Value, max_str_chars: usize) -> Value {
+fn cap_json_value_tracked(v: &Value, max_str_chars: usize) -> (Value, bool) {
     match v {
-        Value::String(s) => Value::String(cap_text(s, max_str_chars)),
-        Value::Array(arr) => Value::Array(arr.iter().map(|item| cap_json_value(item, max_str_chars)).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, val)| (k.clone(), cap_json_value(val, max_str_chars)))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::String(s) => {
+            if s.chars().count() > max_str_chars {
+                (Value::String(cap_text(s, max_str_chars)), true)
+            } else {
+                (Value::String(s.clone()), false)
+            }
+        }
+        Value::Array(arr) => {
+            let mut truncated = false;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let (val, t) = cap_json_value_tracked(item, max_str_chars);
+                truncated |= t;
+                out.push(val);
+            }
+            (Value::Array(out), truncated)
+        }
+        Value::Object(map) => {
+            let mut truncated = false;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                let (v_capped, t) = cap_json_value_tracked(val, max_str_chars);
+                truncated |= t;
+                out.insert(k.clone(), v_capped);
+            }
+            (Value::Object(out), truncated)
+        }
+        other => (other.clone(), false),
     }
 }
 
-fn build_openai_replay_body(req: &OpenAiChatRequest) -> Value {
+fn build_openai_replay_body(
+    req: &OpenAiChatRequest,
+    resolved_thinking: Option<&str>,
+    task_mode: Option<bool>,
+    permission_mode: Option<PermissionMode>,
+    account_id: Option<&str>,
+) -> (Value, bool) {
+    let mut truncated = false;
     let msgs: Vec<Value> = req
         .messages
         .iter()
         .map(|m| {
             let mut obj = serde_json::Map::new();
             obj.insert("role".to_string(), Value::String(m.role.clone()));
-            obj.insert("content".to_string(), cap_json_value(&m.content, MAX_TRACE_BODY_CHARS));
+            let (content_val, t) = cap_json_value_tracked(&m.content, MAX_TRACE_BODY_CHARS);
+            truncated |= t;
+            obj.insert("content".to_string(), content_val);
             if let Some(name) = &m.name {
                 obj.insert("name".to_string(), Value::String(name.clone()));
             }
@@ -1001,29 +1032,44 @@ fn build_openai_replay_body(req: &OpenAiChatRequest) -> Value {
     if !req.tools.is_empty() {
         obj.insert("tools".to_string(), Value::Array(req.tools.clone()));
     }
-    if let Some(eff) = req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()) {
+    if let Some(eff) = resolved_thinking
+        .or(req.thinking_level.as_deref())
+        .or(req.reasoning_effort.as_deref())
+    {
         obj.insert("reasoning_effort".to_string(), Value::String(eff.to_string()));
     }
-    if let Some(tm) = req.task_mode {
+    if let Some(tm) = task_mode.or(req.task_mode) {
         obj.insert("task_mode".to_string(), Value::Bool(tm));
     }
-    if let Some(pm) = &req.permission_mode {
-        obj.insert("permission_mode".to_string(), Value::String(pm.clone()));
+    if let Some(pm) = permission_mode
+        .map(|m| m.as_str())
+        .or(req.permission_mode.as_deref())
+    {
+        obj.insert("permission_mode".to_string(), Value::String(pm.to_string()));
     }
-    if let Some(acc) = &req.account_id {
-        obj.insert("account_id".to_string(), Value::String(acc.clone()));
+    if let Some(acc) = account_id.or(req.account_id.as_deref()) {
+        obj.insert("account_id".to_string(), Value::String(acc.to_string()));
     }
-    Value::Object(obj)
+    (Value::Object(obj), truncated)
 }
 
-fn build_anthropic_replay_body(req: &AnthropicRequest) -> Value {
+fn build_anthropic_replay_body(
+    req: &AnthropicRequest,
+    resolved_thinking: Option<&str>,
+    task_mode: Option<bool>,
+    permission_mode: Option<PermissionMode>,
+    account_id: Option<&str>,
+) -> (Value, bool) {
+    let mut truncated = false;
     let msgs: Vec<Value> = req
         .messages
         .iter()
         .map(|m| {
+            let (content_val, t) = cap_json_value_tracked(&m.content, MAX_TRACE_BODY_CHARS);
+            truncated |= t;
             json!({
                 "role": m.role,
-                "content": cap_json_value(&m.content, MAX_TRACE_BODY_CHARS),
+                "content": content_val,
             })
         })
         .collect();
@@ -1032,7 +1078,9 @@ fn build_anthropic_replay_body(req: &AnthropicRequest) -> Value {
     obj.insert("messages".to_string(), Value::Array(msgs));
     obj.insert("stream".to_string(), Value::Bool(req.stream));
     if !req.system.is_null() {
-        obj.insert("system".to_string(), cap_json_value(&req.system, MAX_TRACE_BODY_CHARS));
+        let (sys_val, t) = cap_json_value_tracked(&req.system, MAX_TRACE_BODY_CHARS);
+        truncated |= t;
+        obj.insert("system".to_string(), sys_val);
     }
     if !req.tools.is_empty() {
         obj.insert("tools".to_string(), Value::Array(req.tools.clone()));
@@ -1040,19 +1088,34 @@ fn build_anthropic_replay_body(req: &AnthropicRequest) -> Value {
     if let Some(th) = &req.thinking {
         obj.insert("thinking".to_string(), th.clone());
     }
-    if let Some(eff) = req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()) {
+    if let Some(oc) = &req.output_config {
+        obj.insert("output_config".to_string(), oc.clone());
+    }
+    let output_cfg_effort = req
+        .output_config
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
+    if let Some(eff) = resolved_thinking
+        .or(req.thinking_level.as_deref())
+        .or(req.reasoning_effort.as_deref())
+        .or(output_cfg_effort)
+    {
         obj.insert("thinking_level".to_string(), Value::String(eff.to_string()));
     }
-    if let Some(tm) = req.task_mode {
+    if let Some(tm) = task_mode.or(req.task_mode) {
         obj.insert("task_mode".to_string(), Value::Bool(tm));
     }
-    if let Some(pm) = &req.permission_mode {
-        obj.insert("permission_mode".to_string(), Value::String(pm.clone()));
+    if let Some(pm) = permission_mode
+        .map(|m| m.as_str())
+        .or(req.permission_mode.as_deref())
+    {
+        obj.insert("permission_mode".to_string(), Value::String(pm.to_string()));
     }
-    if let Some(acc) = &req.account_id {
-        obj.insert("account_id".to_string(), Value::String(acc.clone()));
+    if let Some(acc) = account_id.or(req.account_id.as_deref()) {
+        obj.insert("account_id".to_string(), Value::String(acc.to_string()));
     }
-    Value::Object(obj)
+    (Value::Object(obj), truncated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1068,6 +1131,7 @@ fn spawn_streaming_turn(
     user_agent: Option<String>,
     replay_path: Option<String>,
     replay_body: Option<Value>,
+    replay_truncated: bool,
 ) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
     let has_tools = !tool_specs.is_empty();
     let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
@@ -1295,6 +1359,7 @@ fn spawn_streaming_turn(
                         full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
                         replay_path,
                         replay_body,
+                        replay_truncated,
                     })
                     .await;
 
@@ -1362,6 +1427,7 @@ fn spawn_streaming_turn(
                         full_output: String::new(),
                         replay_path,
                         replay_body,
+                        replay_truncated,
                     })
                     .await;
                 let _ = item_tx.send(Err(err));
@@ -1482,7 +1548,6 @@ async fn openai_chat_completions(
     let full_prompt = build_openai_full_prompt(&tool_specs, &system_text, &non_sys_msgs);
     let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
     let replay_path = Some("/v1/chat/completions".to_string());
-    let replay_body = Some(build_openai_replay_body(&req));
 
     let delta_prompt = build_openai_delta_prompt(&non_sys_msgs);
     let (session_key, native_session) = resolve_session_identity(
@@ -1509,6 +1574,14 @@ async fn openai_chat_completions(
         req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()),
         None,
     );
+    let (built_replay_body, replay_truncated) = build_openai_replay_body(
+        &req,
+        resolved_thinking.as_deref(),
+        task_mode,
+        permission_mode,
+        account_id.as_deref(),
+    );
+    let replay_body = Some(built_replay_body);
     let effective_effort = resolved_thinking
         .clone()
         .or_else(|| state.pool.default_thinking_level());
@@ -1537,6 +1610,7 @@ async fn openai_chat_completions(
             user_agent,
             replay_path,
             replay_body,
+            replay_truncated,
         );
         return match item_rx.recv().await {
             Some(Ok(first_item)) => {
@@ -1614,6 +1688,7 @@ async fn openai_chat_completions(
                     full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
                     replay_path,
                     replay_body,
+                    replay_truncated,
                 })
                 .await;
             build_openai_sync_or_static_response(
@@ -1679,6 +1754,7 @@ async fn openai_chat_completions(
                     full_output: String::new(),
                     replay_path,
                     replay_body,
+                    replay_truncated,
                 })
                 .await;
             map_bridge_error_http(err)
@@ -2121,7 +2197,6 @@ async fn anthropic_messages(
     let full_prompt = build_anthropic_full_prompt(&tool_specs, &system_text, &req.messages);
     let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
     let replay_path = Some("/v1/messages".to_string());
-    let replay_body = Some(build_anthropic_replay_body(&req));
 
     let delta_prompt = req.messages.last().map(|m| {
         let raw = extract_text_content(&m.content);
@@ -2167,6 +2242,14 @@ async fn anthropic_messages(
         .clone()
         .or_else(|| state.pool.default_thinking_level());
     let account_id = resolve_account_id(&headers, req.account_id.as_deref());
+    let (built_replay_body, replay_truncated) = build_anthropic_replay_body(
+        &req,
+        resolved_thinking.as_deref(),
+        task_mode,
+        permission_mode,
+        account_id.as_deref(),
+    );
+    let replay_body = Some(built_replay_body);
     let (harness, user_agent) = infer_harness_from_headers(&headers);
     let turn_req = TurnRequest {
         session_key: session_key.clone(),
@@ -2192,6 +2275,7 @@ async fn anthropic_messages(
             user_agent,
             replay_path,
             replay_body,
+            replay_truncated,
         );
         return match item_rx.recv().await {
             Some(Ok(first_item)) => build_anthropic_live_sse(
@@ -2273,6 +2357,7 @@ async fn anthropic_messages(
                     full_output: cap_text(&raw_reply, MAX_TRACE_BODY_CHARS),
                     replay_path,
                     replay_body,
+                    replay_truncated,
                 })
                 .await;
             build_anthropic_sync_or_static_response(
@@ -2338,6 +2423,7 @@ async fn anthropic_messages(
                     full_output: String::new(),
                     replay_path,
                     replay_body,
+                    replay_truncated,
                 })
                 .await;
             map_bridge_error_http(err)
@@ -3286,6 +3372,7 @@ mod tests {
             full_output: "ok output".to_string(),
             replay_path: Some("/v1/chat/completions".to_string()),
             replay_body: Some(json!({ "model": model })),
+            replay_truncated: false,
         };
         let entries = vec![
             sample("1", "openai", "ok", "gemini-4-neon", "hello world", None),
@@ -3348,16 +3435,26 @@ mod tests {
             permission_mode: Some("bypass".into()),
             account_id: None,
         };
-        let oa_body = build_openai_replay_body(&oa);
+        let (oa_body, oa_trunc) = build_openai_replay_body(
+            &oa,
+            Some("high"),
+            Some(true),
+            Some(PermissionMode::Deny),
+            Some("u1"),
+        );
+        assert!(!oa_trunc);
         assert_eq!(oa_body["model"], "gemini-4-neon");
         assert_eq!(oa_body["stream"], true);
         assert_eq!(oa_body["reasoning_effort"], "high");
+        assert_eq!(oa_body["task_mode"], true);
+        assert_eq!(oa_body["permission_mode"], "deny");
+        assert_eq!(oa_body["account_id"], "u1");
         assert_eq!(oa_body["messages"][0]["content"], "ping");
         assert_eq!(oa_body["tools"].as_array().unwrap().len(), 1);
 
         let anth = AnthropicRequest {
             model: "gemini-4-carbon".into(),
-            system: Value::String("be helpful".into()),
+            system: json!([{ "type": "text", "text": "be helpful" }]),
             messages: vec![AnthropicMessage {
                 role: "user".into(),
                 content: Value::String("claude ping".into()),
@@ -3365,17 +3462,50 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             thinking: None,
-            output_config: None,
-            thinking_level: Some("medium".into()),
+            output_config: Some(json!({ "effort": "high" })),
+            thinking_level: None,
             reasoning_effort: None,
             task_mode: None,
             permission_mode: None,
             account_id: None,
         };
-        let anth_body = build_anthropic_replay_body(&anth);
+        let (anth_body, anth_trunc) = build_anthropic_replay_body(
+            &anth,
+            Some("high"),
+            Some(false),
+            Some(PermissionMode::FailFast),
+            Some("u2"),
+        );
+        assert!(!anth_trunc);
         assert_eq!(anth_body["model"], "gemini-4-carbon");
-        assert_eq!(anth_body["system"], "be helpful");
-        assert_eq!(anth_body["thinking_level"], "medium");
+        assert_eq!(anth_body["output_config"]["effort"], "high");
+        assert_eq!(anth_body["thinking_level"], "high");
+        assert_eq!(anth_body["permission_mode"], "fail_fast");
+        assert_eq!(anth_body["account_id"], "u2");
+        assert_eq!(anth_body["system"][0]["text"], "be helpful");
         assert_eq!(anth_body["messages"][0]["content"], "claude ping");
+
+        // Oversized prompt sets replay_truncated = true
+        let huge = "x".repeat(MAX_TRACE_BODY_CHARS + 50);
+        let oa_huge = OpenAiChatRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![OpenAiMessage {
+                role: "user".into(),
+                content: Value::String(huge),
+                name: None,
+                tool_call_id: None,
+            }],
+            stream: false,
+            tools: Vec::new(),
+            reasoning_effort: None,
+            thinking_level: None,
+            session_id: None,
+            prompt_cache_key: None,
+            task_mode: None,
+            permission_mode: None,
+            account_id: None,
+        };
+        let (_, huge_trunc) = build_openai_replay_body(&oa_huge, None, None, None, None);
+        assert!(huge_trunc);
     }
 }

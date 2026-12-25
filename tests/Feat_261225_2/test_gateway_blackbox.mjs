@@ -78,3 +78,47 @@ test('AC5: buildReplayRequestFromTrace handles structured replay_body and legacy
     [{ role: 'user', content: 'legacy prompt' }]
   );
 });
+
+test('RV389-R1 regressions: SSE stream error detection, truncation guard, array system text & Pi JSON schema', () => {
+  const html = fs.readFileSync(path.join(REPO_ROOT, 'harness', 'ui', 'index.html'), 'utf8');
+  const start = html.indexOf('function isTraceReplayIncomplete(');
+  assert.ok(start > 0, 'isTraceReplayIncomplete not found');
+  const end = html.indexOf('\nfunction syncTraceActionButtons(', start);
+  assert.ok(end > start, 'end anchor for trace helpers not found');
+  const fnSrc = html.slice(start, end);
+  const sandbox = {};
+  vm.runInNewContext(
+    `${fnSrc}\nthis.isInc = isTraceReplayIncomplete; this.ext = extractTextFromContent; this.sseErr = inspectStreamReplayError;`,
+    sandbox
+  );
+
+  // Truncation detection
+  assert.equal(sandbox.isInc({ replay_truncated: true, replay_body: { model: 'a' } }), true);
+  assert.equal(sandbox.isInc({ replay_truncated: false, replay_body: { model: 'a' } }), false);
+  assert.equal(sandbox.isInc({ full_input: 'abc...[truncated 12 chars]' }), true);
+
+  // Anthropic array-block system extraction
+  assert.equal(
+    sandbox.ext([{ type: 'text', text: 'Rule 1' }, { type: 'text', text: 'Rule 2' }]),
+    'Rule 1\nRule 2'
+  );
+  assert.equal(sandbox.ext('Plain system'), 'Plain system');
+
+  // HTTP 200 SSE error streams must be detected as failed
+  const oaErrBody = 'data: {"error":{"code":"TIMEOUT","message":"upstream timed out"}}\n\ndata: [DONE]\n';
+  const oaErr = sandbox.sseErr(oaErrBody, false);
+  assert.ok(oaErr && oaErr.failed && oaErr.message.includes('upstream timed out'));
+
+  const anthErrBody = 'event: error\ndata: {"type":"error","error":{"type":"TIMEOUT","message":"stream aborted"}}\n';
+  const anthErr = sandbox.sseErr(anthErrBody, true);
+  assert.ok(anthErr && anthErr.failed && anthErr.message.includes('stream aborted'));
+
+  // Clean SSE streams pass
+  const oaOkBody = 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n';
+  assert.equal(sandbox.sseErr(oaOkBody, false), null);
+  const anthOkBody = 'event: content_block_delta\ndata: {"delta":{"text":"hi"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n';
+  assert.equal(sandbox.sseErr(anthOkBody, true), null);
+
+  // Pi preview schema uses object models (not string array)
+  assert.ok(html.includes("type: 'chat'") && html.includes('thinkingLevelMap:'), 'Pi preview must emit structured model objects');
+});
