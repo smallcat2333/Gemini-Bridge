@@ -3333,6 +3333,29 @@ mod tests {
         let p2 = prepare_anthropic_turn_payload(&[], "system", &pure_anth_t2).unwrap();
         assert_eq!(p1.first_user_fingerprint_text, p2.first_user_fingerprint_text);
         assert_eq!(p2.delta_attachments.len(), 1);
+
+        // Cold-start recovery (e.g. gateway restart or account relay): when turn 2 is text-only follow-up
+        // after an image turn, full_attachments preserves turn 1's image while delta_attachments is empty (hot turn skips re-upload)
+        let follow_up_anth = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "text", "text": "看这张图" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+                ]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: Value::String("已看到图片".to_string()),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: Value::String("请放大描述右上角细节".to_string()),
+            },
+        ];
+        let cold_vs_hot = prepare_anthropic_turn_payload(&[], "", &follow_up_anth).unwrap();
+        assert_eq!(cold_vs_hot.full_attachments.len(), 1);
+        assert_eq!(cold_vs_hot.delta_attachments.len(), 0);
     }
 
     async fn send_raw_http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
