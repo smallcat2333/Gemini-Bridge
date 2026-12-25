@@ -954,7 +954,7 @@
     position: fixed;
     right: 20px;
     bottom: 20px;
-    width: min(440px, calc(100vw - 32px));
+    width: min(468px, calc(100vw - 32px));
     z-index: 80;
     background: #1b202b;
     border: 1px solid rgba(237, 193, 109, 0.62);
@@ -1630,6 +1630,7 @@
               <option value="rule">规则命中</option>
               <option value="timeout">超时自动</option>
               <option value="auto">模式自动</option>
+              <option value="cancelled">连接取消</option>
             </select>
             <input id="auditFilterQuery" data-testid="audit-filter-query" placeholder="搜索摘要、目录路径、原因或规则..." style="flex:1;min-width:190px;" oninput="scheduleAuditQuery()" />
             <button class="secondary" id="auditFilterResetBtn" onclick="resetAuditFilters()">重置</button>
@@ -4580,6 +4581,7 @@ let permState = {
   activeSubtab: 'audit',
   editingRuleId: null,
   dismissedFloatId: null,
+  floatIndex: 0,
   sseKey: null,
   sseStatus: 'disconnected',
   lastEventSeq: 0,
@@ -4661,6 +4663,22 @@ function bindPermissionDelegatedEvents() {
       const act = btn.dataset.action;
       if (act === 'goto-perm') {
         switchTab('permissions', document.getElementById('navPermissionsBtn'));
+      } else if (act === 'float-prev') {
+        const len = permState.pending.length;
+        if (len > 1) {
+          capturePermReasonDrafts();
+          permState.floatIndex = (permState.floatIndex - 1 + len) % len;
+          permState.dismissedFloatId = null;
+          renderPermFloatModal(false);
+        }
+      } else if (act === 'float-next') {
+        const len = permState.pending.length;
+        if (len > 1) {
+          capturePermReasonDrafts();
+          permState.floatIndex = (permState.floatIndex + 1) % len;
+          permState.dismissedFloatId = null;
+          renderPermFloatModal(false);
+        }
       } else if (act === 'dismiss-float') {
         permState.dismissedFloatId = btn.dataset.permId || null;
         renderPermFloatModal();
@@ -4853,14 +4871,23 @@ function renderPermPendingList(shouldCapture = true) {
   }
 }
 
-function renderPermFloatModal() {
+function renderPermFloatModal(shouldCapture = true) {
   const modal = document.getElementById('permFloatModal');
   const body = document.getElementById('permFloatModalBody');
   if (!modal || !body) return;
-  capturePermReasonDrafts();
+  if (shouldCapture) capturePermReasonDrafts();
   const onPermTab = document.getElementById('tab-permissions')?.classList.contains('active');
-  const top = permState.pending[0];
-  if (!top || onPermTab || permState.dismissedFloatId === top.id) {
+  const total = permState.pending.length;
+  if (!total || onPermTab) {
+    permState.floatIndex = 0;
+    modal.classList.remove('show');
+    body.innerHTML = '';
+    return;
+  }
+  const idx = Math.max(0, Math.min(permState.floatIndex || 0, total - 1));
+  permState.floatIndex = idx;
+  const top = permState.pending[idx];
+  if (!top || permState.dismissedFloatId === top.id) {
     modal.classList.remove('show');
     body.innerHTML = '';
     return;
@@ -4872,20 +4899,33 @@ function renderPermFloatModal() {
   const targets = Array.isArray(top.targets) ? top.targets : [];
   const kindLabel = PERM_KIND_LABELS[top.kind] || top.kind || '未知操作';
   const draft = permReasonDrafts.get(top.id) || '';
+  const switcherHtml = total > 1
+    ? `<div class="row" style="gap:4px;" data-testid="perm-float-switcher">
+        <button class="secondary" style="padding:2px 7px;font-size:12px;" data-action="float-prev" data-testid="perm-float-prev-btn" title="上一条">‹ 上一条</button>
+        <span class="muted perm-num" style="font-size:12px;">${idx + 1} / ${total}</span>
+        <button class="secondary" style="padding:2px 7px;font-size:12px;" data-action="float-next" data-testid="perm-float-next-btn" title="下一条">下一条 ›</button>
+      </div>`
+    : '';
   body.innerHTML = `
-    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-      <strong>待人工审批提醒${permState.pending.length > 1 ? `（共 ${permState.pending.length} 条）` : ''}</strong>
-      <span class="badge running perm-num" data-perm-float-countdown="${esc(top.id)}">剩余 ${remainSec}s</span>
+    <div class="row" style="justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+      <strong>待人工审批提醒${total > 1 ? `（共 ${total} 条）` : ''}</strong>
+      <div class="row" style="gap:6px;align-items:center;">
+        ${switcherHtml}
+        <span class="badge running perm-num" data-perm-float-countdown="${esc(top.id)}">剩余 ${remainSec}s</span>
+      </div>
     </div>
     <div><strong>${esc(top.title || kindLabel)}</strong> <span class="muted">· ${esc(kindLabel)}</span></div>
     <div class="muted" style="margin:4px 0 8px;">${esc(top.summary || '')}</div>
     ${targets.length ? `<div class="perm-targets-box">${targets.map(t => `<div class="mono">${esc(t)}</div>`).join('')}</div>` : ''}
     <input id="perm-float-reason-${esc(top.id)}" data-perm-reason-input="${esc(top.id)}" value="${esc(draft)}" placeholder="审批原因（可选）" style="width:100%;margin:8px 0 10px;" />
-    <div class="row" style="justify-content:space-between;">
-      <button class="secondary" data-action="goto-perm">前往审批中心</button>
-      <div class="row">
+    <div class="row" style="justify-content:space-between;gap:6px;flex-wrap:wrap;">
+      <div class="row" style="gap:6px;">
+        <button class="secondary" data-action="goto-perm">前往审批中心</button>
         <button class="secondary" data-action="dismiss-float" data-perm-id="${esc(top.id)}">稍后</button>
+      </div>
+      <div class="row" style="gap:6px;">
         <button class="danger" data-action="decide-perm" data-perm-id="${esc(top.id)}" data-decision="skip" data-remember="false">跳过 / 拒绝</button>
+        <button data-testid="perm-float-allow-rule-btn" data-action="decide-perm" data-perm-id="${esc(top.id)}" data-decision="allow" data-remember="true">允许并加规则</button>
         <button class="ok" data-action="decide-perm" data-perm-id="${esc(top.id)}" data-decision="allow" data-remember="false">允许</button>
       </div>
     </div>`;
