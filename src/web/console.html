@@ -1196,10 +1196,55 @@ function bindPlaygroundMultimodalEvents() {
   }
 }
 
+function parseSseErrorObject(obj, eventName = '') {
+  if (!obj || typeof obj !== 'object') return null;
+  const isErrEvent = String(eventName || '').trim().toLowerCase() === 'error';
+  if (obj.type === 'error' || obj.error != null || isErrEvent) {
+    const errObj = obj.error && typeof obj.error === 'object' ? obj.error : null;
+    const code = errObj?.code || errObj?.type || obj.code || (isErrEvent || obj.type === 'error' ? 'STREAM_ERROR' : 'ERROR');
+    const message = typeof obj.error === 'string'
+      ? obj.error
+      : (errObj?.message || obj.message || JSON.stringify(obj));
+    return { code: String(code), message: String(message) };
+  }
+  return null;
+}
+
+function extractSseStreamError(rawText) {
+  let currentEvent = '';
+  for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = '';
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim().toLowerCase();
+      continue;
+    }
+    if (!line.startsWith('data:')) continue;
+    const body = line.slice(5).trim();
+    const evName = currentEvent;
+    currentEvent = '';
+    if (!body || body === '[DONE]') continue;
+    try {
+      const obj = JSON.parse(body);
+      const err = parseSseErrorObject(obj, evName);
+      if (err) return err;
+    } catch (_) {
+      if (evName === 'error') {
+        return { code: 'STREAM_ERROR', message: body };
+      }
+    }
+  }
+  return null;
+}
+
 window.__pgMultimodal = {
   buildPlaygroundUserContent,
   serializePlaygroundMessages,
   getSessionAttachmentStats,
+  extractSseStreamError,
   inferMimeFromFile,
   addPlaygroundFiles,
   clearPgAttachments,
@@ -1317,23 +1362,54 @@ async function sendPlayground() {
 
     if (stream && r.ok) {
       const rawText = await r.text();
-      rawEl.textContent = `[${r.status} · ${ms}ms · SSE]\n` + rawText;
       let reply = '';
-      for (const line of rawText.split('\n')) {
+      let currentEvent = '';
+      let streamErr = null;
+      for (const rawLine of rawText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) {
+          currentEvent = '';
+          continue;
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim().toLowerCase();
+          continue;
+        }
         if (!line.startsWith('data:')) continue;
         const body = line.slice(5).trim();
+        const evName = currentEvent;
+        currentEvent = '';
         if (!body || body === '[DONE]') continue;
         try {
           const ev = JSON.parse(body);
+          const parsedErr = parseSseErrorObject(ev, evName);
+          if (parsedErr) {
+            streamErr = parsedErr;
+            continue;
+          }
           if (ev.choices?.[0]?.delta?.content) reply += ev.choices[0].delta.content;
           if (ev.choices?.[0]?.delta?.tool_calls) reply += '\n[tool_calls] ' + JSON.stringify(ev.choices[0].delta.tool_calls);
           if (ev.delta?.text) reply += ev.delta.text;
           if (ev.delta?.partial_json) reply += '\n[tool_use] ' + ev.delta.partial_json;
-        } catch (_) {}
+        } catch (_) {
+          if (evName === 'error') {
+            streamErr = { code: 'STREAM_ERROR', message: body };
+          }
+        }
       }
-      reply = reply.trim() || '(empty SSE reply)';
-      appendMsg('assistant', reply, `${proto} · ${model} · ${ms}ms`);
-      pgHistory.push({ role: 'assistant', text: reply, attachments: [] });
+      if (streamErr) {
+        rawEl.textContent = `[${r.status} · ${ms}ms · SSE ERROR]\n` + rawText;
+        rollbackFailedTurn(`流式请求失败（${streamErr.message}），已从会话历史移除，不影响后续提问或重试`);
+        const errDisplay = reply.trim()
+          ? `${reply.trim()}\n\n[${streamErr.code}] ${streamErr.message}`
+          : `[${streamErr.code}] ${streamErr.message}`;
+        appendMsg('assistant', errDisplay, `${proto} · ${model} · error ${streamErr.code} · ${ms}ms`);
+      } else {
+        rawEl.textContent = `[${r.status} · ${ms}ms · SSE]\n` + rawText;
+        reply = reply.trim() || '(empty SSE reply)';
+        appendMsg('assistant', reply, `${proto} · ${model} · ${ms}ms`);
+        pgHistory.push({ role: 'assistant', text: reply, attachments: [] });
+      }
     } else {
       let data;
       try {

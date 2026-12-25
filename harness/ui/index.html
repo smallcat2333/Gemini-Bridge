@@ -2731,10 +2731,55 @@ function bindPlaygroundMultimodalEvents() {
   }
 }
 
+function parseSseErrorObject(obj, eventName = '') {
+  if (!obj || typeof obj !== 'object') return null;
+  const isErrEvent = String(eventName || '').trim().toLowerCase() === 'error';
+  if (obj.type === 'error' || obj.error != null || isErrEvent) {
+    const errObj = obj.error && typeof obj.error === 'object' ? obj.error : null;
+    const code = errObj?.code || errObj?.type || obj.code || (isErrEvent || obj.type === 'error' ? 'STREAM_ERROR' : 'ERROR');
+    const message = typeof obj.error === 'string'
+      ? obj.error
+      : (errObj?.message || obj.message || JSON.stringify(obj));
+    return { code: String(code), message: String(message) };
+  }
+  return null;
+}
+
+function extractSseStreamError(rawText) {
+  let currentEvent = '';
+  for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = '';
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim().toLowerCase();
+      continue;
+    }
+    if (!line.startsWith('data:')) continue;
+    const body = line.slice(5).trim();
+    const evName = currentEvent;
+    currentEvent = '';
+    if (!body || body === '[DONE]') continue;
+    try {
+      const obj = JSON.parse(body);
+      const err = parseSseErrorObject(obj, evName);
+      if (err) return err;
+    } catch (_) {
+      if (evName === 'error') {
+        return { code: 'STREAM_ERROR', message: body };
+      }
+    }
+  }
+  return null;
+}
+
 window.__pgMultimodal = {
   buildPlaygroundUserContent,
   serializePlaygroundMessages,
   getSessionAttachmentStats,
+  extractSseStreamError,
   inferMimeFromFile,
   addPlaygroundFiles,
   clearPgAttachments,
@@ -2850,6 +2895,8 @@ async function sendPlayground() {
       let ttftMs = null;
       let liveReply = '';
       let liveRaw = '';
+      let liveEventName = '';
+      let liveStreamError = null;
       const msgEl = appendMsg('assistant', '...', `${proto} · ${model} · streaming...`);
       const metaEl = msgEl.querySelector('.meta');
       const bodyEl = msgEl.querySelector('.msg-body');
@@ -2859,11 +2906,27 @@ async function sendPlayground() {
         const line = ev.payload.line || '';
         liveRaw += line + '\n';
         rawEl.textContent = liveRaw;
-        if (!line.startsWith('data:')) return;
-        const body = line.slice(5).trim();
+        const trimmed = line.trim();
+        if (!trimmed) {
+          liveEventName = '';
+          return;
+        }
+        if (trimmed.startsWith('event:')) {
+          liveEventName = trimmed.slice(6).trim().toLowerCase();
+          return;
+        }
+        if (!trimmed.startsWith('data:')) return;
+        const body = trimmed.slice(5).trim();
+        const evName = liveEventName;
+        liveEventName = '';
         if (!body || body === '[DONE]') return;
         try {
           const obj = JSON.parse(body);
+          const streamErr = parseSseErrorObject(obj, evName);
+          if (streamErr) {
+            liveStreamError = streamErr;
+            return;
+          }
           let piece = '';
           if (obj.choices?.[0]?.delta?.content) piece += obj.choices[0].delta.content;
           if (obj.choices?.[0]?.delta?.tool_calls) piece += '\n[tool_calls] ' + JSON.stringify(obj.choices[0].delta.tool_calls);
@@ -2878,7 +2941,11 @@ async function sendPlayground() {
             if (bodyEl) bodyEl.textContent = liveReply;
             box.scrollTop = box.scrollHeight;
           }
-        } catch (_) {}
+        } catch (_) {
+          if (evName === 'error') {
+            liveStreamError = { code: 'STREAM_ERROR', message: body };
+          }
+        }
       });
       let r;
       try {
@@ -2897,12 +2964,23 @@ async function sendPlayground() {
         unlisten();
       }
       if (r.ok) {
-        const finalReply = liveReply.trim() || '(empty SSE reply)';
+        const streamErr = liveStreamError || extractSseStreamError(r.body);
         const timing = ttftMs !== null ? `TTFT ${ttftMs}ms · Total ${r.duration_ms}ms` : `${r.duration_ms}ms`;
-        if (metaEl) metaEl.textContent = `${proto} · ${model} · ${timing}`;
-        if (bodyEl) bodyEl.textContent = finalReply;
-        rawEl.textContent = `[${r.status} · ${timing} · SSE]\n` + r.body;
-        pgHistory.push({ role: 'assistant', text: finalReply, attachments: [] });
+        if (streamErr) {
+          rollbackFailedTurn(`流式请求失败（${streamErr.message}），已从会话历史移除，不影响后续提问或重试`);
+          const errDisplay = liveReply.trim()
+            ? `${liveReply.trim()}\n\n[${streamErr.code}] ${streamErr.message}`
+            : `[${streamErr.code}] ${streamErr.message}`;
+          if (metaEl) metaEl.textContent = `${proto} · ${model} · error ${streamErr.code} · ${timing}`;
+          if (bodyEl) bodyEl.textContent = errDisplay;
+          rawEl.textContent = `[${r.status} · ${timing} · SSE ERROR]\n` + r.body;
+        } else {
+          const finalReply = liveReply.trim() || '(empty SSE reply)';
+          if (metaEl) metaEl.textContent = `${proto} · ${model} · ${timing}`;
+          if (bodyEl) bodyEl.textContent = finalReply;
+          rawEl.textContent = `[${r.status} · ${timing} · SSE]\n` + r.body;
+          pgHistory.push({ role: 'assistant', text: finalReply, attachments: [] });
+        }
       } else {
         rollbackFailedTurn(`请求被拒绝（HTTP ${r.status}），已从会话历史移除，不影响后续提问`);
         if (metaEl) metaEl.textContent = `${proto} · error ${r.status}`;
