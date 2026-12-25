@@ -64,6 +64,7 @@ cargo test
 
 ## 版本记录
 
+- **2026-12-25（Feat_261225_3 多模态图片与文档输入打通）**：打通 OpenAI/Anthropic 双协议 base64 图片与文档输入解析、校验、CDP 多文件上传与自动清理（64MB 限流、拒公网外链、Trace 脱敏）；升级 Pi 接入配置为 `text+image`；桌面与内置控制台 Playground 支持粘贴/选择/拖放图片与文档自测。
 - **0.2.3**：新增 Pi Agent 无损一键接入（`pi-install` 子命令、`/api/pi/*` 接口与 Harness「接入 Pi」开关）及真实执行模型/线级思考强度向 Flow Coding / Magpie HUD 的精确回传；新增 DOM 进度停滞看门狗与页内自动停止自愈重试（`--stall-timeout`）；支持对话模式与任务模式统一通过协议层 `/v1/processSession` Protobuf 直注切换思考强度（`POST /api/thinking` 热切换）。
 - **0.2.2**：修复「查限额 / 查全部限额」与「扫描已登录账号」每次新建并秒关标签页导致的页面闪烁问题，改为优先原地复用空闲热标签页与已打开页面；修正 Gemini 4 模型选择器 DOM 定位（`.pill-ui-logo-container button.input-area-switch`）与 Harness 前端模型字段映射（`label` / `status`），解决探测后显示空白红色 `(限额)` 标签的问题，并在多账号面板下方新增结构化「限额探测报告」详情面板。
 - **0.2.1**：新增 `PermissionMode` 权限模式引擎（默认 `Bypass` 自动识别权限卡片并幂等代点允许，含流式防截断、双通道点击回退、单轮熔断、流水审计及 Harness 顶栏零重启热切换开关）；补齐 `Gemini.exe` / `Chrome` CDP 宿主识别与任务模式真实 DOM 切换校验；修复单轮 `[USER]` 前缀触发拒答与 UTF-8/Markdown 流式增量计算；支持有头/无头模式切换、多账号配额自动接力与 Magpie HUD 用量账本写入。
@@ -81,3 +82,4 @@ cargo test
 
 | 编号 | 简述 | 阶段 | 描述 |
 | --- | --- | --- | --- |
+| Feat_261225_3 | 多模态图片与文档输入打通 | 已关闭 | 双协议多模态图片/文档落盘上传清理、Pi text+image 原子写入与 Playground 贴图自测已完成，RV399 R3 修复后 TT145 独立复测全过（§4.2 真机项用户跳过接受遗留），已提交 R4 关闭候选待终审合并 |
