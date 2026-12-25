@@ -157,7 +157,7 @@ class Feat2612252GatewayContractTests(unittest.TestCase):
         self.assertLessEqual(min_h, 480, f"High-DPI guard: minHeight should be <= 480, got {min_h}")
 
         diff = subprocess.check_output(
-            ["git", "diff", "--name-only", "a001e5d..HEAD"],
+            ["git", "diff", "--name-only", "master...HEAD"],
             cwd=str(REPO_ROOT),
             text=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),

@@ -19,7 +19,7 @@ test('AC1 & AC6: static invariants (no Box::leak, console.html untouched, High-D
   const minHeight = tauriConf.app.windows[0].minHeight;
   assert.ok(minHeight <= 480, `tauri.conf.json minHeight should be <= 480, got ${minHeight}`);
 
-  const diffFiles = execFileSync('git', ['diff', '--name-only', 'a001e5d..HEAD'], {
+  const diffFiles = execFileSync('git', ['diff', '--name-only', 'master...HEAD'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     windowsHide: true,

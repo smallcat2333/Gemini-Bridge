@@ -6,14 +6,15 @@ use crate::web::accounts::{
 };
 use crate::web::cdp_client::{CdpBrowser, CdpTab};
 use crate::web::magpie_usage::estimate_tokens;
+use crate::web::multimodal::AttachmentBatch;
 use crate::web::permissions::{
     build_permission_prompt, PermissionAuditEntry, PermissionBroker, PermissionDecision,
     PermissionMode, FINGERPRINT_COOLDOWN_MS, MAX_AUTO_APPROVALS_PER_TURN,
 };
 use crate::web::stall::{
-    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs, stop_generation_reliable,
-    try_click_continue_button, try_click_regenerate_button, DomProgressSnapshot,
-    DomProgressTracker, WaitStreamOutcome,
+    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs, stop_generation_for_cancel,
+    stop_generation_reliable, try_click_continue_button, try_click_regenerate_button,
+    DomProgressSnapshot, DomProgressTracker, WaitStreamOutcome,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -22,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -110,6 +111,85 @@ impl Default for WebPoolConfig {
     }
 }
 
+/// Cooperative cancellation token propagated from SSE client disconnect into `WebPool`
+/// so queued/generating turns abort promptly and click Stop on the active Gemini Web tab.
+#[derive(Debug, Clone)]
+pub struct TurnCancelToken {
+    rx: watch::Receiver<bool>,
+}
+
+impl TurnCancelToken {
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        loop {
+            if self.rx.changed().await.is_err() {
+                return;
+            }
+            if *self.rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Sender half paired with [`TurnCancelToken`].
+#[derive(Debug)]
+pub struct TurnCancelHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl TurnCancelHandle {
+    pub fn new() -> (Self, TurnCancelToken) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, TurnCancelToken { rx })
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send_replace(true);
+    }
+}
+
+/// Optional streaming & cancellation channels attached to a single `WebPool` turn.
+#[derive(Default)]
+pub struct TurnStreamChannels {
+    pub delta_tx: Option<mpsc::UnboundedSender<String>>,
+    pub thought_tx: Option<mpsc::UnboundedSender<String>>,
+    pub meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
+    pub cancel: Option<TurnCancelToken>,
+}
+
+fn is_turn_cancelled(cancel: &Option<TurnCancelToken>) -> bool {
+    cancel.as_ref().is_some_and(TurnCancelToken::is_cancelled)
+}
+
+async fn wait_turn_cancelled(cancel: &mut Option<TurnCancelToken>) {
+    match cancel.as_mut() {
+        Some(tok) => tok.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+struct AtomicCounterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> AtomicCounterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for AtomicCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
     /// Logical client session key for 1:1 chat pinning & strict per-session serialization.
@@ -119,10 +199,16 @@ pub struct TurnRequest {
     pub model: String,
     /// Optional thinking effort (`low`, `medium`, `high`).
     pub thinking_level: Option<String>,
+    /// When true, extract `<model-thoughts>` DOM text into streaming thought deltas and `TurnResponse.thoughts`.
+    pub include_thoughts: bool,
     /// Full prompt (used on first turn of a session or if session must be recreated).
     pub full_prompt: String,
     /// Incremental prompt (used on subsequent turns of an already-pinned session).
     pub delta_prompt: Option<String>,
+    /// Materialized attachments for cold-start / full prompt turns (auto-cleaned on Drop).
+    pub full_attachments: AttachmentBatch,
+    /// Materialized attachments for incremental turns (only current turn's attachments).
+    pub delta_attachments: AttachmentBatch,
     /// Override Task mode (`任务`) for new chats; defaults to pool config.
     pub task_mode: Option<bool>,
     /// Override Permission mode (`bypass` / `deny` / `fail_fast` / `project`); defaults to live broker mode.
@@ -135,6 +221,7 @@ pub struct TurnRequest {
 #[derive(Debug, Clone)]
 pub struct TurnResponse {
     pub content: String,
+    pub thoughts: Option<String>,
     pub chat_url: String,
     pub model_used: String,
     pub effort_used: Option<String>,
@@ -238,9 +325,124 @@ struct ManagedTabSlot {
     last_used: Instant,
 }
 
+struct TabSlotCheckoutGuard {
+    slot_id: usize,
+    tab: CdpTab,
+    tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
+    submitted_prompt: Arc<AtomicBool>,
+    detached_session: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl TabSlotCheckoutGuard {
+    fn new(
+        slot_id: usize,
+        tab: CdpTab,
+        tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
+        initially_detached: bool,
+    ) -> Self {
+        Self {
+            slot_id,
+            tab,
+            tab_slots,
+            submitted_prompt: Arc::new(AtomicBool::new(false)),
+            detached_session: Arc::new(AtomicBool::new(initially_detached)),
+            armed: true,
+        }
+    }
+
+    fn mark_detached(&self) {
+        self.detached_session.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_submitted(&self) {
+        self.detached_session.store(true, Ordering::SeqCst);
+        self.submitted_prompt.store(true, Ordering::SeqCst);
+    }
+
+    fn was_submitted(&self) -> bool {
+        self.submitted_prompt.load(Ordering::SeqCst)
+    }
+
+    fn was_detached(&self) -> bool {
+        self.detached_session.load(Ordering::SeqCst)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TabSlotCheckoutGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let slot_id = self.slot_id;
+        let tab = self.tab.clone();
+        let tab_slots = Arc::clone(&self.tab_slots);
+        let submitted = self.submitted_prompt.load(Ordering::SeqCst);
+        let detached = self.detached_session.load(Ordering::SeqCst);
+
+        if !submitted {
+            if let Ok(mut slots) = tab_slots.try_lock() {
+                if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                    s.in_use = false;
+                    if detached {
+                        s.current_session = None;
+                        s.current_url = None;
+                        s.is_blank = false;
+                    }
+                    s.last_used = Instant::now();
+                }
+                return;
+            }
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut should_close = false;
+                if submitted {
+                    // Tight fallback budget (<= 350ms) so even after a 1400ms hard abort
+                    // total stop/close completes strictly within the 2000ms SLA.
+                    let stopped =
+                        stop_generation_for_cancel(&tab, Duration::from_millis(350)).await;
+                    if !stopped {
+                        should_close = true;
+                    }
+                }
+                let removed_tab = {
+                    let mut slots = tab_slots.lock().await;
+                    if should_close {
+                        slots
+                            .iter()
+                            .position(|s| s.id == slot_id)
+                            .map(|pos| slots.remove(pos).tab)
+                    } else {
+                        if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                            s.in_use = false;
+                            if submitted || detached {
+                                s.current_session = None;
+                                s.current_url = None;
+                                s.is_blank = false;
+                            }
+                            s.last_used = Instant::now();
+                        }
+                        None
+                    }
+                };
+                if let Some(t) = removed_tab {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), t.close()).await;
+                }
+            });
+        }
+    }
+}
+
 struct CheckedOutSlot {
     slot_id: usize,
     tab: CdpTab,
+    guard: TabSlotCheckoutGuard,
     is_new_chat: bool,
     used_reused_tab: bool,
     composer_verified: bool,
@@ -273,7 +475,7 @@ pub struct WebPool {
     max_tabs: usize,
     semaphore: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Arc<Mutex<SessionBinding>>>>,
-    tab_slots: Mutex<Vec<ManagedTabSlot>>,
+    tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
     next_slot_id: AtomicUsize,
     self_weak: OnceLock<Weak<Self>>,
     last_send_at: Mutex<Option<Instant>>,
@@ -289,6 +491,52 @@ pub struct WebPool {
 }
 
 impl WebPool {
+    #[cfg(test)]
+    pub fn new_offline_for_test(config: WebPoolConfig) -> Arc<Self> {
+        let accounts = Arc::new(AccountManager::load_or_init(
+            config.accounts_path.clone(),
+            &config.initial_authusers,
+            config.app_url.as_deref(),
+            config.auto_relay,
+            config.default_quota_cooldown_secs,
+        ));
+        let app_url = accounts.active_target().app_url.clone();
+        let max_conc = config.max_concurrency.clamp(1, MAX_MANAGED_TABS);
+        let max_tabs = config.max_idle_tabs.clamp(max_conc, MAX_MANAGED_TABS);
+        let initial_thinking = normalize_thinking_level(config.default_thinking_level.as_deref());
+        let initial_temp_chat = config.temporary_chat;
+        let permissions = Arc::new(PermissionBroker::new(config.default_permission_mode));
+        let browser = CdpBrowser::new_offline(config.cdp_port);
+        let pool = Arc::new(Self {
+            config,
+            browser,
+            app_url,
+            accounts,
+            permissions,
+            default_thinking: RwLock::new(initial_thinking),
+            temporary_chat: AtomicBool::new(initial_temp_chat),
+            max_concurrency_capped: max_conc,
+            max_tabs,
+            semaphore: Arc::new(Semaphore::new(max_conc)),
+            sessions: Mutex::new(HashMap::new()),
+            tab_slots: Arc::new(Mutex::new(Vec::new())),
+            next_slot_id: AtomicUsize::new(1),
+            self_weak: OnceLock::new(),
+            last_send_at: Mutex::new(None),
+            cooldown_until: Mutex::new(None),
+            consecutive_errors: AtomicUsize::new(0),
+            active_slots: AtomicUsize::new(0),
+            queued_requests: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_errors: AtomicU64::new(0),
+            verified_task_turns: AtomicU64::new(0),
+            fallback_chat_turns: AtomicU64::new(0),
+            stall_recoveries: AtomicU64::new(0),
+        });
+        let _ = pool.self_weak.set(Arc::downgrade(&pool));
+        pool
+    }
+
     pub async fn start(config: WebPoolConfig) -> Result<Arc<Self>, BridgeError> {
         let accounts = Arc::new(AccountManager::load_or_init(
             config.accounts_path.clone(),
@@ -372,7 +620,7 @@ impl WebPool {
             max_tabs,
             semaphore: Arc::new(Semaphore::new(max_conc)),
             sessions: Mutex::new(HashMap::new()),
-            tab_slots: Mutex::new(initial_slots),
+            tab_slots: Arc::new(Mutex::new(initial_slots)),
             next_slot_id: AtomicUsize::new(next_id),
             self_weak: OnceLock::new(),
             last_send_at: Mutex::new(None),
@@ -391,6 +639,44 @@ impl WebPool {
         pool.spawn_patrol_loop();
 
         Ok(pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Arc<Self> {
+        let config = WebPoolConfig::default();
+        let accounts = Arc::new(AccountManager::load_or_init(
+            None,
+            &[],
+            None,
+            false,
+            config.default_quota_cooldown_secs,
+        ));
+        Arc::new(Self {
+            config,
+            browser: CdpBrowser::dummy_for_test(),
+            app_url: "https://gemini.google.com/app".to_string(),
+            accounts,
+            permissions: Arc::new(PermissionBroker::new(PermissionMode::Bypass)),
+            default_thinking: RwLock::new(None),
+            temporary_chat: AtomicBool::new(false),
+            max_concurrency_capped: 1,
+            max_tabs: 1,
+            semaphore: Arc::new(Semaphore::new(1)),
+            sessions: Mutex::new(HashMap::new()),
+            tab_slots: Arc::new(Mutex::new(Vec::new())),
+            next_slot_id: AtomicUsize::new(1),
+            self_weak: OnceLock::new(),
+            last_send_at: Mutex::new(None),
+            cooldown_until: Mutex::new(None),
+            consecutive_errors: AtomicUsize::new(0),
+            active_slots: AtomicUsize::new(0),
+            queued_requests: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_errors: AtomicU64::new(0),
+            verified_task_turns: AtomicU64::new(0),
+            fallback_chat_turns: AtomicU64::new(0),
+            stall_recoveries: AtomicU64::new(0),
+        })
     }
 
     pub fn accounts_manager(&self) -> &Arc<AccountManager> {
@@ -527,8 +813,10 @@ impl WebPool {
                     self.activate_captcha_cooldown(&detail).await;
                 }
                 TabHealth::LoginRequired(reason) => {
-                    warn!("[Patrol] Idle tab slot #{slot_id} (account {account_id}) requires login: {reason}");
-                    let _ = self.accounts.mark_login_required(&account_id, &reason);
+                    if !account_id.is_empty() {
+                        warn!("[Patrol] Idle tab slot #{slot_id} (account {account_id}) requires login: {reason}");
+                        let _ = self.accounts.mark_login_required(&account_id, &reason);
+                    }
                 }
                 TabHealth::Dead => {
                     debug!("[Patrol] Removing dead idle tab slot #{slot_id} ({})", tab.target_id);
@@ -569,6 +857,7 @@ impl WebPool {
         session_key: Option<&str>,
         saved_chat_url: Option<&str>,
         deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
     ) -> Result<CheckedOutSlot, BridgeError> {
         enum PickAction {
             /// Exact same session already loaded in this idle tab (0ms hit).
@@ -641,8 +930,32 @@ impl WebPool {
                     // Priority 3: Reuse LRU idle tab of the same account by clicking in-page「新对话」!
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleSameAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use && s.account_id.is_empty())
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    // Reclaim an unowned idle slot (e.g. cancelled mid cross-account navigation)
+                    // and force full navigation to the requesting account's URL.
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.account_id.clear();
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
+                    s.task_mode_active = false;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
                         tab: s.tab.clone(),
                     }
@@ -657,8 +970,15 @@ impl WebPool {
                     .map(|(i, _)| i)
                 {
                     // Priority 5: At max_tabs cap, reuse LRU idle tab from another account in-place.
+                    // Clear account_id immediately so a cancel during navigation cannot leave
+                    // stale ownership belonging to the previous account.
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.account_id.clear();
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
+                    s.task_mode_active = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
@@ -678,8 +998,30 @@ impl WebPool {
                 {
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleSameAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use && s.account_id.is_empty())
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.account_id.clear();
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
+                    s.task_mode_active = false;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
                         tab: s.tab.clone(),
                     }
@@ -694,6 +1036,11 @@ impl WebPool {
                 {
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.account_id.clear();
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
+                    s.task_mode_active = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
@@ -711,10 +1058,22 @@ impl WebPool {
                 tab,
                 prev_task_mode,
             } => {
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    false,
+                );
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during tab checkout".into(),
+                    ));
+                }
                 if composer_is_ready(&tab).await {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: false,
                         used_reused_tab: true,
                         composer_verified: true,
@@ -725,6 +1084,7 @@ impl WebPool {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: false,
                         used_reused_tab: true,
                         composer_verified: false,
@@ -732,18 +1092,32 @@ impl WebPool {
                     });
                 }
                 // Dead tab: remove slot and replace with a fresh tab.
+                guard.disarm();
                 self.remove_slot(slot_id).await;
-                self.open_new_slot(account, saved_chat_url, deadline).await
+                self.open_new_slot(account, saved_chat_url, deadline, cancel)
+                    .await
             }
             PickAction::ReuseBlank {
                 slot_id,
                 tab,
                 prev_task_mode,
             } => {
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    false,
+                );
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during blank tab checkout".into(),
+                    ));
+                }
                 if composer_is_ready(&tab).await {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: true,
                         used_reused_tab: true,
                         composer_verified: true,
@@ -754,30 +1128,57 @@ impl WebPool {
                     return Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: true,
                         used_reused_tab: true,
                         composer_verified: false,
                         prev_task_mode_active: prev_task_mode,
                     });
                 }
+                guard.disarm();
                 self.remove_slot(slot_id).await;
-                self.open_new_slot(account, None, deadline).await
+                self.open_new_slot(account, None, deadline, cancel).await
             }
             PickAction::ReuseIdleSameAccount { slot_id, tab } => {
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    true,
+                );
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected before reusing idle tab".into(),
+                    ));
+                }
                 if !tab_is_alive(&tab).await {
+                    guard.disarm();
                     self.remove_slot(slot_id).await;
-                    return self.open_new_slot(account, saved_chat_url, deadline).await;
+                    return self
+                        .open_new_slot(account, saved_chat_url, deadline, cancel)
+                        .await;
                 }
                 if let Some(url) = saved_chat_url {
                     debug!("Reusing slot #{slot_id} in-place for saved chat {url}");
-                    if let Err(e) = tab.navigate(url).await {
+                    let nav_res = tokio::select! {
+                        biased;
+                        _ = wait_turn_cancelled(cancel) => {
+                            return Err(BridgeError::Cancelled(
+                                "Client disconnected during saved-chat tab navigation".into(),
+                            ));
+                        }
+                        res = tab.navigate(url) => res,
+                    };
+                    if let Err(e) = nav_res {
+                        guard.disarm();
                         self.release_slot_idle(slot_id).await;
                         return Err(e);
                     }
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    sleep_cancellable(Duration::from_millis(450), cancel).await?;
                     Ok(CheckedOutSlot {
                         slot_id,
                         tab,
+                        guard,
                         is_new_chat: false,
                         used_reused_tab: true,
                         composer_verified: false,
@@ -787,16 +1188,20 @@ impl WebPool {
                     // Click in-page「临时对话」or「新对话」SPA button instead of creating a new tab!
                     let prefer_temp = self.temporary_chat_enabled();
                     debug!("Reusing slot #{slot_id} via in-page New Chat button (temp_chat={prefer_temp})");
-                    match click_new_chat_button(&tab, &account.app_url, prefer_temp, deadline).await {
+                    match click_new_chat_button(&tab, &account.app_url, prefer_temp, deadline, cancel)
+                        .await
+                    {
                         Ok(composer_ready) => Ok(CheckedOutSlot {
                             slot_id,
                             tab,
+                            guard,
                             is_new_chat: true,
                             used_reused_tab: true,
                             composer_verified: composer_ready,
                             prev_task_mode_active: false,
                         }),
                         Err(e) => {
+                            guard.disarm();
                             self.release_slot_idle(slot_id).await;
                             Err(e)
                         }
@@ -804,29 +1209,53 @@ impl WebPool {
                 }
             }
             PickAction::ReuseIdleOtherAccount { slot_id, tab } => {
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    true,
+                );
+                if is_turn_cancelled(cancel) {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected before cross-account tab reuse".into(),
+                    ));
+                }
                 if !tab_is_alive(&tab).await {
+                    guard.disarm();
                     self.remove_slot(slot_id).await;
-                    return self.open_new_slot(account, saved_chat_url, deadline).await;
+                    return self
+                        .open_new_slot(account, saved_chat_url, deadline, cancel)
+                        .await;
                 }
                 let jitter_ms = random_jitter_ms(TAB_OPEN_JITTER_MIN_MS, TAB_OPEN_JITTER_MAX_MS);
-                sleep_until_or_deadline(Duration::from_millis(jitter_ms), deadline).await?;
+                sleep_until_or_deadline_cancellable(
+                    Duration::from_millis(jitter_ms),
+                    deadline,
+                    cancel,
+                )
+                .await?;
                 let target_url = saved_chat_url.unwrap_or(&account.app_url);
-                if let Err(e) = tab.navigate(target_url).await {
+                let nav_res = tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during cross-account tab navigation".into(),
+                        ));
+                    }
+                    res = tab.navigate(target_url) => res,
+                };
+                if let Err(e) = nav_res {
+                    guard.disarm();
                     self.release_slot_idle(slot_id).await;
                     return Err(e);
                 }
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                {
-                    let mut slots = self.tab_slots.lock().await;
-                    if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
-                        s.account_id = account.id.clone();
-                        s.current_session = None;
-                        s.is_blank = saved_chat_url.is_none();
-                    }
-                }
+                sleep_cancellable(Duration::from_millis(450), cancel).await?;
+                // Keep s.account_id empty until `wait_for_composer` confirms the target account
+                // page is loaded; if cancelled before then, subsequent turns must re-navigate.
                 Ok(CheckedOutSlot {
                     slot_id,
                     tab,
+                    guard,
                     is_new_chat: saved_chat_url.is_none(),
                     used_reused_tab: true,
                     composer_verified: false,
@@ -834,7 +1263,8 @@ impl WebPool {
                 })
             }
             PickAction::CreateNewSlot => {
-                self.open_new_slot(account, saved_chat_url, deadline).await
+                self.open_new_slot(account, saved_chat_url, deadline, cancel)
+                    .await
             }
         }
     }
@@ -844,11 +1274,13 @@ impl WebPool {
         account: &AccountTarget,
         saved_chat_url: Option<&str>,
         deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
     ) -> Result<CheckedOutSlot, BridgeError> {
         // Stagger new tab creation with 1~3s random jitter to avoid anti-bot bursts.
         let jitter_ms = random_jitter_ms(TAB_OPEN_JITTER_MIN_MS, TAB_OPEN_JITTER_MAX_MS);
         debug!("Opening new managed tab slot after {jitter_ms}ms jitter");
-        sleep_until_or_deadline(Duration::from_millis(jitter_ms), deadline).await?;
+        sleep_until_or_deadline_cancellable(Duration::from_millis(jitter_ms), deadline, cancel)
+            .await?;
 
         let target_url = saved_chat_url.unwrap_or(&account.app_url);
         let tab = self.browser.create_tab(target_url).await?;
@@ -867,9 +1299,16 @@ impl WebPool {
                 last_used: Instant::now(),
             });
         }
+        let guard = TabSlotCheckoutGuard::new(
+            slot_id,
+            tab.clone(),
+            Arc::clone(&self.tab_slots),
+            true,
+        );
         Ok(CheckedOutSlot {
             slot_id,
             tab,
+            guard,
             is_new_chat: saved_chat_url.is_none(),
             used_reused_tab: false,
             composer_verified: false,
@@ -906,6 +1345,9 @@ impl WebPool {
         account_id: &str,
         session_key: Option<&str>,
         exec_res: &Result<TurnResponse, BridgeError>,
+        submitted_prompt: bool,
+        detached_session: bool,
+        stop_confirmed: bool,
     ) {
         match exec_res {
             Ok(resp) => {
@@ -920,24 +1362,37 @@ impl WebPool {
                     s.last_used = Instant::now();
                 }
             }
+            Err(BridgeError::Cancelled(_)) if submitted_prompt && !stop_confirmed => {
+                warn!(
+                    "Closing tab slot #{slot_id} ({}) on cancel because in-page Stop was not confirmed",
+                    tab.target_id
+                );
+                self.remove_slot(slot_id).await;
+            }
             Err(BridgeError::Blocked { reason, detail }) if reason == "CAPTCHA_REQUIRED" => {
                 self.activate_captcha_cooldown(detail).await;
                 let mut slots = self.tab_slots.lock().await;
                 if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                     s.in_use = false;
                     s.current_session = None;
+                    s.current_url = None;
                     s.is_blank = false;
                     s.last_used = Instant::now();
                 }
             }
             Err(_) => {
-                // Keep the tab in the pool if still alive so we don't churn tabs; close only if dead.
-                if tab_is_alive(tab).await {
+                let alive = tokio::time::timeout(Duration::from_millis(250), tab_is_alive(tab))
+                    .await
+                    .unwrap_or(false);
+                if alive {
                     let mut slots = self.tab_slots.lock().await;
                     if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                         s.in_use = false;
-                        s.current_session = None;
-                        s.is_blank = false;
+                        if submitted_prompt || detached_session {
+                            s.current_session = None;
+                            s.current_url = None;
+                            s.is_blank = false;
+                        }
                         s.last_used = Instant::now();
                     }
                 } else {
@@ -1037,7 +1492,8 @@ impl WebPool {
 
     /// Execute one prompt turn synchronously with full 4-layer concurrency control.
     pub async fn execute_turn(&self, req: TurnRequest) -> Result<TurnResponse, BridgeError> {
-        self.execute_turn_with_stream(req, None).await
+        self.execute_turn_with_channels(req, TurnStreamChannels::default())
+            .await
     }
 
     /// Execute one prompt turn, optionally streaming live DOM text deltas over `delta_tx`.
@@ -1046,20 +1502,52 @@ impl WebPool {
         req: TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<TurnResponse, BridgeError> {
-        self.execute_turn_with_stream_and_meta(req, delta_tx, None).await
+        self.execute_turn_with_channels(
+            req,
+            TurnStreamChannels {
+                delta_tx,
+                ..TurnStreamChannels::default()
+            },
+        )
+        .await
     }
 
     /// Execute one prompt turn, emitting resolved `(served_model, served_effort)` over `meta_tx`
     /// right after submission (before text deltas) and live DOM text deltas over `delta_tx`.
+    #[allow(dead_code)]
     pub async fn execute_turn_with_stream_and_meta(
         &self,
         req: TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
         meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
     ) -> Result<TurnResponse, BridgeError> {
+        self.execute_turn_with_channels(
+            req,
+            TurnStreamChannels {
+                delta_tx,
+                meta_tx,
+                ..TurnStreamChannels::default()
+            },
+        )
+        .await
+    }
+
+    /// Execute one prompt turn with full streaming channels (`delta_tx`, optional `thought_tx`,
+    /// `meta_tx`) and cooperative client-disconnect cancellation (`cancel`).
+    pub async fn execute_turn_with_channels(
+        &self,
+        req: TurnRequest,
+        mut channels: TurnStreamChannels,
+    ) -> Result<TurnResponse, BridgeError> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(self.config.request_timeout_secs.max(10));
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        if is_turn_cancelled(&channels.cancel) {
+            return Err(BridgeError::Cancelled(
+                "Client disconnected before turn started".into(),
+            ));
+        }
 
         // Layer 2: Acquire per-session lock first (if pinned) so same-session requests serialize
         // without holding a global concurrency slot while waiting on their own session.
@@ -1077,58 +1565,73 @@ impl WebPool {
         let mut session_guard = match &session_mutex {
             Some(m) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                Some(
-                    tokio::time::timeout(remaining, m.lock())
-                        .await
-                        .map_err(|_| {
+                let guard = tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(&mut channels.cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected while waiting for per-session lock".into(),
+                        ));
+                    }
+                    lock_res = tokio::time::timeout(remaining, m.lock()) => {
+                        lock_res.map_err(|_| {
                             BridgeError::Timeout(
                                 "Timed out waiting for per-session serialization lock".into(),
                             )
-                        })?,
-                )
+                        })?
+                    }
+                };
+                Some(guard)
             }
             None => None,
         };
 
         // Layer 1: Acquire global concurrency slot from Semaphore.
-        self.queued_requests.fetch_add(1, Ordering::Relaxed);
-        let permit_res = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            self.semaphore.clone().acquire_owned(),
-        )
-        .await;
-        self.queued_requests.fetch_sub(1, Ordering::Relaxed);
-
-        let _permit = match permit_res {
-            Ok(Ok(p)) => p,
-            Ok(Err(_)) => {
-                return Err(BridgeError::DriverUnavailable(
-                    "Concurrency semaphore closed".into(),
-                ));
-            }
-            Err(_) => {
-                return Err(BridgeError::Timeout(
-                    "Timed out waiting in concurrency queue".into(),
-                ));
+        let _permit = {
+            let _queued_guard = AtomicCounterGuard::new(&self.queued_requests);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(&mut channels.cancel) => {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected while waiting in concurrency queue".into(),
+                    ));
+                }
+                permit_res = tokio::time::timeout(remaining, self.semaphore.clone().acquire_owned()) => {
+                    match permit_res {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(_)) => {
+                            return Err(BridgeError::DriverUnavailable(
+                                "Concurrency semaphore closed".into(),
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(BridgeError::Timeout(
+                                "Timed out waiting in concurrency queue".into(),
+                            ));
+                        }
+                    }
+                }
             }
         };
 
-        self.active_slots.fetch_add(1, Ordering::Relaxed);
-        let result = self
-            .run_in_slot(
+        let result = {
+            let _active_guard = AtomicCounterGuard::new(&self.active_slots);
+            self.run_in_slot(
                 &req,
                 session_guard.as_deref_mut(),
                 deadline,
                 started,
-                delta_tx,
-                meta_tx,
+                channels,
             )
-            .await;
-        self.active_slots.fetch_sub(1, Ordering::Relaxed);
+            .await
+        };
 
         match &result {
             Ok(_) => {
                 self.consecutive_errors.store(0, Ordering::Relaxed);
+            }
+            Err(BridgeError::Cancelled(_)) => {
+                // Client-initiated cancellation must not penalize server health or trigger cooldown.
             }
             Err(err) => {
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -1158,17 +1661,21 @@ impl WebPool {
         mut binding: Option<&mut SessionBinding>,
         deadline: Instant,
         started: Instant,
-        delta_tx: Option<mpsc::UnboundedSender<String>>,
-        meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
+        mut channels: TurnStreamChannels,
     ) -> Result<TurnResponse, BridgeError> {
         // Layer 4a: Honor adaptive error cooldown before dispatching.
-        self.wait_for_cooldown(deadline).await?;
+        self.wait_for_cooldown(deadline, &mut channels.cancel).await?;
 
         let mut tried_accounts: Vec<String> = Vec::new();
         let mut tries: usize = 0;
         let mut relayed_from: Option<String> = None;
 
         loop {
+            if is_turn_cancelled(&channels.cancel) {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected before account dispatch".into(),
+                ));
+            }
             let preferred = if tries == 0 {
                 req.account_id.as_deref()
             } else {
@@ -1200,8 +1707,10 @@ impl WebPool {
                     binding.as_deref_mut(),
                     deadline,
                     started,
-                    delta_tx.as_ref(),
-                    meta_tx.as_ref(),
+                    channels.delta_tx.as_ref(),
+                    channels.thought_tx.as_ref(),
+                    channels.meta_tx.as_ref(),
+                    &mut channels.cancel,
                     &mut emitted_any,
                 )
                 .await;
@@ -1217,6 +1726,9 @@ impl WebPool {
                         resp.output_tokens,
                     );
                     return Ok(resp);
+                }
+                Err(BridgeError::Cancelled(reason)) => {
+                    return Err(BridgeError::Cancelled(reason));
                 }
                 Err(BridgeError::QuotaExhausted {
                     account_id: _,
@@ -1285,7 +1797,9 @@ impl WebPool {
         deadline: Instant,
         started: Instant,
         delta_tx: Option<&mpsc::UnboundedSender<String>>,
+        thought_tx: Option<&mpsc::UnboundedSender<String>>,
         meta_tx: Option<&mpsc::UnboundedSender<(String, Option<String>)>>,
+        cancel: &mut Option<TurnCancelToken>,
         emitted_any: &mut bool,
     ) -> Result<TurnResponse, BridgeError> {
         // Layer 3: Checkout a reusable tab slot (max 3 tabs total), preferring in-page「新对话」SPA click.
@@ -1310,10 +1824,12 @@ impl WebPool {
                 req.session_key.as_deref(),
                 saved_chat_url.as_deref(),
                 deadline,
+                cancel,
             )
             .await?;
         let slot_id = checked.slot_id;
         let tab = checked.tab;
+        let mut slot_guard = checked.guard;
         let is_new_chat = checked.is_new_chat;
         let used_standby_tab = checked.used_reused_tab;
         let composer_verified = checked.composer_verified;
@@ -1322,14 +1838,44 @@ impl WebPool {
             .map(|b| b.task_mode_active)
             .unwrap_or(checked.prev_task_mode_active);
         let host = self.browser.host_info();
+        let mut stop_confirmed = false;
 
         let exec_res = async {
+            if is_turn_cancelled(cancel) {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected before page preparation".into(),
+                ));
+            }
             if !composer_verified {
-                wait_for_composer(&tab, deadline).await?;
+                tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected while waiting for composer".into(),
+                        ));
+                    }
+                    res = wait_for_composer(&tab, deadline) => {
+                        res?;
+                    }
+                }
+                // Confirm target account ownership only after navigation + composer readiness.
+                {
+                    let mut slots = self.tab_slots.lock().await;
+                    if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                        if s.account_id.is_empty() {
+                            s.account_id = account.id.clone();
+                            s.current_url = saved_chat_url
+                                .clone()
+                                .or_else(|| Some(account.app_url.clone()));
+                            s.is_blank = is_new_chat;
+                        }
+                    }
+                }
             }
 
             if is_new_chat && self.temporary_chat_enabled() {
-                let _ = ensure_temporary_chat(&tab, deadline).await;
+                slot_guard.mark_detached();
+                let _ = ensure_temporary_chat(&tab, deadline, cancel).await?;
             }
 
             let task_mode_active = if is_new_chat {
@@ -1381,20 +1927,37 @@ impl WebPool {
             let _ = apply_thinking_protocol_override(&tab, effective_thinking.as_deref()).await;
             let pre_served_model = detect_active_web_model(&tab, &req.model).await;
 
-            let (prompt_to_send, used_incremental) = if !is_new_chat {
-                if let Some(delta) = req.delta_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                    (delta, true)
+            let (prompt_to_send, attachments_to_send, used_incremental) = if !is_new_chat {
+                let has_delta_text = req
+                    .delta_prompt
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_delta_att = !req.delta_attachments.is_empty();
+                if has_delta_text || has_delta_att {
+                    (
+                        req.delta_prompt.as_deref().unwrap_or(""),
+                        &req.delta_attachments,
+                        true,
+                    )
                 } else {
-                    (req.full_prompt.as_str(), false)
+                    (req.full_prompt.as_str(), &req.full_attachments, false)
                 }
             } else {
-                (req.full_prompt.as_str(), false)
+                (req.full_prompt.as_str(), &req.full_attachments, false)
             };
+            let attachment_paths = attachments_to_send.paths();
 
             let prev_reply_count = count_model_responses(&tab).await.unwrap_or(0);
 
             // Layer 4b: Pacing stagger so concurrent tabs don't hit Send on the exact same millisecond.
-            self.wait_for_pacing(deadline).await?;
+            self.wait_for_pacing(deadline, cancel).await?;
+
+            if is_turn_cancelled(cancel) {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected before prompt submission".into(),
+                ));
+            }
 
             let effective_perm_mode = req
                 .permission_mode
@@ -1406,14 +1969,63 @@ impl WebPool {
                 effective_thinking.as_deref(),
             );
 
-            submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold).await?;
-            let pre_served_effort = resolve_wire_thinking_level(
-                &tab,
-                effective_thinking.as_deref(),
-                task_mode_active,
-                &pre_served_model,
-            )
-            .await;
+            slot_guard.mark_submitted();
+            let sub_outcome = {
+                tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => None,
+                    sub_res = submit_prompt(&tab, prompt_to_send, &attachment_paths, self.config.txt_upload_threshold) => {
+                        Some(sub_res)
+                    }
+                }
+            };
+            match sub_outcome {
+                None => {
+                    info!(
+                        "SSE client disconnected during prompt submission; stopping tab {}",
+                        tab.target_id
+                    );
+                    stop_confirmed =
+                        stop_generation_for_cancel(&tab, Duration::from_millis(950)).await;
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during prompt submission".into(),
+                    ));
+                }
+                Some(sub_res) => {
+                    sub_res?;
+                }
+            }
+            if is_turn_cancelled(cancel) {
+                info!(
+                    "SSE client disconnected right after prompt submission; stopping tab {}",
+                    tab.target_id
+                );
+                stop_confirmed =
+                    stop_generation_for_cancel(&tab, Duration::from_millis(950)).await;
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected right after prompt submission".into(),
+                ));
+            }
+            let pre_served_effort = tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected while resolving wire effort; stopping tab {}",
+                        tab.target_id
+                    );
+                    stop_confirmed =
+                        stop_generation_for_cancel(&tab, Duration::from_millis(950)).await;
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected after prompt submission".into(),
+                    ));
+                }
+                eff = resolve_wire_thinking_level(
+                    &tab,
+                    effective_thinking.as_deref(),
+                    task_mode_active,
+                    &pre_served_model,
+                ) => eff,
+            };
             if let Some(mtx) = meta_tx {
                 let _ = mtx.send((pre_served_model.clone(), pre_served_effort.clone()));
             }
@@ -1423,6 +2035,10 @@ impl WebPool {
                 started,
                 deadline,
                 delta_tx,
+                thought_tx,
+                req.include_thoughts,
+                cancel,
+                &mut stop_confirmed,
                 emitted_any,
                 &account.id,
                 &req.model,
@@ -1435,13 +2051,14 @@ impl WebPool {
             )
             .await?;
 
-            let (content, ttft_ms, permissions_handled) = match first_outcome {
+            let (content, thoughts, ttft_ms, permissions_handled) = match first_outcome {
                 WaitStreamOutcome::Completed {
                     content,
+                    thoughts,
                     ttft_ms,
                     audits,
                     ..
-                } => (content, ttft_ms, audits),
+                } => (content, thoughts, ttft_ms, audits),
                 WaitStreamOutcome::StalledPreOutput {
                     elapsed_secs,
                     mut audits,
@@ -1453,6 +2070,11 @@ impl WebPool {
                         tab.target_id
                     );
                     stop_generation(&tab).await;
+                    if is_turn_cancelled(cancel) {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during pre-output stall recovery".into(),
+                        ));
+                    }
                     if Instant::now() + Duration::from_secs(3) >= deadline {
                         return Err(BridgeError::Timeout(format!(
                             "Gemini Web response stalled with no DOM progress for {elapsed_secs}s before deadline"
@@ -1475,7 +2097,7 @@ impl WebPool {
                             wait_for_composer(&tab, deadline).await?;
                         }
                         if self.temporary_chat_enabled() {
-                            let _ = ensure_temporary_chat(&tab, deadline).await;
+                            let _ = ensure_temporary_chat(&tab, deadline, cancel).await?;
                         }
                         if task_mode_active {
                             let _ = ensure_task_mode(&tab, host.kind.is_gemini_desktop()).await;
@@ -1489,8 +2111,13 @@ impl WebPool {
                         )
                         .await;
                         let fresh_count = count_model_responses(&tab).await.unwrap_or(0);
-                        submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold)
-                            .await?;
+                        submit_prompt(
+                            &tab,
+                            prompt_to_send,
+                            &attachment_paths,
+                            self.config.txt_upload_threshold,
+                        )
+                        .await?;
                         info!(
                             "Stall self-heal: reset clean chat in-tab and re-submitted prompt on tab {}",
                             tab.target_id
@@ -1499,8 +2126,13 @@ impl WebPool {
                     } else {
                         wait_for_composer(&tab, deadline).await?;
                         let cur_count = count_model_responses(&tab).await.unwrap_or(prev_reply_count);
-                        submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold)
-                            .await?;
+                        submit_prompt(
+                            &tab,
+                            prompt_to_send,
+                            &attachment_paths,
+                            self.config.txt_upload_threshold,
+                        )
+                        .await?;
                         info!(
                             "Stall self-heal: re-submitted prompt in multi-turn session on tab {}",
                             tab.target_id
@@ -1514,6 +2146,10 @@ impl WebPool {
                         started,
                         deadline,
                         delta_tx,
+                        thought_tx,
+                        req.include_thoughts,
+                        cancel,
+                        &mut stop_confirmed,
                         emitted_any,
                         &account.id,
                         &req.model,
@@ -1528,12 +2164,13 @@ impl WebPool {
                     {
                         WaitStreamOutcome::Completed {
                             content,
+                            thoughts,
                             ttft_ms,
                             audits: retry_audits,
                             ..
                         } => {
                             audits.extend(retry_audits);
-                            (content, ttft_ms, audits)
+                            (content, thoughts, ttft_ms, audits)
                         }
                         _ => {
                             stop_generation(&tab).await;
@@ -1545,6 +2182,7 @@ impl WebPool {
                 }
                 WaitStreamOutcome::StalledMidStream {
                     partial_text,
+                    partial_thoughts,
                     ttft_ms: first_ttft,
                     elapsed_secs,
                     mut audits,
@@ -1557,6 +2195,11 @@ impl WebPool {
                         tab.target_id
                     );
                     stop_generation(&tab).await;
+                    if is_turn_cancelled(cancel) {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during mid-stream stall recovery".into(),
+                        ));
+                    }
                     if Instant::now() + Duration::from_secs(3) >= deadline {
                         return Err(BridgeError::Timeout(format!(
                             "Gemini Web response stalled mid-stream for {elapsed_secs}s before deadline"
@@ -1576,6 +2219,7 @@ impl WebPool {
                         submit_prompt(
                             &tab,
                             "请紧接着刚才中断的位置继续输出剩余内容，不要重复已输出的部分。",
+                            &[],
                             self.config.txt_upload_threshold,
                         )
                         .await?;
@@ -1592,6 +2236,10 @@ impl WebPool {
                         started,
                         deadline,
                         delta_tx,
+                        thought_tx,
+                        req.include_thoughts,
+                        cancel,
+                        &mut stop_confirmed,
                         emitted_any,
                         &account.id,
                         &req.model,
@@ -1606,6 +2254,7 @@ impl WebPool {
                     {
                         WaitStreamOutcome::Completed {
                             content: cont_text,
+                            thoughts: cont_thoughts,
                             ttft_ms: cont_ttft,
                             audits: retry_audits,
                             resumed_in_place,
@@ -1616,7 +2265,16 @@ impl WebPool {
                             } else {
                                 format!("{partial_text}{cont_text}")
                             };
-                            (merged, first_ttft.or(cont_ttft), audits)
+                            let merged_thoughts = match (partial_thoughts, cont_thoughts) {
+                                (Some(a), Some(b)) if resumed_in_place => {
+                                    if b.len() >= a.len() { Some(b) } else { Some(a) }
+                                }
+                                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            (merged, merged_thoughts, first_ttft.or(cont_ttft), audits)
                         }
                         _ => {
                             stop_generation(&tab).await;
@@ -1647,6 +2305,7 @@ impl WebPool {
 
             Ok(TurnResponse {
                 content,
+                thoughts,
                 chat_url,
                 model_used: final_served_model,
                 effort_used: final_served_effort,
@@ -1667,12 +2326,18 @@ impl WebPool {
         }
         .await;
 
+        let submitted_prompt = slot_guard.was_submitted();
+        let detached_session = slot_guard.was_detached();
+        slot_guard.disarm();
         self.checkin_tab_slot(
             slot_id,
             &tab,
             &account.id,
             req.session_key.as_deref(),
             &exec_res,
+            submitted_prompt,
+            detached_session,
+            stop_confirmed,
         )
         .await;
 
@@ -2173,7 +2838,11 @@ impl WebPool {
         self.accounts.list_snapshots()
     }
 
-    async fn wait_for_cooldown(&self, deadline: Instant) -> Result<(), BridgeError> {
+    async fn wait_for_cooldown(
+        &self,
+        deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
+    ) -> Result<(), BridgeError> {
         let wait_dur = {
             let guard = self.cooldown_until.lock().await;
             guard.map(|until| until.saturating_duration_since(Instant::now()))
@@ -2185,18 +2854,38 @@ impl WebPool {
                     "Timed out while waiting for adaptive error cooldown".into(),
                 ));
             }
-            tokio::time::sleep(dur).await;
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during adaptive error cooldown".into(),
+                    ));
+                }
+                _ = tokio::time::sleep(dur) => {}
+            }
         }
         Ok(())
     }
 
-    async fn wait_for_pacing(&self, deadline: Instant) -> Result<(), BridgeError> {
+    async fn wait_for_pacing(
+        &self,
+        deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
+    ) -> Result<(), BridgeError> {
         if self.config.min_interval_ms == 0 {
             return Ok(());
         }
         let jitter = random_jitter_ms(200, 700);
         let min_gap = Duration::from_millis(self.config.min_interval_ms + jitter);
-        let mut guard = self.last_send_at.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_turn_cancelled(cancel) => {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected while waiting for pacing lock".into(),
+                ));
+            }
+            g = self.last_send_at.lock() => g,
+        };
         if let Some(prev) = *guard {
             let elapsed = prev.elapsed();
             if elapsed < min_gap {
@@ -2206,7 +2895,15 @@ impl WebPool {
                         "Timed out while waiting for send pacing interval".into(),
                     ));
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during pacing wait".into(),
+                        ));
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
         *guard = Some(Instant::now());
@@ -2490,6 +3187,7 @@ fn random_jitter_ms(min_ms: u64, max_ms: u64) -> u64 {
     min_ms + (raw % (max_ms - min_ms + 1))
 }
 
+#[allow(dead_code)]
 async fn sleep_until_or_deadline(dur: Duration, deadline: Instant) -> Result<(), BridgeError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -2504,6 +3202,58 @@ async fn sleep_until_or_deadline(dur: Duration, deadline: Instant) -> Result<(),
     }
     tokio::time::sleep(dur).await;
     Ok(())
+}
+
+async fn sleep_cancellable(
+    dur: Duration,
+    cancel: &mut Option<TurnCancelToken>,
+) -> Result<(), BridgeError> {
+    if is_turn_cancelled(cancel) {
+        return Err(BridgeError::Cancelled(
+            "Client disconnected during tab preparation".into(),
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_turn_cancelled(cancel) => {
+            Err(BridgeError::Cancelled(
+                "Client disconnected during tab preparation".into(),
+            ))
+        }
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
+}
+
+async fn sleep_until_or_deadline_cancellable(
+    dur: Duration,
+    deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
+) -> Result<(), BridgeError> {
+    if is_turn_cancelled(cancel) {
+        return Err(BridgeError::Cancelled(
+            "Client disconnected before jitter completed".into(),
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(BridgeError::Timeout(
+            "Operation timed out before jitter completed".into(),
+        ));
+    }
+    if dur >= remaining {
+        return Err(BridgeError::Timeout(
+            "Operation timed out during anti-bot jitter".into(),
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_turn_cancelled(cancel) => {
+            Err(BridgeError::Cancelled(
+                "Client disconnected during anti-bot jitter".into(),
+            ))
+        }
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
 }
 
 fn is_sorry_url(url: &str) -> bool {
@@ -2698,9 +3448,18 @@ const EXPAND_SIDEBAR_IF_COLLAPSED_JS: &str = r#"(() => {
 /// Attempt to switch the current tab into Gemini Web's Temporary Chat (临时对话) mode
 /// so automated conversations do not clutter sidebar Recent history.
 /// Returns `true` if Temporary Chat is active (and composer is ready with 0 replies).
-async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
+async fn ensure_temporary_chat(
+    tab: &CdpTab,
+    deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
+) -> Result<bool, BridgeError> {
+    if is_turn_cancelled(cancel) {
+        return Err(BridgeError::Cancelled(
+            "Client disconnected before temporary chat switch".into(),
+        ));
+    }
     if count_model_responses(tab).await.unwrap_or(1) == 0 && is_temporary_chat_active(tab).await {
-        return true;
+        return Ok(true);
     }
 
     let mut res = tab.eval_json(CLICK_TEMP_CHAT_JS).await.unwrap_or(Value::Null);
@@ -2713,24 +3472,24 @@ async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            sleep_cancellable(Duration::from_millis(220), cancel).await?;
             res = tab.eval_json(CLICK_TEMP_CHAT_JS).await.unwrap_or(Value::Null);
         }
     }
 
     if !res.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return false;
+        return Ok(false);
     }
 
     let wait_until = (Instant::now() + Duration::from_secs(3)).min(deadline);
     let mut tried_cdp_click = false;
     while Instant::now() < wait_until {
-        tokio::time::sleep(Duration::from_millis(160)).await;
+        sleep_cancellable(Duration::from_millis(160), cancel).await?;
         let replies = count_model_responses(tab).await.unwrap_or(1);
         if replies == 0 && composer_is_ready(tab).await && is_temporary_chat_active(tab).await {
-            tokio::time::sleep(Duration::from_millis(180)).await;
+            sleep_cancellable(Duration::from_millis(180), cancel).await?;
             debug!("Temporary Chat (临时对话) activated on tab {}", tab.target_id);
-            return true;
+            return Ok(true);
         }
         if !tried_cdp_click {
             tried_cdp_click = true;
@@ -2743,7 +3502,7 @@ async fn ensure_temporary_chat(tab: &CdpTab, deadline: Instant) -> bool {
             }
         }
     }
-    count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await
+    Ok(count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await)
 }
 
 /// Switch an existing Gemini Web tab to a fresh blank conversation by clicking the in-page
@@ -2754,9 +3513,10 @@ async fn click_new_chat_button(
     app_url: &str,
     prefer_temp_chat: bool,
     deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
 ) -> Result<bool, BridgeError> {
     if prefer_temp_chat {
-        if ensure_temporary_chat(tab, deadline).await {
+        if ensure_temporary_chat(tab, deadline, cancel).await? {
             return Ok(true);
         }
         debug!(
@@ -2820,10 +3580,10 @@ async fn click_new_chat_button(
         let wait_until = (Instant::now() + Duration::from_secs(4)).min(deadline);
         let mut tried_cdp_click = false;
         while Instant::now() < wait_until {
-            tokio::time::sleep(Duration::from_millis(160)).await;
+            sleep_cancellable(Duration::from_millis(160), cancel).await?;
             if count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await {
                 // Brief settle so Angular finishes binding the fresh composer before submit_prompt.
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                sleep_cancellable(Duration::from_millis(180), cancel).await?;
                 debug!(
                     "In-page「新对话」SPA switch succeeded on tab {}",
                     tab.target_id
@@ -2850,7 +3610,7 @@ async fn click_new_chat_button(
     );
     tab.navigate(app_url).await?;
     // Allow Chrome to unload the old page DOM before `wait_for_composer` probes.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    sleep_cancellable(Duration::from_millis(450), cancel).await?;
     Ok(false)
 }
 
@@ -3469,38 +4229,221 @@ async fn count_model_responses(tab: &CdpTab) -> Result<usize, BridgeError> {
     Ok(val.as_u64().unwrap_or(0) as usize)
 }
 
+struct TempPromptFileGuard {
+    path: PathBuf,
+}
+
+impl TempPromptFileGuard {
+    fn create_in(dir: &std::path::Path, prompt: &str) -> std::io::Result<Self> {
+        let path = dir.join(format!("gemini_prompt_{}.txt", Uuid::new_v4().simple()));
+        let guard = Self { path };
+        std::fs::write(&guard.path, prompt)?;
+        Ok(guard)
+    }
+
+    fn create(prompt: &str) -> std::io::Result<Self> {
+        Self::create_in(&std::env::temp_dir(), prompt)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPromptFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn evaluate_attachment_readiness_response(
+    val: &Value,
+    expected_count: usize,
+) -> Result<(), BridgeError> {
+    if let Some(err_msg) = val
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(BridgeError::CaptureFailed(format!(
+            "页面拒绝或上传附件失败：{err_msg}"
+        )));
+    }
+    let ready = val.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let loading = val.get("loading").and_then(Value::as_u64).unwrap_or(0);
+    let actual_count = val
+        .get("chips")
+        .or_else(|| val.get("count"))
+        .and_then(Value::as_u64);
+
+    if !ready || loading > 0 {
+        return Err(BridgeError::CaptureFailed(format!(
+            "附件上传未全部就绪（预期 {} 个，实际就绪 {:?} 个，上传中 {} 个）",
+            expected_count, actual_count, loading
+        )));
+    }
+    match actual_count {
+        Some(c) if c >= expected_count as u64 => Ok(()),
+        other => Err(BridgeError::CaptureFailed(format!(
+            "附件预览数量不足（预期 {} 个，实际确认 {:?} 个），已中止发送防止遗漏附件",
+            expected_count, other
+        ))),
+    }
+}
+
+async fn upload_files_to_composer(tab: &CdpTab, files: &[PathBuf]) -> Result<(), BridgeError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let selector = "input[type=\"file\"]";
+    if tab.set_file_inputs(selector, files).await.is_err() {
+        let _ = tab
+            .eval_json(
+                r#"(async () => {
+                    const sleep = ms => new Promise(r => setTimeout(r, ms));
+                    const triggers = [
+                        'button[data-test-id*="upload"]',
+                        'button[aria-label*="Upload"]',
+                        'button[aria-label*="上传"]',
+                        'button[aria-label*="Add file"]',
+                        'button[aria-label*="添加文件"]',
+                        'button[mattooltip*="Upload"]',
+                        'button[mattooltip*="上传"]'
+                    ];
+                    for (const s of triggers) {
+                        const btn = document.querySelector(s);
+                        if (btn && btn.offsetParent !== null) {
+                            btn.click();
+                            await sleep(180);
+                            if (document.querySelector('input[type="file"]')) return true;
+                        }
+                    }
+                    return Boolean(document.querySelector('input[type="file"]'));
+                })()"#,
+            )
+            .await;
+        tab.set_file_inputs(selector, files).await?;
+        let _ = tab
+            .eval_json(
+                r#"(() => {
+                    document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing').forEach(b => b.click());
+                    return true;
+                })()"#,
+            )
+            .await;
+    }
+
+    let expected_count = files.len();
+    let wait_script = format!(
+        r#"(async () => {{
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const expected = {expected_count};
+            const removeBtnSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"]';
+            const previewSel = 'uploader-file-preview, .file-preview, [data-test-id*="file-preview"], [data-test-id*="image-preview"], [data-test-id*="file"]';
+            const loadingSel = 'mat-progress-spinner, [role="progressbar"], .upload-spinner, [aria-label*="Uploading"], [aria-label*="正在上传"]';
+            const countChips = () => {{
+                const removeBtns = document.querySelectorAll(removeBtnSel).length;
+                if (removeBtns > 0) return removeBtns;
+                return document.querySelectorAll(previewSel).length;
+            }};
+            const detectUploadError = () => {{
+                const alerts = document.querySelectorAll('[role="alert"], mat-snack-bar-container, .error-message');
+                for (const el of alerts) {{
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (!t) continue;
+                    const lower = t.toLowerCase();
+                    if (lower.includes('upload') || lower.includes('unsupported') || lower.includes('too large') || lower.includes('failed') || t.includes('上传失败') || t.includes('不支持') || t.includes('过大')) {{
+                        return t.slice(0, 160);
+                    }}
+                }}
+                return '';
+            }};
+            for (let i = 0; i < 60; i++) {{
+                await sleep(100);
+                const err = detectUploadError();
+                if (err) return {{ ready: false, chips: countChips(), count: countChips(), expected, loading: document.querySelectorAll(loadingSel).length, error: err }};
+                const chips = countChips();
+                const loading = document.querySelectorAll(loadingSel).length;
+                if (chips >= expected && loading === 0) {{
+                    return {{ ready: true, chips, count: chips, expected, loading: 0, error: '' }};
+                }}
+            }}
+            const finalChips = countChips();
+            const finalLoading = document.querySelectorAll(loadingSel).length;
+            return {{ ready: false, chips: finalChips, count: finalChips, expected, loading: finalLoading, error: '' }};
+        }})()"#
+    );
+    let readiness = tab.eval_json(&wait_script).await.map_err(|e| {
+        BridgeError::CaptureFailed(format!("校验附件上传就绪状态失败：{e}"))
+    })?;
+    evaluate_attachment_readiness_response(&readiness, expected_count)?;
+    Ok(())
+}
+
 async fn submit_prompt(
     tab: &CdpTab,
     prompt: &str,
+    attachments: &[PathBuf],
     txt_upload_threshold: usize,
 ) -> Result<(), BridgeError> {
-    let mut temp_file: Option<PathBuf> = None;
+    let mut _temp_file_guard: Option<TempPromptFileGuard> = None;
     let mut text_to_type = prompt.to_string();
+    let mut files_to_upload: Vec<PathBuf> = attachments.to_vec();
 
     // Large-prompt fallback: upload as a `.txt` file attachment via CDP `DOM.setFileInputFiles`.
+    // The RAII guard guarantees the temporary plaintext file is removed even when `submit_prompt`
+    // is cancelled/dropped mid-flight by `tokio::select!` or returns early with `?`.
+    let mut large_txt_path: Option<PathBuf> = None;
     if txt_upload_threshold > 0 && prompt.len() > txt_upload_threshold {
-        let tmp = std::env::temp_dir().join(format!("gemini_prompt_{}.txt", Uuid::new_v4().simple()));
-        if std::fs::write(&tmp, prompt).is_ok() {
-            if tab.set_file_input("input[type=\"file\"]", &tmp).await.is_ok() {
-                debug!("Uploaded large prompt ({} bytes) as TXT attachment", prompt.len());
-                let _ = tab
-                    .eval_json(
-                        r#"(async () => {
-                            const sleep = ms => new Promise(r => setTimeout(r, ms));
-                            for (let i = 0; i < 16; i++) {
-                                await sleep(50);
-                                if (document.querySelector('[data-test-id*="file"], .file-preview, button[aria-label*="Remove"], button[aria-label*="移除"]')) break;
-                            }
-                            return true;
-                        })()"#,
-                    )
-                    .await;
-                text_to_type = "Please read the attached prompt file completely and follow all instructions inside it.".to_string();
-                temp_file = Some(tmp);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+        if let Ok(guard) = TempPromptFileGuard::create(prompt) {
+            large_txt_path = Some(guard.path().to_path_buf());
+            _temp_file_guard = Some(guard);
+        }
+    }
+
+    if let Some(ref txt_path) = large_txt_path {
+        let mut combined = files_to_upload.clone();
+        combined.push(txt_path.clone());
+        match upload_files_to_composer(tab, &combined).await {
+            Ok(()) => {
+                debug!(
+                    "Uploaded {} multimodal attachment(s) + large prompt ({} bytes) as TXT attachment",
+                    files_to_upload.len(),
+                    prompt.len()
+                );
+                text_to_type = "Please read the attached files and prompt completely and follow all instructions inside them.".to_string();
+                files_to_upload.clear();
+            }
+            Err(err) => {
+                if !files_to_upload.is_empty() {
+                    upload_files_to_composer(tab, &files_to_upload)
+                        .await
+                        .map_err(|e| {
+                            BridgeError::CaptureFailed(format!(
+                                "上传多模态附件到 Gemini Web 失败：{e}（合传失败原因：{err}）"
+                            ))
+                        })?;
+                    files_to_upload.clear();
+                }
             }
         }
+    }
+
+    if !files_to_upload.is_empty() {
+        upload_files_to_composer(tab, &files_to_upload)
+            .await
+            .map_err(|e| {
+                BridgeError::CaptureFailed(format!("上传多模态附件到 Gemini Web 失败：{e}"))
+            })?;
+        debug!(
+            "Uploaded {} multimodal attachment(s) to Gemini Web composer",
+            files_to_upload.len()
+        );
+    }
+
+    if text_to_type.trim().is_empty() && !attachments.is_empty() {
+        text_to_type = "请查看并分析已上传的附件内容。".to_string();
     }
 
     // Dismiss any stray CDK menu backdrop and focus the composer editor.
@@ -3529,9 +4472,6 @@ async fn submit_prompt(
 
     let focused = tab.eval_json(focus_script).await?.as_bool().unwrap_or(false);
     if !focused {
-        if let Some(p) = temp_file {
-            let _ = std::fs::remove_file(p);
-        }
         return Err(BridgeError::CaptureFailed(
             "Could not focus Gemini Web composer input".into(),
         ));
@@ -3561,15 +4501,25 @@ async fn submit_prompt(
     );
     let _ = tab.eval_json(&inject_fallback_script).await;
 
+    let had_uploaded_files = !attachments.is_empty() || large_txt_path.is_some();
+
     // Fast micro-polled click & composer-clear check inside a single in-page Promise (~35-70ms happy path).
-    let fast_submit_script = r#"(async () => {
+    let fast_submit_script = format!(
+        r#"(async () => {{
         const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const hadAttachments = {had_uploaded_files};
         const editorSel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
-        const getEditorText = () => {
+        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
+        const getEditorText = () => {{
             const el = document.querySelector(editorSel);
             if (!el || el.offsetParent === null) return '';
             return (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
-        };
+        }};
+        const isComposerCleared = () => {{
+            if (getEditorText().length !== 0) return false;
+            if (hadAttachments && document.querySelectorAll(attChipSel).length > 0) return false;
+            return true;
+        }};
         const isEnabled = (btn) =>
             btn &&
             btn.offsetParent !== null &&
@@ -3588,67 +4538,73 @@ async fn submit_prompt(
             'button:has(mat-icon[fonticon="arrow_upward"])'
         ];
 
-        const findBtn = () => {
-            for (const s of selectors) {
-                try {
+        const findBtn = () => {{
+            for (const s of selectors) {{
+                try {{
                     const btn = document.querySelector(s);
                     if (isEnabled(btn)) return btn;
-                } catch (_) {}
-            }
+                }} catch (_) {{}}
+            }}
             const ed = document.querySelector(editorSel);
             const box = ed && (ed.closest('input-container, .input-area-container, form, .text-input-field') || ed.parentElement?.parentElement?.parentElement);
-            if (box) {
+            if (box) {{
                 const btns = Array.from(box.querySelectorAll('button')).filter(isEnabled);
-                if (btns.length > 0) {
+                if (btns.length > 0) {{
                     btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
                     return btns[0];
-                }
-            }
+                }}
+            }}
             return null;
-        };
+        }};
 
         let target = null;
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 10; i++) {{
             target = findBtn();
             if (target) break;
             await sleep(20);
-        }
-        if (!target) return { submitted: false, clicked: false };
+        }}
+        if (!target) return {{ submitted: false, clicked: false }};
 
         const rect = target.getBoundingClientRect();
         target.click();
 
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 8; i++) {{
             await sleep(22);
-            if (getEditorText().length === 0) {
-                return { submitted: true, clicked: true };
-            }
-        }
-        return {
+            if (isComposerCleared()) {{
+                return {{ submitted: true, clicked: true }};
+            }}
+        }}
+        return {{
             submitted: false,
             clicked: true,
             x: rect.left + rect.width / 2,
             y: rect.top + rect.height / 2
-        };
-    })()"#;
+        }};
+    }})()"#
+    );
 
-    let wait_composer_clear = r#"(async () => {
+    let wait_composer_clear = format!(
+        r#"(async () => {{
         const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const hadAttachments = {had_uploaded_files};
         const sel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
-        for (let i = 0; i < 8; i++) {
+        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
+        for (let i = 0; i < 8; i++) {{
             const el = document.querySelector(sel);
             const txt = el && el.offsetParent !== null
                 ? (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim()
                 : '';
-            if (txt.length === 0) return true;
+            const pendingChips = hadAttachments ? document.querySelectorAll(attChipSel).length : 0;
+            if (txt.length === 0 && pendingChips === 0) return true;
             await sleep(30);
-        }
+        }}
         return false;
-    })()"#;
+    }})()"#
+    );
 
     let mut submitted = false;
     for attempt in 0..4 {
-        let info = tab.eval_json(fast_submit_script).await.unwrap_or(Value::Null);
+        let info = tab.eval_json(&fast_submit_script).await.unwrap_or(Value::Null);
         if info.get("submitted").and_then(|v| v.as_bool()).unwrap_or(false) {
             submitted = true;
             break;
@@ -3661,7 +4617,7 @@ async fn submit_prompt(
         ) {
             let _ = tab.click_point(x, y).await;
             let cleared = tab
-                .eval_json(wait_composer_clear)
+                .eval_json(&wait_composer_clear)
                 .await
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -3676,7 +4632,7 @@ async fn submit_prompt(
         let _ = tab.eval_json(focus_script_keep_text()).await;
         let _ = tab.press_enter().await;
         let cleared = tab
-            .eval_json(wait_composer_clear)
+            .eval_json(&wait_composer_clear)
             .await
             .ok()
             .and_then(|v| v.as_bool())
@@ -3688,9 +4644,6 @@ async fn submit_prompt(
         debug!("submit_prompt retry {}/4: composer still holds text", attempt + 1);
     }
 
-    if let Some(p) = temp_file {
-        let _ = std::fs::remove_file(p);
-    }
     if !submitted {
         return Err(BridgeError::CaptureFailed(
             "Could not submit prompt on Gemini Web (send button and Enter did not clear composer)".into(),
@@ -3788,7 +4741,10 @@ pub(crate) fn compute_stream_delta(emitted: &str, current: &str) -> Option<Strin
 }
 
 /// Event-driven DOM MutationObserver streamer & fast-settle completion detector.
-/// - Excludes `<model-thoughts>` containers so internal thinking never leaks into answer deltas.
+/// - Excludes `<model-thoughts>` containers from answer deltas, and optionally streams them
+///   separately via `thought_tx` / `thoughts` when `include_thoughts == true`.
+/// - Responds to `cancel` (or closed `delta_tx`) immediately, clicking Stop in-page within a
+///   bounded budget so SSE client disconnects reclaim concurrency & quota within 2 seconds.
 /// - Uses `setTimeout(..., 16)` rather than `requestAnimationFrame` so background tabs never stall.
 /// - Settles within ~140ms once the Stop button disappears (down from 1,050-1,400ms fixed polling).
 #[allow(clippy::too_many_arguments)]
@@ -3798,6 +4754,10 @@ async fn wait_for_reply_stream(
     turn_started: Instant,
     deadline: Instant,
     delta_tx: Option<&mpsc::UnboundedSender<String>>,
+    thought_tx: Option<&mpsc::UnboundedSender<String>>,
+    include_thoughts: bool,
+    cancel: &mut Option<TurnCancelToken>,
+    stop_confirmed: &mut bool,
     emitted_any: &mut bool,
     account_id: &str,
     model: &str,
@@ -3811,6 +4771,8 @@ async fn wait_for_reply_stream(
     let mut saw_generating = false;
     let mut last_text = resume_in_place_prefix.unwrap_or("").to_string();
     let mut emitted_text = resume_in_place_prefix.unwrap_or("").to_string();
+    let mut last_thoughts = String::new();
+    let mut emitted_thoughts = String::new();
     let mut resumed_in_place = false;
     let resume_in_place_utf16 = resume_in_place_prefix
         .map(|s| s.encode_utf16().count())
@@ -3828,26 +4790,28 @@ async fn wait_for_reply_stream(
             ));
         }
 
-        if let Some(tx) = delta_tx {
-            if tx.is_closed() {
-                debug!("SSE client disconnected mid-generation; clicking Stop on tab {}", tab.target_id);
-                stop_generation(tab).await;
-                return Ok(WaitStreamOutcome::Completed {
-                    content: last_text,
-                    ttft_ms,
-                    audits: turn_audits,
-                    resumed_in_place,
-                });
-            }
+        if is_turn_cancelled(cancel) || delta_tx.is_some_and(|tx| tx.is_closed()) {
+            info!(
+                "SSE client disconnected mid-generation; clicking Stop on tab {}",
+                tab.target_id
+            );
+            *stop_confirmed =
+                stop_generation_for_cancel(tab, Duration::from_millis(950)).await;
+            return Err(BridgeError::Cancelled(
+                "SSE client disconnected mid-generation".into(),
+            ));
         }
 
         let last_utf16_len = last_text.encode_utf16().count();
+        let last_thought_utf16_len = last_thoughts.encode_utf16().count();
         let settle_ms: u64 = if saw_generating { 140 } else { 240 };
 
         let step_script = format!(
             r#"(async () => {{
                 const prevCount = {prev_reply_count};
                 const lastLen = {last_utf16_len};
+                const lastThoughtLen = {last_thought_utf16_len};
+                const includeThoughts = {include_thoughts};
                 const settleMs = {settle_ms};
                 const allowInPlace = {allow_in_place};
                 const inPlaceBaseLen = {resume_in_place_utf16};
@@ -3938,6 +4902,7 @@ async fn wait_for_reply_stream(
                     let hasNew = count > prevCount;
                     let inPlace = false;
                     let text = '';
+                    let thoughtText = '';
                     let thoughtLen = 0;
                     let thinkingActive = false;
                     let waitingInput = false;
@@ -3962,9 +4927,19 @@ async fn wait_for_reply_stream(
                         const spin = last.querySelector('mat-progress-spinner, [aria-busy="true"], .thinking-indicator');
                         if (spin && spin.offsetParent !== null) thinkingActive = true;
 
+                        const thoughtParts = [];
                         last.querySelectorAll('model-thoughts, .thoughts-container, [data-test-id*="thought"]').forEach(t => {{
                             thoughtLen += (t.textContent || '').length;
+                            if (includeThoughts) {{
+                                const tc = t.cloneNode(true);
+                                tc.querySelectorAll('button, mat-icon, .mat-icon, svg, [role="button"], .thoughts-header, .thought-header').forEach(n => n.remove());
+                                const tTxt = (tc.innerText || tc.textContent || '').trim();
+                                if (tTxt.length > 0) thoughtParts.push(tTxt);
+                            }}
                         }});
+                        if (includeThoughts && thoughtParts.length > 0) {{
+                            thoughtText = thoughtParts.join('\n').trim();
+                        }}
 
                         pendingCard = inspectPermissionCard(last);
 
@@ -4008,7 +4983,7 @@ async fn wait_for_reply_stream(
 
                     const generating = Boolean((stopBtn && stopBtn.offsetParent !== null) || thinkingActive);
                     const alertText = (!hasNew || !generating) ? readAlerts() : '';
-                    return {{ generating, waitingInput, pendingCard, count, hasNew, inPlace, text, thoughtLen, statusSig, alertText }};
+                    return {{ generating, waitingInput, pendingCard, count, hasNew, inPlace, text, thoughtText, thoughtLen, statusSig, alertText }};
                 }};
 
                 const snap0 = readSnapshot();
@@ -4018,7 +4993,7 @@ async fn wait_for_reply_stream(
                 if (snap0.alertText.length > 0 && !snap0.hasNew) {{
                     return {{ ...snap0, settled: false }};
                 }}
-                if (snap0.hasNew && snap0.text.length > 0 && snap0.text.length !== lastLen) {{
+                if (snap0.hasNew && ((snap0.text.length > 0 && snap0.text.length !== lastLen) || (includeThoughts && snap0.thoughtText.length > 0 && snap0.thoughtText.length !== lastThoughtLen))) {{
                     return {{ ...snap0, settled: false }};
                 }}
 
@@ -4063,7 +5038,7 @@ async fn wait_for_reply_stream(
                         pending = false;
                         if (done) return;
                         const s = readSnapshot();
-                        if (s.pendingCard || (s.hasNew && s.text.length > 0 && s.text.length !== lastLen) || (s.hasNew && !s.generating && !s.waitingInput && s.text.length > 0)) {{
+                        if (s.pendingCard || (s.hasNew && ((s.text.length > 0 && s.text.length !== lastLen) || (includeThoughts && s.thoughtText.length > 0 && s.thoughtText.length !== lastThoughtLen))) || (s.hasNew && !s.generating && !s.waitingInput && s.text.length > 0)) {{
                             finish();
                         }}
                     }};
@@ -4079,7 +5054,21 @@ async fn wait_for_reply_stream(
             }})()"#
         );
 
-        let state = tab.eval_json(&step_script).await?;
+        let state = tokio::select! {
+            biased;
+            _ = wait_turn_cancelled(cancel) => {
+                info!(
+                    "SSE client disconnected during DOM wait; clicking Stop on tab {}",
+                    tab.target_id
+                );
+                *stop_confirmed =
+                    stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
+                return Err(BridgeError::Cancelled(
+                    "SSE client disconnected during DOM wait".into(),
+                ));
+            }
+            eval_res = tab.eval_json(&step_script) => eval_res?,
+        };
         let generating = state
             .get("generating")
             .and_then(|v| v.as_bool())
@@ -4112,6 +5101,11 @@ async fn wait_for_reply_stream(
             .unwrap_or(false);
         let text = state
             .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let thought_text = state
+            .get("thoughtText")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -4148,6 +5142,18 @@ async fn wait_for_reply_stream(
 
         if generating {
             saw_generating = true;
+        }
+
+        // Stream optional `<model-thoughts>` deltas before answer prose when requested.
+        if include_thoughts && has_new && !thought_text.is_empty() {
+            if let Some(ttx) = thought_tx {
+                if let Some(tdelta) = compute_stream_delta(&emitted_thoughts, &thought_text) {
+                    let _ = ttx.send(tdelta);
+                    *emitted_any = true;
+                    emitted_thoughts = thought_text.clone();
+                }
+            }
+            last_thoughts = thought_text.clone();
         }
 
         // Stream any prose already emitted BEFORE the permission card so TTFT stays fast.
@@ -4218,9 +5224,24 @@ async fn wait_for_reply_stream(
                 });
             }
 
-            let decision = permission_broker
-                .resolve(permission_mode, prompt.clone(), deadline)
-                .await?;
+            let prompt_id_for_cancel = prompt.id.clone();
+            let decision = tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected during permission wait; cancelling pending prompt {} and clicking Stop on tab {}",
+                        prompt_id_for_cancel,
+                        tab.target_id
+                    );
+                    permission_broker.cancel_projected(&prompt_id_for_cancel).await;
+                    *stop_confirmed =
+                        stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
+                    return Err(BridgeError::Cancelled(
+                        "SSE client disconnected during permission confirmation".into(),
+                    ));
+                }
+                res = permission_broker.resolve(permission_mode, prompt.clone(), deadline) => res?,
+            };
 
             let click_method =
                 actuate_permission_card_click(tab, prev_reply_count, decision, card_val).await;
@@ -4274,6 +5295,15 @@ async fn wait_for_reply_stream(
         }
 
         if settled && has_new && !generating && !waiting_input && !text.is_empty() {
+            if include_thoughts && !thought_text.is_empty() {
+                if let Some(ttx) = thought_tx {
+                    if let Some(tdelta) = compute_stream_delta(&emitted_thoughts, &thought_text) {
+                        let _ = ttx.send(tdelta);
+                        *emitted_any = true;
+                    }
+                }
+                last_thoughts = thought_text;
+            }
             if let Some(tx) = delta_tx {
                 if let Some(delta) = compute_stream_delta(&emitted_text, &text) {
                     let _ = tx.send(delta);
@@ -4282,6 +5312,7 @@ async fn wait_for_reply_stream(
             }
             return Ok(WaitStreamOutcome::Completed {
                 content: text,
+                thoughts: (include_thoughts && !last_thoughts.is_empty()).then_some(last_thoughts),
                 ttft_ms,
                 audits: turn_audits,
                 resumed_in_place,
@@ -4311,6 +5342,8 @@ async fn wait_for_reply_stream(
             if has_output {
                 return Ok(WaitStreamOutcome::StalledMidStream {
                     partial_text: last_text,
+                    partial_thoughts: (include_thoughts && !last_thoughts.is_empty())
+                        .then_some(last_thoughts),
                     ttft_ms,
                     elapsed_secs,
                     audits: turn_audits,
@@ -4325,7 +5358,21 @@ async fn wait_for_reply_stream(
         // Brief 18ms coalesce yield while actively streaming tokens so rapid character
         // mutations batch smoothly without saturating the CDP WebSocket.
         if has_new && generating && !last_text.is_empty() {
-            tokio::time::sleep(Duration::from_millis(18)).await;
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected during stream coalesce; clicking Stop on tab {}",
+                        tab.target_id
+                    );
+                    *stop_confirmed =
+                        stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
+                    return Err(BridgeError::Cancelled(
+                        "SSE client disconnected mid-stream".into(),
+                    ));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(18)) => {}
+            }
         }
     }
 }
@@ -4630,6 +5677,7 @@ async fn probe_tab_quota_dom(tab: &CdpTab) -> Result<Value, BridgeError> {
 #[cfg(test)]
 mod pool_unit_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn maps_picker_labels_and_proto_thinking_enums_accurately() {
@@ -4644,5 +5692,250 @@ mod pool_unit_tests {
         assert_eq!(proto_enum_to_thinking_level(4), Some("medium"));
         assert_eq!(proto_enum_to_thinking_level(2), Some("high"));
         assert_eq!(proto_enum_to_thinking_level(0), None);
+    }
+
+    #[tokio::test]
+    async fn cancel_token_wakes_immediately_and_raii_counter_guard_never_leaks() {
+        let (handle, mut token) = TurnCancelHandle::new();
+        assert!(!token.is_cancelled());
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_task = Arc::clone(&counter);
+
+        let started = Instant::now();
+        let worker = tokio::spawn(async move {
+            let _guard = AtomicCounterGuard::new(&counter_task);
+            token.cancelled().await;
+            "stopped"
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        handle.cancel();
+        let out = tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("worker must wake promptly on cancel")
+            .expect("worker join ok");
+        assert_eq!(out, "stopped");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // Even a hard abort must decrement the RAII counter guard.
+        let counter_abort = Arc::clone(&counter);
+        let hung = tokio::spawn(async move {
+            let _guard = AtomicCounterGuard::new(&counter_abort);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        hung.abort();
+        let _ = hung.await;
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn execute_turn_returns_cancelled_immediately_when_pre_cancelled_without_error_streak() {
+        let pool = WebPool::dummy_for_test();
+        let (handle, token) = TurnCancelHandle::new();
+        handle.cancel();
+
+        let err = pool
+            .execute_turn_with_channels(
+                TurnRequest {
+                    session_key: Some("s1".into()),
+                    model: "gemini-web-auto".into(),
+                    thinking_level: None,
+                    include_thoughts: false,
+                    full_prompt: "hi".into(),
+                    delta_prompt: None,
+                    full_attachments: Default::default(),
+                    delta_attachments: Default::default(),
+                    task_mode: None,
+                    permission_mode: None,
+                    account_id: None,
+                },
+                TurnStreamChannels {
+                    cancel: Some(token),
+                    ..TurnStreamChannels::default()
+                },
+            )
+            .await
+            .expect_err("pre-cancelled turn must fail with Cancelled");
+
+        assert!(matches!(err, BridgeError::Cancelled(_)));
+        assert_eq!(pool.active_slots.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.queued_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.consecutive_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn checkout_guard_clears_detached_session_binding_on_drop() {
+        let pool = WebPool::dummy_for_test();
+        let tab = CdpTab::dummy_for_test("tab-test-1");
+        {
+            let mut slots = pool.tab_slots.lock().await;
+            slots.push(ManagedTabSlot {
+                id: 1,
+                tab: tab.clone(),
+                account_id: "u0".into(),
+                current_session: Some("sess-old".into()),
+                current_url: Some("https://gemini.google.com/app/old".into()),
+                in_use: true,
+                is_blank: false,
+                task_mode_active: false,
+                last_used: Instant::now(),
+            });
+        }
+        {
+            let _guard = TabSlotCheckoutGuard::new(
+                1,
+                tab,
+                Arc::clone(&pool.tab_slots),
+                true,
+            );
+            // Dropped without disarming (simulates abort during page switch)
+        }
+        let slots = pool.tab_slots.lock().await;
+        assert_eq!(slots.len(), 1);
+        assert!(!slots[0].in_use);
+        assert!(slots[0].current_session.is_none());
+        assert!(slots[0].current_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn temp_prompt_file_guard_cleans_up_on_drop_and_select_cancel() {
+        let dir = std::env::temp_dir().join(format!("gb_r3_tmp_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        // 1. Direct scope drop removes plaintext prompt file.
+        let direct_path = {
+            let guard = TempPromptFileGuard::create_in(&dir, "secret prompt payload")
+                .expect("create guard");
+            let p = guard.path().to_path_buf();
+            assert!(p.exists(), "temp file must exist while guard is alive");
+            p
+        };
+        assert!(
+            !direct_path.exists(),
+            "temp file must be deleted when guard drops"
+        );
+
+        // 2. Dropping a suspended async future via tokio::select! cancels and deletes file immediately.
+        let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let (cancel_handle, cancel_token) = TurnCancelHandle::new();
+        let dir_for_fut = dir.clone();
+        let fut = async move {
+            let _guard = TempPromptFileGuard::create_in(&dir_for_fut, "long sensitive history")
+                .expect("create guard inside future");
+            let _ = tx.send(_guard.path().to_path_buf());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        };
+        let mut cancel_opt = Some(cancel_token.clone());
+        let recorded_path = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let recorded_clone = Arc::clone(&recorded_path);
+        tokio::spawn(async move {
+            if let Ok(p) = rx.await {
+                assert!(p.exists(), "temp file must exist while future is suspended");
+                *recorded_clone.lock().unwrap() = Some(p);
+                cancel_handle.cancel();
+            }
+        });
+        {
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(&mut cancel_opt) => {}
+                _ = fut => panic!("future should have been cancelled"),
+            }
+        }
+        // `cancel_token` still tracks cancelled state
+        assert!(cancel_token.is_cancelled());
+        let cancelled_path = recorded_path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("path must be recorded before cancel");
+        assert!(
+            !cancelled_path.exists(),
+            "temp file {:?} must be deleted immediately when select! drops future",
+            cancelled_path
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unowned_cross_account_slot_never_matches_previous_account_after_cancel() {
+        let pool = WebPool::dummy_for_test();
+        let tab = CdpTab::dummy_for_test("tab-cross-1");
+        {
+            let mut slots = pool.tab_slots.lock().await;
+            slots.push(ManagedTabSlot {
+                id: 7,
+                tab: tab.clone(),
+                account_id: String::new(), // cleared upon cross-account checkout
+                current_session: None,
+                current_url: None,
+                in_use: true,
+                is_blank: false,
+                task_mode_active: false,
+                last_used: Instant::now(),
+            });
+        }
+        {
+            let _guard = TabSlotCheckoutGuard::new(7, tab, Arc::clone(&pool.tab_slots), true);
+            // Dropped when cancelled during cross-account navigation/settle
+        }
+        let slots = pool.tab_slots.lock().await;
+        assert_eq!(slots.len(), 1);
+        assert!(!slots[0].in_use);
+        assert!(slots[0].account_id.is_empty());
+        assert_ne!(slots[0].account_id, "u0");
+        assert_ne!(slots[0].account_id, "u1");
+    }
+
+    #[test]
+    fn attachment_readiness_check_rejects_partial_loading_or_error_states() {
+        // Exact expected count & ready=true passes (both `chips` and `count` shapes)
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 2, "loading": 0, "error": "" }),
+            2
+        )
+        .is_ok());
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "count": 2 }),
+            2
+        )
+        .is_ok());
+
+        // Partial readiness (only 1 of 2 chips visible) MUST fail
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 1, "loading": 0 }),
+            2
+        )
+        .is_err());
+
+        // Still uploading (loading > 0) MUST fail
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 2, "loading": 1 }),
+            2
+        )
+        .is_err());
+
+        // Explicit ready=false MUST fail
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": false, "chips": 2, "loading": 0 }),
+            2
+        )
+        .is_err());
+
+        // Page upload error alert MUST fail even if chips present
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 2, "loading": 0, "error": "Unsupported file type" }),
+            2
+        )
+        .is_err());
+
+        // Missing count/chips field MUST fail
+        assert!(evaluate_attachment_readiness_response(&json!({ "ready": true }), 1).is_err());
     }
 }

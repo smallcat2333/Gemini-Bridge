@@ -270,6 +270,128 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+  .pg-drop-zone.drag-over .chat-box {
+    border-color: var(--accent);
+    border-style: dashed;
+    box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.35);
+  }
+  .pg-attach-notice {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    padding: 6px 10px;
+    margin-bottom: 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+  }
+  .pg-attach-notice.show { display: flex; }
+  .pg-attach-notice.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; background: rgba(120, 53, 15, 0.25); }
+  .pg-attach-notice.err { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; background: rgba(127, 29, 29, 0.28); }
+  .pg-attachment-bar {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .pg-attachment-bar.has-items { display: flex; }
+  .pg-att-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 220px;
+    padding: 4px 7px;
+    border-radius: 7px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+  }
+  .pg-att-thumb {
+    width: 34px;
+    height: 34px;
+    object-fit: cover;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .pg-att-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 5px;
+    background: #1e293b;
+    border: 1px solid var(--border);
+    color: #93c5fd;
+    font-size: 10px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .pg-att-info {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .pg-att-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+  .pg-att-size { font-size: 10.5px; color: var(--muted); }
+  .pg-att-remove {
+    padding: 1px 6px;
+    font-size: 12px;
+    line-height: 1.2;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .pg-att-remove:hover { background: #3b171b; color: #fca5a5; border-color: #7f1d1d; }
+  .pg-att-summary {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .msg-atts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .msg-att-img {
+    max-width: 150px;
+    max-height: 110px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    object-fit: cover;
+  }
+  .msg-att-doc {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.25);
   }
   .msg {
     max-width: 88%;
@@ -1081,13 +1203,17 @@
         </div>
 
         <div class="split">
-          <div>
+          <div id="pgDropZone" class="pg-drop-zone" data-testid="pg-drop-zone">
             <div class="chat-box" id="chatBox">
-              <div class="muted" style="font-size:12px;">发送一条消息验证多轮增量续聊、Tool Call 桥接或流式响应。</div>
+              <div class="muted" style="font-size:12px;">发送文字、粘贴截图（Ctrl+V）或拖入图片/文档，验证多轮增量续聊、多模态输入、Tool Call 桥接或流式响应。</div>
             </div>
+            <div id="pgAttachNotice" class="pg-attach-notice" data-testid="pg-attach-notice" role="status" aria-live="polite"></div>
+            <div id="pgAttachmentBar" class="pg-attachment-bar" data-testid="pg-attachment-bar"></div>
+            <input type="file" id="pgFileInput" data-testid="pg-file-input" style="display:none;" multiple accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.txt,.md,.csv,.json,.html,.xml,.docx,.xlsx" onchange="onPlaygroundFileSelect(event)" />
             <div class="row">
-              <input id="pgInput" style="flex:1;" placeholder="输入测试提示词，按 Enter 发送..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendPlayground();}" />
-              <button id="pgSendBtn" onclick="sendPlayground()">发送</button>
+              <button type="button" id="pgAttachBtn" data-testid="pg-attach-btn" class="secondary" onclick="triggerPlaygroundFilePicker()" title="选择图片或文档（支持 PNG/JPG/WebP/GIF/PDF/TXT 等）">选择图片/文档</button>
+              <input id="pgInput" data-testid="pg-input" style="flex:1;" placeholder="输入测试提示词，支持 Ctrl+V 粘贴截图或拖入图片/文档，按 Enter 发送..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendPlayground();}" />
+              <button id="pgSendBtn" data-testid="pg-send-btn" onclick="sendPlayground()">发送</button>
               <button class="secondary" onclick="clearPlayground()">清空</button>
             </div>
           </div>
@@ -2816,7 +2942,7 @@ function loadTraceIntoPlayground(id) {
         if (!text) continue;
         const role = pm.role === 'assistant' ? 'assistant' : 'user';
         appendMsg(role, text, `${role} · 历史导入`);
-        pgHistory.push({ role, content: text });
+        pgHistory.push({ role, text, attachments: [] });
       }
     }
   }
@@ -3406,10 +3532,405 @@ async function testConcurrency(model) {
 }
 
 // ============================================================================
-// Interactive Playground
+// Interactive Playground (Text + Multimodal Image/Document)
 // ============================================================================
+const PG_MAX_ATTACHMENTS = 10;
+const PG_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const PG_MAX_TOTAL_BYTES = 40 * 1024 * 1024;
+const PG_ALLOWED_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'text/html',
+  'text/xml',
+  'application/xml',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+]);
+const PG_EXT_TO_MIME = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+  html: 'text/html',
+  htm: 'text/html',
+  xml: 'application/xml',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
 let pgHistory = [];
 let pgSessionEpoch = 0;
+let pgPendingAttachments = [];
+let pgNoticeTimer = null;
+
+function formatBytesShort(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function inferMimeFromFile(name, rawType) {
+  let mime = String(rawType || '').trim().toLowerCase();
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (mime && PG_ALLOWED_MIMES.has(mime)) return mime;
+  const dot = String(name || '').lastIndexOf('.');
+  if (dot >= 0) {
+    const ext = name.slice(dot + 1).toLowerCase();
+    if (PG_EXT_TO_MIME[ext]) return PG_EXT_TO_MIME[ext];
+  }
+  return mime;
+}
+
+function showPgAttachNotice(msg, level = 'info') {
+  const el = document.getElementById('pgAttachNotice');
+  if (!el) return;
+  if (pgNoticeTimer) {
+    clearTimeout(pgNoticeTimer);
+    pgNoticeTimer = null;
+  }
+  if (!msg) {
+    el.className = 'pg-attach-notice';
+    el.textContent = '';
+    return;
+  }
+  el.className = 'pg-attach-notice show' + (level === 'err' ? ' err' : level === 'warn' ? ' warn' : '');
+  el.textContent = msg;
+  if (level === 'info') {
+    pgNoticeTimer = setTimeout(() => showPgAttachNotice(''), 3500);
+  }
+}
+
+function getSessionAttachmentStats(history = pgHistory, pending = pgPendingAttachments) {
+  let historyCount = 0;
+  let historyBytes = 0;
+  for (const item of history || []) {
+    if (item.role === 'user' && Array.isArray(item.attachments)) {
+      for (const att of item.attachments) {
+        historyCount += 1;
+        historyBytes += Number(att.size || 0);
+      }
+    }
+  }
+  let pendingCount = 0;
+  let pendingBytes = 0;
+  for (const att of pending || []) {
+    pendingCount += 1;
+    pendingBytes += Number(att.size || 0);
+  }
+  return {
+    historyCount,
+    historyBytes,
+    pendingCount,
+    pendingBytes,
+    totalCount: historyCount + pendingCount,
+    totalBytes: historyBytes + pendingBytes,
+  };
+}
+
+function renderPgAttachments() {
+  const bar = document.getElementById('pgAttachmentBar');
+  if (!bar) return;
+  if (!pgPendingAttachments.length) {
+    bar.className = 'pg-attachment-bar';
+    bar.innerHTML = '';
+    return;
+  }
+  const stats = getSessionAttachmentStats();
+  const chips = pgPendingAttachments.map((att, idx) => {
+    const extTag = (att.name.includes('.') ? att.name.split('.').pop() : att.mime.split('/').pop() || 'FILE').slice(0, 4).toUpperCase();
+    const preview = att.isImage
+      ? `<img class="pg-att-thumb" src="${att.dataUrl}" alt="${esc(att.name)}" />`
+      : `<span class="pg-att-badge">${esc(extTag)}</span>`;
+    return `
+      <div class="pg-att-chip" data-testid="pg-att-chip" data-mime="${esc(att.mime)}">
+        ${preview}
+        <div class="pg-att-info">
+          <span class="pg-att-name" title="${esc(att.name)}">${esc(att.name)}</span>
+          <span class="pg-att-size">${esc(formatBytesShort(att.size))}</span>
+        </div>
+        <button type="button" class="pg-att-remove" data-testid="pg-att-remove" onclick="removePgAttachment(${idx})" title="移除此附件">×</button>
+      </div>
+    `;
+  }).join('');
+  const summaryText = stats.historyCount > 0
+    ? `已选 ${stats.pendingCount} 个（会话累计 ${stats.totalCount}/${PG_MAX_ATTACHMENTS} · ${formatBytesShort(stats.totalBytes)}）`
+    : `已选 ${stats.pendingCount} 个（${formatBytesShort(stats.pendingBytes)}）`;
+  bar.className = 'pg-attachment-bar has-items';
+  bar.innerHTML = chips + `
+    <div class="pg-att-summary">
+      <span>${esc(summaryText)}</span>
+      <button type="button" id="pgClearAttBtn" data-testid="pg-clear-att-btn" class="secondary" style="padding:3px 8px;font-size:11.5px;" onclick="clearPgAttachments()">清空附件</button>
+    </div>
+  `;
+}
+
+function removePgAttachment(idx) {
+  pgPendingAttachments.splice(idx, 1);
+  renderPgAttachments();
+  if (!pgPendingAttachments.length) showPgAttachNotice('');
+}
+
+function clearPgAttachments() {
+  pgPendingAttachments = [];
+  renderPgAttachments();
+  showPgAttachNotice('');
+}
+
+function triggerPlaygroundFilePicker() {
+  const input = document.getElementById('pgFileInput');
+  if (input) input.click();
+}
+
+function onPlaygroundFileSelect(ev) {
+  const files = ev?.target?.files;
+  if (files && files.length) addPlaygroundFiles(files);
+  if (ev?.target) ev.target.value = '';
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addPlaygroundFiles(fileList, sourceLabel = '已添加') {
+  const incoming = Array.from(fileList || []);
+  if (!incoming.length) return;
+
+  let added = 0;
+  const stats = getSessionAttachmentStats();
+  let sessionCount = stats.totalCount;
+  let sessionBytes = stats.totalBytes;
+  const errors = [];
+
+  for (const file of incoming) {
+    if (sessionCount >= PG_MAX_ATTACHMENTS) {
+      errors.push(
+        stats.historyCount > 0
+          ? `当前会话累计附件已达上限（最多 ${PG_MAX_ATTACHMENTS} 个），请点击「新会话」开启新对话后继续传图（当前会话仍可纯文字追问）`
+          : `最多同时附带 ${PG_MAX_ATTACHMENTS} 个附件，多余文件已忽略`
+      );
+      break;
+    }
+    const name = file.name && file.name.trim()
+      ? file.name.trim()
+      : `clipboard-image-${Date.now()}.png`;
+    const mime = inferMimeFromFile(name, file.type);
+    if (!PG_ALLOWED_MIMES.has(mime)) {
+      errors.push(`不支持的文件格式：${name}（请使用 PNG/JPG/WebP/GIF 或 PDF/TXT/MD/CSV/JSON/DOCX/XLSX）`);
+      continue;
+    }
+    if (file.size <= 0) {
+      errors.push(`文件为空：${name}`);
+      continue;
+    }
+    if (file.size > PG_MAX_FILE_BYTES) {
+      errors.push(`单个附件不能超过 20 MB：${name}（当前 ${formatBytesShort(file.size)}）`);
+      continue;
+    }
+    if (sessionBytes + file.size > PG_MAX_TOTAL_BYTES) {
+      errors.push(
+        stats.historyBytes > 0
+          ? `当前会话累计附件总大小不能超过 40 MB，已跳过：${name}（可点击「新会话」开启新对话）`
+          : `本次附件总大小不能超过 40 MB，已跳过：${name}`
+      );
+      continue;
+    }
+    try {
+      const rawDataUrl = await readFileAsDataUrl(file);
+      const commaIdx = rawDataUrl.indexOf(',');
+      if (commaIdx < 0) {
+        errors.push(`读取文件内容失败：${name}`);
+        continue;
+      }
+      const base64 = rawDataUrl.slice(commaIdx + 1);
+      const normalizedDataUrl = `data:${mime};base64,${base64}`;
+      pgPendingAttachments.push({
+        id: 'att_' + Math.random().toString(36).slice(2, 9),
+        name,
+        mime,
+        size: file.size,
+        isImage: mime.startsWith('image/'),
+        dataUrl: normalizedDataUrl,
+        base64,
+      });
+      sessionCount += 1;
+      sessionBytes += file.size;
+      added += 1;
+    } catch (_) {
+      errors.push(`读取文件失败：${name}`);
+    }
+  }
+
+  renderPgAttachments();
+  if (errors.length) {
+    showPgAttachNotice(errors[0], 'err');
+  } else if (added > 0) {
+    showPgAttachNotice(`${sourceLabel} ${added} 个附件，可直接发送或补充提问`, 'info');
+  }
+}
+
+function buildPlaygroundUserContent(proto, text, attachments) {
+  const atts = Array.isArray(attachments) ? attachments : [];
+  if (!atts.length) return text;
+  const parts = [];
+  if (text) {
+    parts.push({ type: 'text', text });
+  }
+  for (const att of atts) {
+    if (proto === 'openai') {
+      if (att.isImage) {
+        parts.push({ type: 'image_url', image_url: { url: att.dataUrl } });
+      } else {
+        parts.push({ type: 'file', file: { filename: att.name, file_data: att.dataUrl } });
+      }
+    } else {
+      if (att.isImage) {
+        parts.push({
+          type: 'image',
+          source: { type: 'base64', media_type: att.mime, data: att.base64 },
+        });
+      } else {
+        parts.push({
+          type: 'document',
+          title: att.name,
+          source: { type: 'base64', media_type: att.mime, data: att.base64 },
+        });
+      }
+    }
+  }
+  return parts;
+}
+
+function serializePlaygroundMessages(proto, history = pgHistory) {
+  // Keep full multimodal attachments on all succeeded user turns so cold-start recovery
+  // (gateway restart or account quota relay) can rebuild full visual/document context,
+  // while hot pinned sessions still upload only the current turn's delta attachments on the backend.
+  return history.map((item) => {
+    const text = item.text ?? item.content ?? '';
+    if (item.role === 'user' && item.attachments && item.attachments.length) {
+      return {
+        role: 'user',
+        content: buildPlaygroundUserContent(proto, text, item.attachments),
+      };
+    }
+    return { role: item.role, content: text };
+  });
+}
+
+function bindPlaygroundMultimodalEvents() {
+  const tab = document.getElementById('tab-playground');
+  const zone = document.getElementById('pgDropZone');
+  if (tab && !tab.dataset.mmBound) {
+    tab.dataset.mmBound = '1';
+    tab.addEventListener('paste', (ev) => {
+      const items = ev.clipboardData?.items;
+      if (!items || !items.length) return;
+      const files = [];
+      for (const item of items) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) {
+        ev.preventDefault();
+        addPlaygroundFiles(files, '已粘贴');
+      }
+    });
+  }
+  if (zone && !zone.dataset.mmDropBound) {
+    zone.dataset.mmDropBound = '1';
+    zone.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragleave', (ev) => {
+      if (!zone.contains(ev.relatedTarget)) zone.classList.remove('drag-over');
+    });
+    zone.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      zone.classList.remove('drag-over');
+      if (ev.dataTransfer?.files?.length) {
+        addPlaygroundFiles(ev.dataTransfer.files, '已拖入');
+      }
+    });
+  }
+}
+
+function parseSseErrorObject(obj, eventName = '') {
+  if (!obj || typeof obj !== 'object') return null;
+  const isErrEvent = String(eventName || '').trim().toLowerCase() === 'error';
+  if (obj.type === 'error' || obj.error != null || isErrEvent) {
+    const errObj = obj.error && typeof obj.error === 'object' ? obj.error : null;
+    const code = errObj?.code || errObj?.type || obj.code || (isErrEvent || obj.type === 'error' ? 'STREAM_ERROR' : 'ERROR');
+    const message = typeof obj.error === 'string'
+      ? obj.error
+      : (errObj?.message || obj.message || JSON.stringify(obj));
+    return { code: String(code), message: String(message) };
+  }
+  return null;
+}
+
+function extractSseStreamError(rawText) {
+  let currentEvent = '';
+  for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = '';
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim().toLowerCase();
+      continue;
+    }
+    if (!line.startsWith('data:')) continue;
+    const body = line.slice(5).trim();
+    const evName = currentEvent;
+    currentEvent = '';
+    if (!body || body === '[DONE]') continue;
+    try {
+      const obj = JSON.parse(body);
+      const err = parseSseErrorObject(obj, evName);
+      if (err) return err;
+    } catch (_) {
+      if (evName === 'error') {
+        return { code: 'STREAM_ERROR', message: body };
+      }
+    }
+  }
+  return null;
+}
+
+window.__pgMultimodal = {
+  buildPlaygroundUserContent,
+  serializePlaygroundMessages,
+  getSessionAttachmentStats,
+  extractSseStreamError,
+  inferMimeFromFile,
+  addPlaygroundFiles,
+  clearPgAttachments,
+  getPendingAttachments: () => pgPendingAttachments.slice(),
+  getHistory: () => pgHistory.slice(),
+};
+
 function newPgSession() {
   document.getElementById('pgSession').value = 'pg_' + Math.random().toString(36).slice(2, 10);
   clearPlayground();
@@ -3417,17 +3938,26 @@ function newPgSession() {
 function clearPlayground() {
   pgSessionEpoch++;
   pgHistory = [];
+  clearPgAttachments();
   document.getElementById('chatBox').innerHTML = '<div class="muted" style="font-size:12px;">新会话已就绪。</div>';
   document.getElementById('pgRaw').textContent = '等待请求...';
   const sendBtn = document.getElementById('pgSendBtn');
   if (sendBtn) sendBtn.disabled = false;
 }
-function appendMsg(role, text, meta = '') {
+function appendMsg(role, text, meta = '', attachments = []) {
   const box = document.getElementById('chatBox');
   if (pgHistory.length === 0 && role === 'user') box.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'msg ' + role;
-  div.innerHTML = (meta ? `<div class="meta">${esc(meta)}</div>` : '') + `<span class="msg-body">${esc(text)}</span>`;
+  let attHtml = '';
+  if (attachments && attachments.length) {
+    attHtml = '<div class="msg-atts">' + attachments.map((att) =>
+      att.isImage
+        ? `<img class="msg-att-img" src="${att.dataUrl}" alt="${esc(att.name)}" title="${esc(att.name)}" />`
+        : `<span class="msg-att-doc" title="${esc(att.name)}">${esc(att.name)} · ${esc(formatBytesShort(att.size))}</span>`
+    ).join('') + '</div>';
+  }
+  div.innerHTML = (meta ? `<div class="meta">${esc(meta)}</div>` : '') + attHtml + `<span class="msg-body">${esc(text)}</span>`;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
   return div;
@@ -3436,7 +3966,8 @@ function appendMsg(role, text, meta = '') {
 async function sendPlayground() {
   const input = document.getElementById('pgInput');
   const text = input.value.trim();
-  if (!text) return;
+  const attachments = pgPendingAttachments.slice();
+  if (!text && !attachments.length) return;
 
   const proto = document.getElementById('pgProto').value;
   const model = document.getElementById('pgModel').value;
@@ -3451,10 +3982,24 @@ async function sendPlayground() {
   }
   const reqEpoch = pgSessionEpoch;
 
-  appendMsg('user', text, `user · ${sid}`);
-  pgHistory.push({ role: 'user', content: text });
-  const requestMessages = pgHistory.map(m => ({ ...m }));
+  const attMeta = attachments.length ? ` · ${attachments.length} 个附件` : '';
+  const userBubble = appendMsg('user', text || '（仅发送附件）', `user · ${sid}${attMeta}`, attachments);
+  const userEntry = { role: 'user', text, attachments };
+  pgHistory.push(userEntry);
   input.value = '';
+  clearPgAttachments();
+
+  const rollbackFailedTurn = (reason) => {
+    const idx = pgHistory.lastIndexOf(userEntry);
+    if (idx >= 0) pgHistory.splice(idx, 1);
+    const metaNode = userBubble?.querySelector?.('.meta');
+    if (metaNode && !metaNode.textContent.includes('发送失败')) {
+      metaNode.textContent += ' · 发送失败（未计入会话）';
+    }
+    if (attachments.length) {
+      showPgAttachNotice(reason || '本次附件发送失败，已从当前会话移除，可直接重新提问', 'err');
+    }
+  };
 
   const btn = document.getElementById('pgSendBtn');
   btn.disabled = true;
@@ -3463,9 +4008,10 @@ async function sendPlayground() {
 
   try {
     let path = proto === 'openai' ? '/v1/chat/completions' : '/v1/messages';
+    const serializedMsgs = serializePlaygroundMessages(proto);
     let payload;
     if (proto === 'openai') {
-      const msgs = sys ? [{ role: 'system', content: sys }, ...requestMessages] : [...requestMessages];
+      const msgs = sys ? [{ role: 'system', content: sys }, ...serializedMsgs] : serializedMsgs;
       payload = { model, stream, session_id: sid, messages: msgs };
       if (pgThink) payload.reasoning_effort = pgThink;
       if (withTools) {
@@ -3479,7 +4025,7 @@ async function sendPlayground() {
         }];
       }
     } else {
-      payload = { model, stream, messages: requestMessages };
+      payload = { model, stream, messages: serializedMsgs };
       if (sys) payload.system = sys;
       if (pgThink) payload.thinking_level = pgThink;
       if (withTools) {
@@ -3497,6 +4043,8 @@ async function sendPlayground() {
       let ttftMs = null;
       let liveReply = '';
       let liveRaw = '';
+      let liveEventName = '';
+      let liveStreamError = null;
       const msgEl = appendMsg('assistant', '...', `${proto} · ${model} · streaming...`);
       const metaEl = msgEl.querySelector('.meta');
       const bodyEl = msgEl.querySelector('.msg-body');
@@ -3506,11 +4054,27 @@ async function sendPlayground() {
         const line = ev.payload.line || '';
         liveRaw += line + '\n';
         rawEl.textContent = liveRaw;
-        if (!line.startsWith('data:')) return;
-        const body = line.slice(5).trim();
+        const trimmed = line.trim();
+        if (!trimmed) {
+          liveEventName = '';
+          return;
+        }
+        if (trimmed.startsWith('event:')) {
+          liveEventName = trimmed.slice(6).trim().toLowerCase();
+          return;
+        }
+        if (!trimmed.startsWith('data:')) return;
+        const body = trimmed.slice(5).trim();
+        const evName = liveEventName;
+        liveEventName = '';
         if (!body || body === '[DONE]') return;
         try {
           const obj = JSON.parse(body);
+          const streamErr = parseSseErrorObject(obj, evName);
+          if (streamErr) {
+            liveStreamError = streamErr;
+            return;
+          }
           let piece = '';
           if (obj.choices?.[0]?.delta?.content) piece += obj.choices[0].delta.content;
           if (obj.choices?.[0]?.delta?.tool_calls) piece += '\n[tool_calls] ' + JSON.stringify(obj.choices[0].delta.tool_calls);
@@ -3525,7 +4089,11 @@ async function sendPlayground() {
             if (bodyEl) bodyEl.textContent = liveReply;
             box.scrollTop = box.scrollHeight;
           }
-        } catch (_) {}
+        } catch (_) {
+          if (evName === 'error') {
+            liveStreamError = { code: 'STREAM_ERROR', message: body };
+          }
+        }
       });
       let r;
       try {
@@ -3546,13 +4114,25 @@ async function sendPlayground() {
       if (pgSessionEpoch !== reqEpoch) return;
       if (!r.ok) handleUnauthorizedIfNeeded(r.status, r.body);
       if (r.ok) {
-        const finalReply = liveReply.trim() || '(empty SSE reply)';
+        const streamErr = liveStreamError || extractSseStreamError(r.body);
         const timing = ttftMs !== null ? `TTFT ${ttftMs}ms · Total ${r.duration_ms}ms` : `${r.duration_ms}ms`;
-        if (metaEl) metaEl.textContent = `${proto} · ${model} · ${timing}`;
-        if (bodyEl) bodyEl.textContent = finalReply;
-        rawEl.textContent = `[${r.status} · ${timing} · SSE]\n` + r.body;
-        pgHistory.push({ role: 'assistant', content: finalReply });
+        if (streamErr) {
+          rollbackFailedTurn(`流式请求失败（${streamErr.message}），已从会话历史移除，不影响后续提问或重试`);
+          const errDisplay = liveReply.trim()
+            ? `${liveReply.trim()}\n\n[${streamErr.code}] ${streamErr.message}`
+            : `[${streamErr.code}] ${streamErr.message}`;
+          if (metaEl) metaEl.textContent = `${proto} · ${model} · error ${streamErr.code} · ${timing}`;
+          if (bodyEl) bodyEl.textContent = errDisplay;
+          rawEl.textContent = `[${r.status} · ${timing} · SSE ERROR]\n` + r.body;
+        } else {
+          const finalReply = liveReply.trim() || '(empty SSE reply)';
+          if (metaEl) metaEl.textContent = `${proto} · ${model} · ${timing}`;
+          if (bodyEl) bodyEl.textContent = finalReply;
+          rawEl.textContent = `[${r.status} · ${timing} · SSE]\n` + r.body;
+          pgHistory.push({ role: 'assistant', text: finalReply, attachments: [] });
+        }
       } else {
+        rollbackFailedTurn(`请求被拒绝（HTTP ${r.status}），已从会话历史移除，不影响后续提问`);
         if (metaEl) metaEl.textContent = `${proto} · error ${r.status}`;
         if (bodyEl) bodyEl.textContent = r.body;
         rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + r.body;
@@ -3560,7 +4140,12 @@ async function sendPlayground() {
     } else {
       const r = await gwFetch('POST', path, payload, sid);
       if (pgSessionEpoch !== reqEpoch) return;
-      const data = JSON.parse(r.body);
+      let data;
+      try {
+        data = JSON.parse(r.body);
+      } catch (_) {
+        data = { error: { message: r.body } };
+      }
       rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + JSON.stringify(data, null, 2);
       let reply = '';
       if (proto === 'openai') {
@@ -3573,10 +4158,15 @@ async function sendPlayground() {
       }
       if (!reply) reply = JSON.stringify(data?.error || data);
       appendMsg('assistant', reply, `${proto} · ${model} · ${r.duration_ms}ms`);
-      if (r.ok) pgHistory.push({ role: 'assistant', content: reply });
+      if (r.ok) {
+        pgHistory.push({ role: 'assistant', text: reply, attachments: [] });
+      } else {
+        rollbackFailedTurn(`请求被拒绝（HTTP ${r.status}），已从会话历史移除，不影响后续提问`);
+      }
     }
   } catch (e) {
     if (pgSessionEpoch !== reqEpoch) return;
+    rollbackFailedTurn('本次发送异常，已从会话历史移除，不影响后续提问');
     rawEl.textContent = '请求异常: ' + e;
     appendMsg('assistant', '请求异常: ' + e, 'error');
   } finally {
@@ -3818,6 +4408,7 @@ async function init() {
   });
 
   refreshClientConfigs();
+  bindPlaygroundMultimodalEvents();
   refreshAll();
   startStatusPolling();
 }

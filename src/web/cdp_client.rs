@@ -262,6 +262,16 @@ pub struct CdpBrowser {
 }
 
 impl CdpBrowser {
+    #[cfg(test)]
+    pub fn new_offline(cdp_port: u16) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(None)),
+            host_info: Arc::new(RwLock::new(CdpHostInfo::default())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            cdp_port,
+        }
+    }
+
     /// Connect to an already-running Chrome/Edge CDP port, or launch a dedicated browser profile if needed.
     /// When `desired_headless` is `Some(want)` and an existing browser on `cdp_port` runs in the opposite
     /// window mode (headed vs headless), gracefully closes it via CDP `Browser.close` and relaunches.
@@ -363,6 +373,16 @@ impl CdpBrowser {
             next_id: Arc::new(AtomicU64::new(1)),
             cdp_port,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(None)),
+            host_info: Arc::new(RwLock::new(CdpHostInfo::default())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            cdp_port: 0,
+        }
     }
 
     pub fn host_info(&self) -> CdpHostInfo {
@@ -789,6 +809,15 @@ pub struct CdpTab {
 }
 
 impl CdpTab {
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(target_id: &str) -> Self {
+        Self {
+            browser: CdpBrowser::dummy_for_test(),
+            target_id: target_id.to_string(),
+            session_id: "sess-cdp-test".to_string(),
+        }
+    }
+
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, BridgeError> {
         self.browser
             .send_command(Some(&self.session_id), method, params)
@@ -895,13 +924,40 @@ impl CdpTab {
         Ok(())
     }
 
-    /// Upload a local file path to a matching `<input type="file">` element via CDP.
+    /// Upload a single local file path to a matching `<input type="file">` element via CDP.
+    #[allow(dead_code)]
     pub async fn set_file_input(&self, selector: &str, file_path: &Path) -> Result<(), BridgeError> {
+        self.set_file_inputs(selector, &[file_path.to_path_buf()])
+            .await
+    }
+
+    /// Upload one or more local file paths to a matching `<input type="file">` element via CDP.
+    pub async fn set_file_inputs(
+        &self,
+        selector: &str,
+        file_paths: &[PathBuf],
+    ) -> Result<(), BridgeError> {
+        if file_paths.is_empty() {
+            return Ok(());
+        }
+        let mut files = Vec::with_capacity(file_paths.len());
+        for p in file_paths {
+            if !p.is_file() {
+                return Err(BridgeError::CaptureFailed(format!(
+                    "Attachment file not found on disk: {}",
+                    p.display()
+                )));
+            }
+            files.push(p.to_string_lossy().to_string());
+        }
+
         let doc = self.call("DOM.getDocument", json!({ "depth": 1 })).await?;
         let root_node_id = doc
             .pointer("/root/nodeId")
             .and_then(|v| v.as_i64())
-            .ok_or_else(|| BridgeError::CaptureFailed("DOM.getDocument missing root nodeId".into()))?;
+            .ok_or_else(|| {
+                BridgeError::CaptureFailed("DOM.getDocument missing root nodeId".into())
+            })?;
 
         let query = self
             .call(
@@ -925,7 +981,7 @@ impl CdpTab {
             "DOM.setFileInputFiles",
             json!({
                 "nodeId": node_id,
-                "files": [file_path.to_string_lossy().to_string()]
+                "files": files
             }),
         )
         .await?;

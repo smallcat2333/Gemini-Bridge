@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod cdp_client;
 pub mod gateway;
 pub mod magpie_usage;
+pub mod multimodal;
 pub mod permissions;
 pub mod pi_config;
 pub mod pool;

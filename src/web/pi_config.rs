@@ -9,36 +9,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let ok = unsafe {
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `src_w` and `dst_w` are valid null-terminated UTF-16 strings that outlive the call.
+    unsafe {
         MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
-    };
-    if ok == 0 {
-        return Err(format!(
-            "原子替换 {} 失败: {}",
-            dst.display(),
-            std::io::Error::last_os_error()
-        ));
+        .map_err(|e| format!("原子替换 {} 失败（原文件未受损）: {e}", dst.display()))
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
 fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::rename(src, dst).map_err(|e| format!("原子替换 {} 失败: {e}", dst.display()))
+    fs::rename(src, dst).map_err(|e| format!("原子替换 {} 失败（原文件未受损）: {e}", dst.display()))
 }
 
 /// Write bytes to a unique sibling temporary file, fsync, and atomically replace `path`.
@@ -126,6 +125,7 @@ pub struct PiIntegrationStatus {
     pub model_count: usize,
     pub reasoning_enabled: bool,
     pub session_affinity_enabled: bool,
+    pub multimodal_image_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,7 +214,7 @@ pub fn build_pi_provider_entry(host: &str, port: u16, api_key: Option<&str>) -> 
                 "medium": "medium",
                 "high": "high"
             },
-            "input": ["text"],
+            "input": ["text", "image"],
             "cost": {
                 "input": 0,
                 "output": 0,
@@ -259,6 +259,7 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
             model_count: 0,
             reasoning_enabled: false,
             session_affinity_enabled: false,
+            multimodal_image_enabled: false,
         };
     }
 
@@ -282,6 +283,7 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
             model_count: 0,
             reasoning_enabled: false,
             session_affinity_enabled: false,
+            multimodal_image_enabled: false,
         };
     };
 
@@ -308,6 +310,16 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
         .and_then(|c| c.get("sendSessionAffinityHeaders"))
         .and_then(Value::as_bool)
         == Some(true);
+    let multimodal_image_enabled = !models_arr.is_empty()
+        && models_arr.iter().all(|m| {
+            m.get("input")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter().any(|v| v.as_str() == Some("text"))
+                        && arr.iter().any(|v| v.as_str() == Some("image"))
+                })
+                .unwrap_or(false)
+        });
 
     PiIntegrationStatus {
         agent_dir,
@@ -320,6 +332,7 @@ pub fn inspect_pi_provider_at(models_path: &Path) -> PiIntegrationStatus {
         model_count,
         reasoning_enabled,
         session_affinity_enabled,
+        multimodal_image_enabled,
     }
 }
 
@@ -557,6 +570,7 @@ mod tests {
         assert!(after.installed);
         assert!(after.reasoning_enabled);
         assert!(after.session_affinity_enabled);
+        assert!(after.multimodal_image_enabled);
         assert_eq!(after.model_ids.len(), 5);
         assert_eq!(after.model_count, 5);
         assert!(after.model_ids.contains(&"gemini-4-neon".to_string()));
@@ -564,6 +578,13 @@ mod tests {
 
         let merged: Value =
             serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        let gb_models = merged["providers"]["gemini-bridge"]["models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(gb_models.len(), 5);
+        for m in gb_models {
+            assert_eq!(m["input"], json!(["text", "image"]));
+        }
         assert_eq!(
             merged["providers"]["ollama"]["models"][0]["id"],
             "qwen2.5-coder:7b"
@@ -576,6 +597,28 @@ mod tests {
             merged["providers"]["gemini-bridge"]["compat"]["sendSessionAffinityHeaders"],
             true
         );
+
+        // Verify atomic write leaves no leftover `.tmp.*` files in the directory.
+        let leftover_tmp: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "found leftover tmp files: {leftover_tmp:?}");
+
+        // Verify re-install on existing file atomically updates without corrupting other keys.
+        let updated = install_pi_provider_at(&models_path, "127.0.0.1", 19999, Some("k-new")).unwrap();
+        assert_eq!(updated.base_url.as_deref(), Some("http://127.0.0.1:19999/v1"));
+        let merged2: Value =
+            serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(merged2["providers"]["ollama"]["models"][0]["id"], "qwen2.5-coder:7b");
+
+        // Verify invalid existing JSON fails cleanly without truncating or corrupting the file.
+        let broken_path = dir.join("broken.json");
+        let original_broken = "{ not valid json";
+        fs::write(&broken_path, original_broken).unwrap();
+        assert!(install_pi_provider_at(&broken_path, "127.0.0.1", 14328, None).is_err());
+        assert_eq!(fs::read_to_string(&broken_path).unwrap(), original_broken);
 
         let _ = fs::remove_dir_all(&dir);
     }
