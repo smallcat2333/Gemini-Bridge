@@ -422,6 +422,10 @@ fn handle_mock_eval(expr: &str, state: &Arc<Mutex<MockCdpState>>) -> Value {
             // Probe script checking whether Stop button is still visible: false once clicked.
             json!(!g.stop_active_clicked)
         }
+    } else if expr.contains("previewSel") && expr.contains("loadingSel") {
+        let g = state.lock().unwrap();
+        let count = g.uploaded_files.len().max(1);
+        json!({ "ready": true, "count": count, "loading": 0 })
     } else if expr.contains("window.location.href") {
         json!("https://gemini.google.com/app/mock-conv-1")
     } else if expr.contains("__gbLastSentThinkingEnum") {
@@ -4561,5 +4565,468 @@ async fn tt150_ac4_anthropic_sse_thinking_with_tolerant_specific_tool_and_openai
         msg.get("tool_calls").is_none() || msg["tool_calls"].is_null(),
         "tool_choice=none must suppress tool_calls: {}",
         oai_resp.body
+    );
+}
+
+const TT154_TINY_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const TT154_TINY_PDF_B64: &str =
+    "JVBERi0xLjQKMSAwIG9iago8PD4+CmVuZG9iagp0cmFpbGVyCjw8Pj4KJSVFT0YK";
+
+#[tokio::test]
+async fn tt154_ac1_multimodal_history_with_tool_calls_and_array_assistant_content() {
+    let isolated_tmp = std::env::temp_dir().join(format!(
+        "gb_tt154_ac1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&isolated_tmp).expect("create isolated tmp dir");
+
+    let state = Arc::new(Mutex::new(MockCdpState {
+        current_page_url: "https://gemini.google.com/u/0/app".to_string(),
+        ..MockCdpState::default()
+    }));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server =
+        spawn_bridge_multi_account_with_tmp(cdp_port, "0", 1, 1, &isolated_tmp).await;
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "MULTIMODAL_TOOL_HISTORY_OK".into(),
+        thought: String::new(),
+    });
+
+    let png_data_url = format!("data:image/png;base64,{}", TT154_TINY_PNG_B64);
+    let body = json!({
+        "model": "gemini-4-neon",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect this screenshot"},
+                    {"type": "image_url", "image_url": {"url": png_data_url}}
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Running OCR tool now."}],
+                "tool_calls": [{
+                    "id": "call_tt154_ocr_01",
+                    "type": "function",
+                    "function": {
+                        "name": "extract_text",
+                        "arguments": "{\"lang\":\"zh-CN\",\"region\":[0,0,100,100]}"
+                    }
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_tt154_ocr_01",
+                "content": "{\"text\":\"ERROR_CODE_42\"}"
+            },
+            {
+                "role": "user",
+                "content": "What error code was extracted?"
+            }
+        ]
+    })
+    .to_string();
+
+    let resp = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200, "Multimodal + tool_calls failed: {}", resp.body);
+    assert!(resp.body.contains("MULTIMODAL_TOOL_HISTORY_OK"));
+
+    let g = state.lock().unwrap();
+    let prompt = g.captured_prompts.last().expect("expected captured prompt");
+    assert!(
+        prompt.contains("Running OCR tool now.")
+            && prompt.contains("extract_text")
+            && prompt.contains("call_tt154_ocr_01")
+            && prompt.contains("zh-CN")
+            && prompt.contains("ERROR_CODE_42"),
+        "Multimodal multi-turn prompt dropped assistant array content or tool_calls history: {}",
+        prompt
+    );
+    assert!(
+        !g.uploaded_files.is_empty(),
+        "Expected PNG attachment to be uploaded alongside tool_calls history"
+    );
+    for uploaded in &g.uploaded_files {
+        assert!(
+            !std::path::Path::new(uploaded).exists(),
+            "Uploaded attachment temp file leaked after turn: {}",
+            uploaded
+        );
+    }
+}
+
+#[tokio::test]
+async fn tt154_ac2_multimodal_sse_disconnect_stops_and_cleans_attachments_within_2s() {
+    let isolated_tmp = std::env::temp_dir().join(format!(
+        "gb_tt154_ac2_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&isolated_tmp).expect("create isolated tmp dir");
+
+    let state = Arc::new(Mutex::new(MockCdpState {
+        current_page_url: "https://gemini.google.com/u/0/app".to_string(),
+        ..MockCdpState::default()
+    }));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server =
+        spawn_bridge_multi_account_with_tmp(cdp_port, "0", 1, 1, &isolated_tmp).await;
+
+    let err_before = get_stats(server.port).await["total_errors"].as_u64().unwrap_or(0);
+    {
+        let mut g = state.lock().unwrap();
+        g.uploaded_files.clear();
+        g.slow_file_preview_delay_ms = 0;
+        g.set_mode(MockTurnMode::SlowStream {
+            partial_text: "Analyzing attached image...".into(),
+            thought: String::new(),
+        });
+    }
+
+    let png_data_url = format!("data:image/png;base64,{}", TT154_TINY_PNG_B64);
+    let body = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this image slowly"},
+                {"type": "image_url", "image_url": {"url": png_data_url}}
+            ]
+        }]
+    })
+    .to_string();
+
+    let prev_stops = state.lock().unwrap().stop_clicked_count;
+    let mut stream = open_sse_stream(server.port, "/v1/chat/completions", &body)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let _ = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut buf)).await;
+
+    let uploaded_files = state.lock().unwrap().uploaded_files.clone();
+    assert!(
+        !uploaded_files.is_empty(),
+        "Expected multimodal PNG to be uploaded before streaming"
+    );
+
+    let t0 = Instant::now();
+    drop(stream);
+    let mut released_ms = None;
+    let mut last_st = json!({});
+    while t0.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        last_st = st.clone();
+        let stopped = state.lock().unwrap().stop_clicked_count > prev_stops;
+        if st["active_slots"].as_u64() == Some(0) && st["queued"].as_u64() == Some(0) && stopped {
+            released_ms = Some(t0.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let released_ms = released_ms.unwrap_or_else(|| {
+        panic!(
+            "Multimodal SSE disconnect must stop and release slots <= 2s; st={}",
+            last_st
+        )
+    });
+    assert!(
+        released_ms <= 2000,
+        "Multimodal SSE disconnect took {}ms (> 2000ms)",
+        released_ms
+    );
+
+    for p in &uploaded_files {
+        assert!(
+            !std::path::Path::new(p).exists(),
+            "Multimodal attachment temp file leaked after SSE disconnect: {}",
+            p
+        );
+    }
+
+    let st_after = get_stats(server.port).await;
+    assert_eq!(st_after["total_errors"].as_u64().unwrap_or(0), err_before);
+    assert_eq!(st_after["cooldown_remaining_ms"].as_u64().unwrap_or(0), 0);
+
+    // Follow-up normal request succeeds immediately
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "AFTER_MULTIMODAL_CANCEL_OK".into(),
+        thought: String::new(),
+    });
+    let follow = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "messages": [{"role": "user", "content": "ping"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(follow.status, 200, "Follow-up failed: {}", follow.body);
+    assert!(follow.body.contains("AFTER_MULTIMODAL_CANCEL_OK"));
+}
+
+#[tokio::test]
+async fn tt154_ac3_count_tokens_multimodal_payload_and_validation_error_cors() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(Some("tt154-secret"), cdp_port, 1).await;
+
+    // 1. Anthropic count_tokens with image + document base64 blocks works on both routes with CORS
+    let mm_count_body = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "Review the attached image and PDF.",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize both files"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": TT154_TINY_PNG_B64
+                    }
+                },
+                {
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": TT154_TINY_PDF_B64
+                    }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let mut counts = Vec::new();
+    for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
+        let resp = raw_http(
+            server.port,
+            "POST",
+            path,
+            &[
+                ("Content-Type", "application/json"),
+                ("x-api-key", "tt154-secret"),
+                ("Origin", "https://browser-sdk.example.com"),
+            ],
+            Some(&mm_count_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.status, 200,
+            "Multimodal count_tokens {} expected 200, got {}: {}",
+            path, resp.status, resp.body
+        );
+        assert_cors_headers(&resp, &format!("POST {} multimodal", path));
+        let v: Value = serde_json::from_str(&resp.body).unwrap();
+        let tokens = v["input_tokens"].as_u64().unwrap_or(0);
+        assert!(tokens > 0, "Expected positive input_tokens on {}: {}", path, resp.body);
+        counts.push(tokens);
+    }
+    assert_eq!(counts[0], counts[1], "Both count_tokens routes must agree");
+
+    // 2. Multimodal validation error (400 remote URL rejected) on OpenAI & Anthropic must carry CORS headers
+    let bad_oai = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer tt154-secret"),
+            ("Origin", "https://browser-sdk.example.com"),
+        ],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "https://example.com/blocked.png"}}
+                    ]
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_oai.status, 400, "Remote image URL must be rejected 400: {}", bad_oai.body);
+    assert_cors_headers(&bad_oai, "POST /v1/chat/completions multimodal 400");
+
+    let bad_anth = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[
+            ("Content-Type", "application/json"),
+            ("x-api-key", "tt154-secret"),
+            ("Origin", "https://browser-sdk.example.com"),
+        ],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 128,
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "!!!not_valid_base64!!!"
+                        }
+                    }]
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_anth.status, 400, "Invalid base64 must be rejected 400: {}", bad_anth.body);
+    assert_cors_headers(&bad_anth, "POST /v1/messages multimodal 400");
+}
+
+#[tokio::test]
+async fn tt154_ac4_multimodal_with_required_single_nested_function_and_include_reasoning_sse() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    // Bare JSON (no fence) with OpenAI nested `function` shape, trailing commas, raw newline, and 2 calls
+    let bare_nested = "{\n  \"tool_calls\": [\n    {\"type\": \"function\", \"function\": {\"name\": \"crop_image\", \"arguments\": {\"box\": [1, 2, 3, 4], \"label\": \"lineA\nlineB\",}}},\n    {\"type\": \"function\", \"function\": {\"name\": \"save_report\", \"arguments\": {\"title\": \"second\",}}},\n  ],\n}";
+    let png_data_url = format!("data:image/png;base64,{}", TT154_TINY_PNG_B64);
+
+    let make_req = |include_reasoning: bool| {
+        let mut obj = json!({
+            "model": "gemini-4-neon",
+            "stream": true,
+            "tool_choice": "required",
+            "parallel_tool_calls": false,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "crop_image",
+                        "parameters": {"type": "object", "properties": {"box": {"type": "array"}}}
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "save_report",
+                        "parameters": {"type": "object", "properties": {"title": {"type": "string"}}}
+                    }
+                }
+            ],
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Crop this image"},
+                    {"type": "image_url", "image_url": {"url": png_data_url}}
+                ]
+            }]
+        });
+        if include_reasoning {
+            obj["include_reasoning"] = json!(true);
+        }
+        obj.to_string()
+    };
+
+    // 1. With include_reasoning=true -> reasoning_content appears, bare nested function parsed, single call enforced
+    state.lock().unwrap().set_mode(MockTurnMode::TwoStepStream {
+        step1_text: String::new(),
+        step1_thought: "Locating bounding box in uploaded PNG.".into(),
+        step2_text: bare_nested.into(),
+        step2_thought: "Locating bounding box in uploaded PNG. Ready to crop.".into(),
+    });
+    let resp_on = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&make_req(true)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_on.status, 200, "OpenAI SSE with include_reasoning failed: {}", resp_on.body);
+    assert!(
+        resp_on.body.contains("reasoning_content")
+            && resp_on.body.contains("Locating bounding box in uploaded PNG."),
+        "Expected reasoning_content delta when include_reasoning=true: {}",
+        resp_on.body
+    );
+    assert!(
+        resp_on.body.contains("\"name\":\"crop_image\""),
+        "Expected crop_image parsed from bare nested function JSON: {}",
+        resp_on.body
+    );
+    assert!(
+        !resp_on.body.contains("\"name\":\"save_report\""),
+        "parallel_tool_calls=false must truncate second tool call save_report: {}",
+        resp_on.body
+    );
+    assert!(
+        resp_on.body.contains("\"finish_reason\":\"tool_calls\""),
+        "Expected finish_reason=tool_calls: {}",
+        resp_on.body
+    );
+
+    // 2. Default (omit include_reasoning/include_thoughts) -> reasoning_content must NOT leak
+    state.lock().unwrap().set_mode(MockTurnMode::TwoStepStream {
+        step1_text: String::new(),
+        step1_thought: "SECRET_INTERNAL_THOUGHT_MUST_NOT_LEAK".into(),
+        step2_text: bare_nested.into(),
+        step2_thought: "SECRET_INTERNAL_THOUGHT_MUST_NOT_LEAK".into(),
+    });
+    let resp_off = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&make_req(false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_off.status, 200, "OpenAI SSE default failed: {}", resp_off.body);
+    assert!(
+        !resp_off.body.contains("reasoning_content")
+            && !resp_off.body.contains("SECRET_INTERNAL_THOUGHT_MUST_NOT_LEAK"),
+        "Default request must NOT leak thoughts/reasoning_content: {}",
+        resp_off.body
+    );
+    assert!(
+        resp_off.body.contains("\"name\":\"crop_image\"")
+            && !resp_off.body.contains("\"name\":\"save_report\""),
+        "Default request must still parse single crop_image call: {}",
+        resp_off.body
     );
 }
