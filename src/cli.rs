@@ -124,6 +124,14 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 1800)]
     pub quota_cooldown_secs: u64,
 
+    /// Optional multi-account scheduling strategy override: relay, model_routing, or load_balance
+    #[arg(long)]
+    pub scheduling_strategy: Option<String>,
+
+    /// Optional low-frequency background quota patrol interval in seconds (60..=86400; enables patrol when set)
+    #[arg(long)]
+    pub quota_patrol_interval: Option<u64>,
+
     /// Disable writing usage records to Magpie HUD / Flow Coding usage.jsonl
     #[arg(long)]
     pub no_magpie_usage: bool,

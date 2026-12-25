@@ -2,7 +2,8 @@ use crate::error::BridgeError;
 use crate::protocol::now_unix_ts;
 use crate::web::accounts::{
     detect_quota_exhaustion, AccountConfig, AccountManager, AccountQuotaReport, AccountSnapshot,
-    AccountStatus, AccountTarget, ModelQuotaEntry,
+    AccountStatus, AccountTarget, ModelQuotaEntry, QuotaPatrolConfig, QuotaPatrolStatus,
+    SchedulingStrategy,
 };
 use crate::web::cdp_client::{CdpBrowser, CdpTab};
 use crate::web::magpie_usage::estimate_tokens;
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -79,6 +80,12 @@ pub struct WebPoolConfig {
     pub initial_authusers: Vec<u32>,
     /// Automatically relay A -> B -> C when an account hits quota limit or needs login.
     pub auto_relay: bool,
+    /// Optional explicit CLI override for `auto_relay` (None preserves persisted accounts.json value).
+    pub auto_relay_override: Option<bool>,
+    /// Optional explicit CLI override for multi-account scheduling strategy.
+    pub scheduling_strategy_override: Option<SchedulingStrategy>,
+    /// Optional explicit CLI override for active quota patrol config.
+    pub quota_patrol_override: Option<QuotaPatrolConfig>,
     /// Default cooldown seconds when Gemini Web doesn't state an exact reset time.
     pub default_quota_cooldown_secs: u64,
     /// Prefer Gemini Web Temporary Chat (临时对话) for new chats so history isn't cluttered.
@@ -105,6 +112,9 @@ impl Default for WebPoolConfig {
             accounts_path: None,
             initial_authusers: Vec::new(),
             auto_relay: true,
+            auto_relay_override: None,
+            scheduling_strategy_override: None,
+            quota_patrol_override: None,
             default_quota_cooldown_secs: 1800,
             temporary_chat: true,
         }
@@ -272,8 +282,13 @@ pub struct PoolStats {
     pub active_account_display: String,
     pub account_count: usize,
     pub ready_accounts: usize,
+    pub exhausted_accounts: usize,
     pub auto_relay: bool,
     pub relay_count: u64,
+    pub scheduling_strategy: String,
+    pub patrol_enabled: bool,
+    pub patrol_interval_secs: u64,
+    pub quota_alert_count: usize,
     pub temporary_chat: bool,
     pub stall_timeout_secs: u64,
     pub stall_recoveries: u64,
@@ -457,6 +472,41 @@ enum TabHealth {
     Dead,
 }
 
+#[derive(Debug, Default, Clone)]
+struct QuotaPatrolRuntime {
+    runs_total: u64,
+    last_run_ts: Option<u64>,
+    next_run_ts: Option<u64>,
+    last_outcome: Option<String>,
+    last_checked_accounts: usize,
+    last_reused_tabs: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuotaPatrolRunSummary {
+    pub outcome: String,
+    pub checked_accounts: usize,
+    pub reused_tabs: usize,
+    pub skipped_accounts: usize,
+    pub reports: Vec<AccountQuotaReport>,
+}
+
+enum ProbeQuotaOutcome {
+    Probed {
+        report: AccountQuotaReport,
+        reused_tab: bool,
+    },
+    SkippedNoIdleTab,
+}
+
+struct AtomicFlagResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// 4-layer concurrency controller, multi-account relay scheduler & fixed-cap reusable CDP tab pool:
 /// 1. Global concurrency semaphore (`max_concurrency <= 3`)
 /// 2. Per-session strict serialization lock (`sessions`)
@@ -488,16 +538,22 @@ pub struct WebPool {
     verified_task_turns: AtomicU64,
     fallback_chat_turns: AtomicU64,
     stall_recoveries: AtomicU64,
+    quota_patrol_notify: Arc<Notify>,
+    quota_patrol_running: AtomicBool,
+    quota_patrol_state: std::sync::Mutex<QuotaPatrolRuntime>,
 }
 
 impl WebPool {
     #[cfg(test)]
     pub fn new_offline_for_test(config: WebPoolConfig) -> Arc<Self> {
-        let accounts = Arc::new(AccountManager::load_or_init(
+        let accounts = Arc::new(AccountManager::load_or_init_with_overrides(
             config.accounts_path.clone(),
             &config.initial_authusers,
             config.app_url.as_deref(),
             config.auto_relay,
+            config.auto_relay_override,
+            config.scheduling_strategy_override,
+            config.quota_patrol_override.clone(),
             config.default_quota_cooldown_secs,
         ));
         let app_url = accounts.active_target().app_url.clone();
@@ -532,17 +588,23 @@ impl WebPool {
             verified_task_turns: AtomicU64::new(0),
             fallback_chat_turns: AtomicU64::new(0),
             stall_recoveries: AtomicU64::new(0),
+            quota_patrol_notify: Arc::new(Notify::new()),
+            quota_patrol_running: AtomicBool::new(false),
+            quota_patrol_state: std::sync::Mutex::new(QuotaPatrolRuntime::default()),
         });
         let _ = pool.self_weak.set(Arc::downgrade(&pool));
         pool
     }
 
     pub async fn start(config: WebPoolConfig) -> Result<Arc<Self>, BridgeError> {
-        let accounts = Arc::new(AccountManager::load_or_init(
+        let accounts = Arc::new(AccountManager::load_or_init_with_overrides(
             config.accounts_path.clone(),
             &config.initial_authusers,
             config.app_url.as_deref(),
             config.auto_relay,
+            config.auto_relay_override,
+            config.scheduling_strategy_override,
+            config.quota_patrol_override.clone(),
             config.default_quota_cooldown_secs,
         ));
         let active_target = accounts.active_target();
@@ -633,10 +695,14 @@ impl WebPool {
             verified_task_turns: AtomicU64::new(0),
             fallback_chat_turns: AtomicU64::new(0),
             stall_recoveries: AtomicU64::new(0),
+            quota_patrol_notify: Arc::new(Notify::new()),
+            quota_patrol_running: AtomicBool::new(false),
+            quota_patrol_state: std::sync::Mutex::new(QuotaPatrolRuntime::default()),
         });
 
         let _ = pool.self_weak.set(Arc::downgrade(&pool));
         pool.spawn_patrol_loop();
+        pool.spawn_quota_patrol_loop();
 
         Ok(pool)
     }
@@ -676,6 +742,9 @@ impl WebPool {
             verified_task_turns: AtomicU64::new(0),
             fallback_chat_turns: AtomicU64::new(0),
             stall_recoveries: AtomicU64::new(0),
+            quota_patrol_notify: Arc::new(Notify::new()),
+            quota_patrol_running: AtomicBool::new(false),
+            quota_patrol_state: std::sync::Mutex::new(QuotaPatrolRuntime::default()),
         })
     }
 
@@ -748,6 +817,215 @@ impl WebPool {
         let snap = self.accounts.switch_active(account_id)?;
         self.drain_standby_tabs().await;
         Ok(snap)
+    }
+
+    /// Low-frequency background quota patrol scheduler.
+    /// Reuses idle warm tabs to avoid flashing windows and reacts immediately to runtime config updates.
+    fn spawn_quota_patrol_loop(&self) {
+        let Some(weak) = self.self_weak.get() else {
+            return;
+        };
+        let weak = weak.clone();
+        let notify = Arc::clone(&self.quota_patrol_notify);
+        tokio::spawn(async move {
+            loop {
+                let Some(pool) = weak.upgrade() else {
+                    break;
+                };
+                let cfg = pool.accounts.patrol_config();
+                if !cfg.enabled {
+                    if let Ok(mut rt) = pool.quota_patrol_state.lock() {
+                        rt.next_run_ts = None;
+                    }
+                    drop(pool);
+                    notify.notified().await;
+                    continue;
+                }
+                let wait_secs = cfg.interval_secs.max(60);
+                let next_ts = now_unix_ts().saturating_add(wait_secs);
+                if let Ok(mut rt) = pool.quota_patrol_state.lock() {
+                    rt.next_run_ts = Some(next_ts);
+                }
+                drop(pool);
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {
+                        let Some(pool) = weak.upgrade() else {
+                            break;
+                        };
+                        if pool.accounts.patrol_config().enabled {
+                            let summary = pool.run_quota_patrol_once(false).await;
+                            debug!(
+                                "[QuotaPatrol] tick finished: outcome={}, checked={}, reused_tabs={}, skipped={}",
+                                summary.outcome,
+                                summary.checked_accounts,
+                                summary.reused_tabs,
+                                summary.skipped_accounts
+                            );
+                        }
+                    }
+                    _ = notify.notified() => {
+                        continue;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn quota_patrol_status(&self) -> QuotaPatrolStatus {
+        let cfg = self.accounts.patrol_config();
+        let (active_alert_count, unacknowledged_alert_count) = self.accounts.alert_counts();
+        let rt = self
+            .quota_patrol_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        QuotaPatrolStatus {
+            enabled: cfg.enabled,
+            interval_secs: cfg.interval_secs,
+            only_when_idle: cfg.only_when_idle,
+            running: self.quota_patrol_running.load(Ordering::Acquire),
+            runs_total: rt.runs_total,
+            last_run_ts: rt.last_run_ts,
+            next_run_ts: if cfg.enabled { rt.next_run_ts } else { None },
+            last_outcome: rt.last_outcome,
+            last_checked_accounts: rt.last_checked_accounts,
+            last_reused_tabs: rt.last_reused_tabs,
+            active_alert_count,
+            unacknowledged_alert_count,
+        }
+    }
+
+    pub fn update_quota_patrol_config(
+        &self,
+        enabled: Option<bool>,
+        interval_secs: Option<u64>,
+        only_when_idle: Option<bool>,
+    ) -> Result<QuotaPatrolStatus, BridgeError> {
+        let cfg = self
+            .accounts
+            .set_patrol_config(enabled, interval_secs, only_when_idle)?;
+        {
+            if let Ok(mut rt) = self.quota_patrol_state.lock() {
+                rt.next_run_ts = if cfg.enabled {
+                    Some(now_unix_ts().saturating_add(cfg.interval_secs))
+                } else {
+                    None
+                };
+            }
+        }
+        self.quota_patrol_notify.notify_one();
+        Ok(self.quota_patrol_status())
+    }
+
+    /// Execute one low-frequency silent quota patrol round across enabled accounts.
+    /// Reuses idle warm tabs to avoid flashing windows; skips when busy if `only_when_idle && !force`.
+    pub async fn run_quota_patrol_once(&self, force: bool) -> QuotaPatrolRunSummary {
+        if self
+            .quota_patrol_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return QuotaPatrolRunSummary {
+                outcome: "already_running".to_string(),
+                checked_accounts: 0,
+                reused_tabs: 0,
+                skipped_accounts: 0,
+                reports: Vec::new(),
+            };
+        }
+        let _run_guard = AtomicFlagResetGuard(&self.quota_patrol_running);
+
+        let cfg = self.accounts.patrol_config();
+        let is_busy = || {
+            self.active_slots.load(Ordering::Relaxed) > 0
+                || self.queued_requests.load(Ordering::Relaxed) > 0
+        };
+
+        if !force && cfg.only_when_idle && is_busy() {
+            let now_ts = now_unix_ts();
+            if let Ok(mut rt) = self.quota_patrol_state.lock() {
+                rt.last_run_ts = Some(now_ts);
+                rt.last_outcome = Some("skipped_busy".to_string());
+                rt.last_checked_accounts = 0;
+                rt.last_reused_tabs = 0;
+            }
+            return QuotaPatrolRunSummary {
+                outcome: "skipped_busy".to_string(),
+                checked_accounts: 0,
+                reused_tabs: 0,
+                skipped_accounts: 0,
+                reports: Vec::new(),
+            };
+        }
+
+        let target_ids: Vec<String> = self
+            .accounts
+            .list_snapshots()
+            .into_iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.id)
+            .collect();
+
+        let mut reports = Vec::new();
+        let mut checked_accounts = 0usize;
+        let mut reused_tabs = 0usize;
+        let mut skipped_accounts = 0usize;
+        let mut errors = 0usize;
+
+        for id in target_ids {
+            if !force && cfg.only_when_idle && is_busy() {
+                skipped_accounts += 1;
+                break;
+            }
+            match self.probe_account_quota_inner(&id, true).await {
+                Ok(ProbeQuotaOutcome::Probed { report, reused_tab }) => {
+                    checked_accounts += 1;
+                    if reused_tab {
+                        reused_tabs += 1;
+                    }
+                    reports.push(report);
+                }
+                Ok(ProbeQuotaOutcome::SkippedNoIdleTab) => {
+                    skipped_accounts += 1;
+                }
+                Err(e) => {
+                    errors += 1;
+                    warn!("[QuotaPatrol] probe failed for '{id}': {e}");
+                    self.accounts.record_patrol_error_alert(&id, &e.to_string());
+                }
+            }
+        }
+
+        let outcome = if checked_accounts == 0 && errors == 0 && skipped_accounts > 0 {
+            "skipped_no_idle_tab".to_string()
+        } else if errors > 0 && checked_accounts > 0 {
+            "partial_error".to_string()
+        } else if errors > 0 {
+            "error".to_string()
+        } else {
+            "ok".to_string()
+        };
+
+        let now_ts = now_unix_ts();
+        if let Ok(mut rt) = self.quota_patrol_state.lock() {
+            rt.runs_total = rt.runs_total.saturating_add(1);
+            rt.last_run_ts = Some(now_ts);
+            rt.last_outcome = Some(outcome.clone());
+            rt.last_checked_accounts = checked_accounts;
+            rt.last_reused_tabs = reused_tabs;
+            if cfg.enabled {
+                rt.next_run_ts = Some(now_ts.saturating_add(cfg.interval_secs));
+            }
+        }
+
+        QuotaPatrolRunSummary {
+            outcome,
+            checked_accounts,
+            reused_tabs,
+            skipped_accounts,
+            reports,
+        }
     }
 
     /// Periodic background patrol: inspects browser targets and idle tab slots for `/sorry/`
@@ -1449,6 +1727,15 @@ impl WebPool {
             .iter()
             .filter(|s| s.enabled && s.status == AccountStatus::Ready)
             .count();
+        let exhausted_accounts = snapshots
+            .iter()
+            .filter(|s| {
+                s.enabled
+                    && matches!(s.status, AccountStatus::Cooldown | AccountStatus::Exhausted)
+            })
+            .count();
+        let patrol_cfg = self.accounts.patrol_config();
+        let (_, unack_alerts) = self.accounts.alert_counts();
 
         let pending_permissions = self.permissions.pending_count().await;
 
@@ -1482,8 +1769,13 @@ impl WebPool {
             active_account_display: active.display_name,
             account_count: snapshots.len(),
             ready_accounts,
+            exhausted_accounts,
             auto_relay: self.accounts.auto_relay_enabled(),
             relay_count: self.accounts.relay_count(),
+            scheduling_strategy: self.accounts.strategy().as_str().to_string(),
+            patrol_enabled: patrol_cfg.enabled,
+            patrol_interval_secs: patrol_cfg.interval_secs,
+            quota_alert_count: unack_alerts,
             temporary_chat: self.temporary_chat_enabled(),
             stall_timeout_secs: self.config.stall_timeout_secs,
             stall_recoveries: self.stall_recoveries.load(Ordering::Relaxed),
@@ -1699,6 +1991,7 @@ impl WebPool {
             tries += 1;
             tried_accounts.push(account.id.clone());
 
+            let _in_flight_guard = self.accounts.begin_in_flight(&account.id);
             let mut emitted_any = false;
             let attempt_res = self
                 .run_single_attempt(
@@ -1714,6 +2007,7 @@ impl WebPool {
                     &mut emitted_any,
                 )
                 .await;
+            drop(_in_flight_guard);
 
             match attempt_res {
                 Ok(mut resp) => {
@@ -2368,6 +2662,19 @@ impl WebPool {
         &self,
         account_id: &str,
     ) -> Result<AccountQuotaReport, BridgeError> {
+        match self.probe_account_quota_inner(account_id, false).await? {
+            ProbeQuotaOutcome::Probed { report, .. } => Ok(report),
+            ProbeQuotaOutcome::SkippedNoIdleTab => Err(BridgeError::Other(anyhow::anyhow!(
+                "当前无可用空闲热标签页，已跳过静默巡检"
+            ))),
+        }
+    }
+
+    async fn probe_account_quota_inner(
+        &self,
+        account_id: &str,
+        silent_idle_only: bool,
+    ) -> Result<ProbeQuotaOutcome, BridgeError> {
         let target = self
             .accounts
             .get_target(account_id)
@@ -2441,15 +2748,27 @@ impl WebPool {
             }
         }
 
-        // 3. On single-window Gemini.exe desktop (where createTarget pops a visible OS window)
-        //    or when the pool is already at max_tabs, borrow an idle slot in-place.
+        // 3. During background silent patrol, on single-window Gemini.exe desktop, or when the pool
+        //    is already at max_tabs, borrow an idle warm slot in-place (prefer unpinned slots first).
         let is_gemini_desktop = self.browser.host_info().kind.is_gemini_desktop();
         if lease.is_none() {
             let borrowed = {
                 let mut slots = self.tab_slots.lock().await;
-                let should_borrow = is_gemini_desktop || slots.len() >= self.max_tabs;
+                let should_borrow =
+                    silent_idle_only || is_gemini_desktop || slots.len() >= self.max_tabs;
                 if should_borrow {
-                    if let Some(s) = slots.iter_mut().find(|s| !s.in_use) {
+                    let chosen_idx = slots
+                        .iter()
+                        .position(|s| !s.in_use && s.current_session.is_none())
+                        .or_else(|| {
+                            if silent_idle_only {
+                                None
+                            } else {
+                                slots.iter().position(|s| !s.in_use)
+                            }
+                        });
+                    if let Some(idx) = chosen_idx {
+                        let s = &mut slots[idx];
                         s.in_use = true;
                         s.last_used = Instant::now();
                         let keep_for_target = s.current_session.is_none();
@@ -2481,14 +2800,19 @@ impl WebPool {
             }
         }
 
-        // 4. Fallback: open a background tab and park it into tab_slots afterwards instead of flashing.
+        // 4. For background silent patrol in headed mode, never pop a new window/tab if no idle tab exists.
         let lease = match lease {
             Some(l) => l,
             None => {
+                if silent_idle_only && !self.browser.is_headless() {
+                    return Ok(ProbeQuotaOutcome::SkippedNoIdleTab);
+                }
                 let tab = self.browser.create_tab(&target.app_url).await?;
                 ProbeLease::FreshBackgroundTab { tab }
             }
         };
+
+        let reused_tab = !matches!(lease, ProbeLease::FreshBackgroundTab { .. });
 
         let tab = match &lease {
             ProbeLease::SameAccountSlot { tab, .. }
@@ -2642,34 +2966,20 @@ impl WebPool {
 
                 let mut reset_hint: Option<String> = None;
                 for b in &banners {
-                    if let Some((_, hint, secs)) = detect_quota_exhaustion(b) {
+                    if let Some((_, hint, _)) = crate::web::accounts::detect_quota_exhaustion(b) {
                         if reset_hint.is_none() {
-                            reset_hint = hint.clone();
+                            reset_hint = hint;
                         }
-                        self.accounts.mark_quota_exhausted(
-                            &target.id,
-                            "gemini-web-auto",
-                            b,
-                            hint,
-                            secs,
-                        );
                     }
                 }
                 for m in &models {
                     if m.status == "limited" || m.status == "disabled" {
                         if let Some(ref note) = m.note {
-                            if let Some((_, hint, secs)) = detect_quota_exhaustion(note) {
+                            if let Some((_, hint, _)) =
+                                crate::web::accounts::detect_quota_exhaustion(note)
+                            {
                                 if reset_hint.is_none() {
-                                    reset_hint = hint.clone();
-                                }
-                                if m.model_id != "unknown" {
-                                    self.accounts.mark_quota_exhausted(
-                                        &target.id,
-                                        &m.model_id,
-                                        note,
-                                        hint,
-                                        secs,
-                                    );
+                                    reset_hint = hint;
                                 }
                             }
                         }
@@ -2694,7 +3004,7 @@ impl WebPool {
         let healthy = report.logged_in;
         release_lease(lease, healthy).await;
         self.accounts.update_quota_report(&target.id, report.clone());
-        Ok(report)
+        Ok(ProbeQuotaOutcome::Probed { report, reused_tab })
     }
 
     pub async fn probe_all_accounts_quota(&self) -> Vec<AccountQuotaReport> {
