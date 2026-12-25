@@ -762,8 +762,10 @@ impl WebPool {
                     self.activate_captcha_cooldown(&detail).await;
                 }
                 TabHealth::LoginRequired(reason) => {
-                    warn!("[Patrol] Idle tab slot #{slot_id} (account {account_id}) requires login: {reason}");
-                    let _ = self.accounts.mark_login_required(&account_id, &reason);
+                    if !account_id.is_empty() {
+                        warn!("[Patrol] Idle tab slot #{slot_id} (account {account_id}) requires login: {reason}");
+                        let _ = self.accounts.mark_login_required(&account_id, &reason);
+                    }
                 }
                 TabHealth::Dead => {
                     debug!("[Patrol] Removing dead idle tab slot #{slot_id} ({})", tab.target_id);
@@ -885,6 +887,27 @@ impl WebPool {
                         slot_id: s.id,
                         tab: s.tab.clone(),
                     }
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use && s.account_id.is_empty())
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    // Reclaim an unowned idle slot (e.g. cancelled mid cross-account navigation)
+                    // and force full navigation to the requesting account's URL.
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.account_id.clear();
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
+                    s.task_mode_active = false;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleOtherAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
                 } else if slots.len() < self.max_tabs {
                     // Priority 4: Still below max_tabs (<= 3), open a new reusable slot.
                     PickAction::CreateNewSlot
@@ -896,11 +919,15 @@ impl WebPool {
                     .map(|(i, _)| i)
                 {
                     // Priority 5: At max_tabs cap, reuse LRU idle tab from another account in-place.
+                    // Clear account_id immediately so a cancel during navigation cannot leave
+                    // stale ownership belonging to the previous account.
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.account_id.clear();
                     s.current_session = None;
                     s.current_url = None;
                     s.is_blank = false;
+                    s.task_mode_active = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
@@ -928,6 +955,25 @@ impl WebPool {
                         slot_id: s.id,
                         tab: s.tab.clone(),
                     }
+                } else if let Some(idx) = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.in_use && s.account_id.is_empty())
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                {
+                    let s = &mut slots[idx];
+                    s.in_use = true;
+                    s.account_id.clear();
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
+                    s.task_mode_active = false;
+                    s.last_used = Instant::now();
+                    PickAction::ReuseIdleOtherAccount {
+                        slot_id: s.id,
+                        tab: s.tab.clone(),
+                    }
                 } else if slots.len() < self.max_tabs {
                     PickAction::CreateNewSlot
                 } else if let Some(idx) = slots
@@ -939,9 +985,11 @@ impl WebPool {
                 {
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.account_id.clear();
                     s.current_session = None;
                     s.current_url = None;
                     s.is_blank = false;
+                    s.task_mode_active = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
@@ -1061,7 +1109,16 @@ impl WebPool {
                 }
                 if let Some(url) = saved_chat_url {
                     debug!("Reusing slot #{slot_id} in-place for saved chat {url}");
-                    if let Err(e) = tab.navigate(url).await {
+                    let nav_res = tokio::select! {
+                        biased;
+                        _ = wait_turn_cancelled(cancel) => {
+                            return Err(BridgeError::Cancelled(
+                                "Client disconnected during saved-chat tab navigation".into(),
+                            ));
+                        }
+                        res = tab.navigate(url) => res,
+                    };
+                    if let Err(e) = nav_res {
                         guard.disarm();
                         self.release_slot_idle(slot_id).await;
                         return Err(e);
@@ -1127,20 +1184,23 @@ impl WebPool {
                 )
                 .await?;
                 let target_url = saved_chat_url.unwrap_or(&account.app_url);
-                if let Err(e) = tab.navigate(target_url).await {
+                let nav_res = tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during cross-account tab navigation".into(),
+                        ));
+                    }
+                    res = tab.navigate(target_url) => res,
+                };
+                if let Err(e) = nav_res {
                     guard.disarm();
                     self.release_slot_idle(slot_id).await;
                     return Err(e);
                 }
                 sleep_cancellable(Duration::from_millis(450), cancel).await?;
-                {
-                    let mut slots = self.tab_slots.lock().await;
-                    if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
-                        s.account_id = account.id.clone();
-                        s.current_session = None;
-                        s.is_blank = saved_chat_url.is_none();
-                    }
-                }
+                // Keep s.account_id empty until `wait_for_composer` confirms the target account
+                // page is loaded; if cancelled before then, subsequent turns must re-navigate.
                 Ok(CheckedOutSlot {
                     slot_id,
                     tab,
@@ -1747,6 +1807,19 @@ impl WebPool {
                         res?;
                     }
                 }
+                // Confirm target account ownership only after navigation + composer readiness.
+                {
+                    let mut slots = self.tab_slots.lock().await;
+                    if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                        if s.account_id.is_empty() {
+                            s.account_id = account.id.clone();
+                            s.current_url = saved_chat_url
+                                .clone()
+                                .or_else(|| Some(account.app_url.clone()));
+                            s.is_blank = is_new_chat;
+                        }
+                    }
+                }
             }
 
             if is_new_chat && self.temporary_chat_enabled() {
@@ -1835,9 +1908,17 @@ impl WebPool {
             );
 
             slot_guard.mark_submitted();
-            tokio::select! {
-                biased;
-                _ = wait_turn_cancelled(cancel) => {
+            let sub_outcome = {
+                tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => None,
+                    sub_res = submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold) => {
+                        Some(sub_res)
+                    }
+                }
+            };
+            match sub_outcome {
+                None => {
                     info!(
                         "SSE client disconnected during prompt submission; stopping tab {}",
                         tab.target_id
@@ -1848,7 +1929,7 @@ impl WebPool {
                         "Client disconnected during prompt submission".into(),
                     ));
                 }
-                sub_res = submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold) => {
+                Some(sub_res) => {
                     sub_res?;
                 }
             }
@@ -3456,7 +3537,7 @@ async fn click_new_chat_button(
     );
     tab.navigate(app_url).await?;
     // Allow Chrome to unload the old page DOM before `wait_for_composer` probes.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    sleep_cancellable(Duration::from_millis(450), cancel).await?;
     Ok(false)
 }
 
@@ -4075,20 +4156,53 @@ async fn count_model_responses(tab: &CdpTab) -> Result<usize, BridgeError> {
     Ok(val.as_u64().unwrap_or(0) as usize)
 }
 
+struct TempPromptFileGuard {
+    path: PathBuf,
+}
+
+impl TempPromptFileGuard {
+    fn create_in(dir: &std::path::Path, prompt: &str) -> std::io::Result<Self> {
+        let path = dir.join(format!("gemini_prompt_{}.txt", Uuid::new_v4().simple()));
+        let guard = Self { path };
+        std::fs::write(&guard.path, prompt)?;
+        Ok(guard)
+    }
+
+    fn create(prompt: &str) -> std::io::Result<Self> {
+        Self::create_in(&std::env::temp_dir(), prompt)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPromptFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 async fn submit_prompt(
     tab: &CdpTab,
     prompt: &str,
     txt_upload_threshold: usize,
 ) -> Result<(), BridgeError> {
-    let mut temp_file: Option<PathBuf> = None;
+    let mut _temp_file_guard: Option<TempPromptFileGuard> = None;
     let mut text_to_type = prompt.to_string();
 
     // Large-prompt fallback: upload as a `.txt` file attachment via CDP `DOM.setFileInputFiles`.
+    // The RAII guard guarantees the temporary plaintext file is removed even when `submit_prompt`
+    // is cancelled/dropped mid-flight by `tokio::select!` or returns early with `?`.
     if txt_upload_threshold > 0 && prompt.len() > txt_upload_threshold {
-        let tmp = std::env::temp_dir().join(format!("gemini_prompt_{}.txt", Uuid::new_v4().simple()));
-        if std::fs::write(&tmp, prompt).is_ok() {
-            if tab.set_file_input("input[type=\"file\"]", &tmp).await.is_ok() {
+        if let Ok(guard) = TempPromptFileGuard::create(prompt) {
+            if tab
+                .set_file_input("input[type=\"file\"]", guard.path())
+                .await
+                .is_ok()
+            {
                 debug!("Uploaded large prompt ({} bytes) as TXT attachment", prompt.len());
+                _temp_file_guard = Some(guard);
                 let _ = tab
                     .eval_json(
                         r#"(async () => {
@@ -4102,9 +4216,6 @@ async fn submit_prompt(
                     )
                     .await;
                 text_to_type = "Please read the attached prompt file completely and follow all instructions inside it.".to_string();
-                temp_file = Some(tmp);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -4135,9 +4246,6 @@ async fn submit_prompt(
 
     let focused = tab.eval_json(focus_script).await?.as_bool().unwrap_or(false);
     if !focused {
-        if let Some(p) = temp_file {
-            let _ = std::fs::remove_file(p);
-        }
         return Err(BridgeError::CaptureFailed(
             "Could not focus Gemini Web composer input".into(),
         ));
@@ -4294,9 +4402,6 @@ async fn submit_prompt(
         debug!("submit_prompt retry {}/4: composer still holds text", attempt + 1);
     }
 
-    if let Some(p) = temp_file {
-        let _ = std::fs::remove_file(p);
-    }
     if !submitted {
         return Err(BridgeError::CaptureFailed(
             "Could not submit prompt on Gemini Web (send button and Enter did not clear composer)".into(),
@@ -5450,5 +5555,96 @@ mod pool_unit_tests {
         assert!(!slots[0].in_use);
         assert!(slots[0].current_session.is_none());
         assert!(slots[0].current_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn temp_prompt_file_guard_cleans_up_on_drop_and_select_cancel() {
+        let dir = std::env::temp_dir().join(format!("gb_r3_tmp_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        // 1. Direct scope drop removes plaintext prompt file.
+        let direct_path = {
+            let guard = TempPromptFileGuard::create_in(&dir, "secret prompt payload")
+                .expect("create guard");
+            let p = guard.path().to_path_buf();
+            assert!(p.exists(), "temp file must exist while guard is alive");
+            p
+        };
+        assert!(
+            !direct_path.exists(),
+            "temp file must be deleted when guard drops"
+        );
+
+        // 2. Dropping a suspended async future via tokio::select! cancels and deletes file immediately.
+        let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let (cancel_handle, cancel_token) = TurnCancelHandle::new();
+        let dir_for_fut = dir.clone();
+        let fut = async move {
+            let _guard = TempPromptFileGuard::create_in(&dir_for_fut, "long sensitive history")
+                .expect("create guard inside future");
+            let _ = tx.send(_guard.path().to_path_buf());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        };
+        let mut cancel_opt = Some(cancel_token.clone());
+        let recorded_path = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let recorded_clone = Arc::clone(&recorded_path);
+        tokio::spawn(async move {
+            if let Ok(p) = rx.await {
+                assert!(p.exists(), "temp file must exist while future is suspended");
+                *recorded_clone.lock().unwrap() = Some(p);
+                cancel_handle.cancel();
+            }
+        });
+        {
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(&mut cancel_opt) => {}
+                _ = fut => panic!("future should have been cancelled"),
+            }
+        }
+        // `cancel_token` still tracks cancelled state
+        assert!(cancel_token.is_cancelled());
+        let cancelled_path = recorded_path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("path must be recorded before cancel");
+        assert!(
+            !cancelled_path.exists(),
+            "temp file {:?} must be deleted immediately when select! drops future",
+            cancelled_path
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unowned_cross_account_slot_never_matches_previous_account_after_cancel() {
+        let pool = WebPool::dummy_for_test();
+        let tab = CdpTab::dummy_for_test("tab-cross-1");
+        {
+            let mut slots = pool.tab_slots.lock().await;
+            slots.push(ManagedTabSlot {
+                id: 7,
+                tab: tab.clone(),
+                account_id: String::new(), // cleared upon cross-account checkout
+                current_session: None,
+                current_url: None,
+                in_use: true,
+                is_blank: false,
+                task_mode_active: false,
+                last_used: Instant::now(),
+            });
+        }
+        {
+            let _guard = TabSlotCheckoutGuard::new(7, tab, Arc::clone(&pool.tab_slots), true);
+            // Dropped when cancelled during cross-account navigation/settle
+        }
+        let slots = pool.tab_slots.lock().await;
+        assert_eq!(slots.len(), 1);
+        assert!(!slots[0].in_use);
+        assert!(slots[0].account_id.is_empty());
+        assert_ne!(slots[0].account_id, "u0");
+        assert_ne!(slots[0].account_id, "u1");
     }
 }

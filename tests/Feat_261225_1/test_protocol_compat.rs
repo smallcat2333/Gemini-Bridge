@@ -23,12 +23,20 @@ fn pick_free_port() -> u16 {
 struct ServerGuard {
     child: Child,
     port: u16,
+    cleanup_paths: Vec<std::path::PathBuf>,
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for p in &self.cleanup_paths {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 }
 
@@ -52,6 +60,11 @@ enum MockTurnMode {
 struct MockCdpState {
     mode: Option<MockTurnMode>,
     captured_prompts: Vec<String>,
+    captured_submissions: Vec<(String, String)>,
+    current_page_url: String,
+    uploaded_files: Vec<String>,
+    uploaded_file_existed_at_upload: Vec<bool>,
+    slow_file_preview_delay_ms: u64,
     poll_include_thoughts: Vec<bool>,
     stop_eval_count: usize,
     stop_clicked_count: usize,
@@ -119,15 +132,37 @@ async fn spawn_mock_cdp(state: Arc<Mutex<MockCdpState>>) -> (u16, tokio::task::J
                             }
                             "Page.navigate" => {
                                 if let Some(u) = req.pointer("/params/url").and_then(|v| v.as_str()) {
-                                    st.lock().unwrap().navigated_urls.push(u.to_string());
+                                    let mut g = st.lock().unwrap();
+                                    g.navigated_urls.push(u.to_string());
+                                    g.current_page_url = u.to_string();
+                                    g.current_response_count = 0;
                                 }
                                 json!({ "frameId": "frame-1" })
+                            }
+                            "DOM.getDocument" => json!({ "root": { "nodeId": 1 } }),
+                            "DOM.querySelector" => json!({ "nodeId": 42 }),
+                            "DOM.setFileInputFiles" => {
+                                if let Some(files) =
+                                    req.pointer("/params/files").and_then(|v| v.as_array())
+                                {
+                                    let mut g = st.lock().unwrap();
+                                    for f in files {
+                                        if let Some(s) = f.as_str() {
+                                            let existed = std::path::Path::new(s).exists();
+                                            g.uploaded_files.push(s.to_string());
+                                            g.uploaded_file_existed_at_upload.push(existed);
+                                        }
+                                    }
+                                }
+                                json!({})
                             }
                             "Input.insertText" => {
                                 let delay_ms = {
                                     let mut g = st.lock().unwrap();
                                     if let Some(t) = req.pointer("/params/text").and_then(|v| v.as_str()) {
+                                        let page_url = g.current_page_url.clone();
                                         g.captured_prompts.push(t.to_string());
+                                        g.captured_submissions.push((page_url, t.to_string()));
                                         g.poll_count = 0;
                                     }
                                     g.slow_submit_delay_ms
@@ -138,6 +173,12 @@ async fn spawn_mock_cdp(state: Arc<Mutex<MockCdpState>>) -> (u16, tokio::task::J
                                 json!({})
                             }
                             "Runtime.evaluate" => {
+                                if expr.contains("file-preview") {
+                                    let delay_ms = st.lock().unwrap().slow_file_preview_delay_ms;
+                                    if delay_ms > 0 {
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
+                                }
                                 let val = handle_mock_eval(expr, &st);
                                 json!({ "result": { "type": "object", "value": val } })
                             }
@@ -418,7 +459,11 @@ async fn spawn_bridge(api_key: Option<&str>, cdp_port: u16, max_concurrency: usi
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let child = cmd.spawn().expect("spawn gemini-bridge serve");
-    let guard = ServerGuard { child, port };
+    let guard = ServerGuard {
+        child,
+        port,
+        cleanup_paths: Vec::new(),
+    };
 
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -3724,4 +3769,315 @@ async fn tt143_ac4_combined_tolerant_json_dedup_strict_tool_choice_and_empty_tho
         "empty thought should not produce an empty thinking block: {j_et}"
     );
     assert_eq!(j_et["content"][0]["text"].as_str(), Some("DIRECT_ANSWER_NO_THOUGHT"));
+}
+
+async fn spawn_bridge_multi_account_with_tmp(
+    cdp_port: u16,
+    accounts_csv: &str,
+    max_concurrency: usize,
+    max_idle_tabs: usize,
+    isolated_tmp: &std::path::Path,
+) -> ServerGuard {
+    let port = pick_free_port();
+    let bin = env!("CARGO_BIN_EXE_gemini-bridge");
+    let accounts_file = isolated_tmp.join("accounts.json");
+    let mut cmd = Command::new(bin);
+    cmd.arg("serve")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--cdp-port")
+        .arg(cdp_port.to_string())
+        .arg("--headless")
+        .arg("--accounts")
+        .arg(accounts_csv)
+        .arg("--permission-mode")
+        .arg("bypass")
+        .arg("--no-magpie-usage")
+        .arg("--min-interval-ms")
+        .arg("0")
+        .arg("--max-concurrency")
+        .arg(max_concurrency.to_string())
+        .arg("--max-idle-tabs")
+        .arg(max_idle_tabs.to_string())
+        .env("GEMINI_BRIDGE_ACCOUNTS_PATH", &accounts_file)
+        .env("TMP", isolated_tmp)
+        .env("TEMP", isolated_tmp)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd.spawn().expect("spawn multi-account gemini-bridge serve");
+    let guard = ServerGuard {
+        child,
+        port,
+        cleanup_paths: vec![isolated_tmp.to_path_buf()],
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Ok(resp) = raw_http(port, "GET", "/api/status", &[], None).await {
+            if resp.status > 0 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "multi-account gemini-bridge did not become ready on port {}",
+            port
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    guard
+}
+
+#[tokio::test]
+async fn p1_r3_cross_account_nav_cancel_and_long_prompt_temp_file_cleanup_e2e() {
+    let isolated_tmp = std::env::temp_dir().join(format!(
+        "gb_r3_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&isolated_tmp).expect("create isolated tmp dir");
+
+    let state = Arc::new(Mutex::new(MockCdpState {
+        current_page_url: "https://gemini.google.com/u/0/app".to_string(),
+        ..MockCdpState::default()
+    }));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    // max_concurrency=1 & max_idle_tabs=1 forces max_tabs=1 so Account B (u1) must take over
+    // Account A's (u0) single tab slot via ReuseIdleOtherAccount.
+    let server =
+        spawn_bridge_multi_account_with_tmp(cdp_port, "0,1", 1, 1, &isolated_tmp).await;
+
+    // --- R3-P1.1: Two distinct accounts (u0 and u1) at max_tabs=1 ---
+    // 1. Account A (u0) completes Turn 1, owning the single managed tab slot.
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "Account u0 turn 1 ok".into(),
+        thought: String::new(),
+    });
+    let u0_t1 = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "account_id": "u0",
+                "messages": [{"role": "user", "content": "ACCOUNT_U0_TURN_1"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(u0_t1.status, 200, "u0 turn 1 failed: {}", u0_t1.body);
+
+    // 2. Account B (u1) starts streaming request, taking over u0's idle slot and navigating to /u/1/app.
+    //    As soon as Page.navigate(/u/1/app) executes (during the 450ms settle window), client disconnects!
+    {
+        let mut g = state.lock().unwrap();
+        g.navigated_urls.clear();
+        g.captured_submissions.clear();
+        g.set_mode(MockTurnMode::HangBeforeFirstToken);
+    }
+    let u1_cancel_body = json!({
+        "model": "gemini-4-neon",
+        "account_id": "u1",
+        "stream": true,
+        "messages": [{"role": "user", "content": "ACCOUNT_U1_CANCELLED_MID_NAV"}]
+    })
+    .to_string();
+    let u1_stream = open_sse_stream(server.port, "/v1/chat/completions", &u1_cancel_body)
+        .await
+        .unwrap();
+
+    // Wait until Mock CDP records Page.navigate to Account B (/u/1/app)
+    let wait_nav = Instant::now();
+    let mut saw_u1_nav = false;
+    while wait_nav.elapsed() < Duration::from_secs(8) {
+        if state
+            .lock()
+            .unwrap()
+            .navigated_urls
+            .iter()
+            .any(|u| u.contains("/u/1/app"))
+        {
+            saw_u1_nav = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        saw_u1_nav,
+        "Expected Account B (u1) to navigate the reused tab to /u/1/app; navigated={:?}",
+        state.lock().unwrap().navigated_urls
+    );
+
+    // Disconnect immediately during the post-navigate 450ms window (while the page is physically on /u/1/app!)
+    let cancel_t = Instant::now();
+    drop(u1_stream);
+    let mut released_ms = None;
+    while cancel_t.elapsed() < Duration::from_millis(2500) {
+        if get_stats(server.port).await["active_slots"].as_u64() == Some(0) {
+            released_ms = Some(cancel_t.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let released_ms = released_ms.expect("Cross-account cancel must release slot promptly");
+    assert!(
+        released_ms <= 2000,
+        "Cross-account cancel took {}ms (> 2000ms)",
+        released_ms
+    );
+    assert!(
+        state.lock().unwrap().current_page_url.contains("/u/1/app"),
+        "Mock tab should currently be sitting on /u/1/app after cancelled switch"
+    );
+
+    // 3. Now Account A (u0) sends a brand-new chat.
+    //    If stale account_id="u0" remained, u0 would hit ReuseIdleSameAccount, see 0 responses on
+    //    /u/1/app, skip navigation, and submit u0's prompt into Account B's (/u/1/app) page!
+    //    With our fix, slot account_id was cleared to empty, forcing u0 to navigate back to /u/0/app.
+    {
+        let mut g = state.lock().unwrap();
+        g.navigated_urls.clear();
+        g.captured_submissions.clear();
+        g.set_mode(MockTurnMode::Instant {
+            text: "Account u0 turn 2 safe".into(),
+            thought: String::new(),
+        });
+    }
+    let u0_t2 = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "account_id": "u0",
+                "messages": [{"role": "user", "content": "ACCOUNT_U0_MUST_LAND_ON_U0"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(u0_t2.status, 200, "u0 turn 2 failed: {}", u0_t2.body);
+    {
+        let g = state.lock().unwrap();
+        assert!(
+            g.navigated_urls.iter().any(|u| u.contains("/u/0/app")),
+            "R3-P1.1: u0 must explicitly navigate back to /u/0/app after cancelled u1 switch; navigated={:?}",
+            g.navigated_urls
+        );
+        let (submitted_url, submitted_text) = g
+            .captured_submissions
+            .last()
+            .expect("expected u0 submission to be recorded");
+        assert!(
+            submitted_url.contains("/u/0/app") && !submitted_url.contains("/u/1/app"),
+            "R3-P1.1: u0 prompt landed on wrong account page {:?}!",
+            submitted_url
+        );
+        assert!(
+            submitted_text.contains("ACCOUNT_U0_MUST_LAND_ON_U0"),
+            "Expected u0 prompt text, got {:?}",
+            submitted_text
+        );
+    }
+
+    // --- R3-P1.2: Long prompt (> 24,000 bytes default threshold) cancelled during submit_prompt ---
+    // Must stop/close tab within <=2s AND delete the plaintext gemini_prompt_*.txt temp file.
+    let stop_before = state.lock().unwrap().stop_clicked_count;
+    let closed_before = state.lock().unwrap().closed_targets;
+    {
+        let mut g = state.lock().unwrap();
+        g.uploaded_files.clear();
+        g.uploaded_file_existed_at_upload.clear();
+        g.slow_file_preview_delay_ms = 2600;
+        g.slow_submit_delay_ms = 2600;
+        g.set_mode(MockTurnMode::HangBeforeFirstToken);
+    }
+    let long_prompt = format!("SENSITIVE_LONG_PROMPT_START {}", "ABCDEFGH_0123456789_".repeat(1300));
+    assert!(long_prompt.len() > 24_000);
+    let long_body = json!({
+        "model": "gemini-4-neon",
+        "account_id": "u0",
+        "stream": true,
+        "messages": [{"role": "user", "content": long_prompt}]
+    })
+    .to_string();
+    let long_stream = open_sse_stream(server.port, "/v1/chat/completions", &long_body)
+        .await
+        .unwrap();
+
+    // Wait until DOM.setFileInputFiles is called (proving the temp .txt file was written & attached
+    // and submit_prompt is now suspended in the file-preview wait).
+    let wait_upload = Instant::now();
+    let mut uploaded_path = None;
+    while wait_upload.elapsed() < Duration::from_secs(8) {
+        let g = state.lock().unwrap();
+        if let Some(p) = g.uploaded_files.first() {
+            assert_eq!(
+                g.uploaded_file_existed_at_upload.first().copied(),
+                Some(true),
+                "Temp prompt file should exist on disk when DOM.setFileInputFiles runs"
+            );
+            uploaded_path = Some(p.clone());
+            break;
+        }
+        drop(g);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let uploaded_path =
+        uploaded_path.expect("Expected long prompt (>24KB) to trigger DOM.setFileInputFiles");
+
+    // Disconnect client mid-submission while submit_prompt is suspended awaiting file-preview!
+    let disc_t = Instant::now();
+    drop(long_stream);
+    let mut stop_done_ms = None;
+    while disc_t.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        let stopped_or_closed = {
+            let g = state.lock().unwrap();
+            g.stop_clicked_count > stop_before || g.closed_targets > closed_before
+        };
+        if st["active_slots"].as_u64() == Some(0) && stopped_or_closed {
+            stop_done_ms = Some(disc_t.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let stop_done_ms =
+        stop_done_ms.expect("R3-P1.2: long prompt cancel must stop/close tab and free slot <= 2s");
+    assert!(
+        stop_done_ms <= 2000,
+        "R3-P1.2: long prompt cancel took {}ms (> 2000ms SLA)",
+        stop_done_ms
+    );
+
+    // Verify the uploaded plaintext file is deleted AND zero gemini_prompt_*.txt files remain.
+    assert!(
+        !std::path::Path::new(&uploaded_path).exists(),
+        "R3-P1.2: plaintext temp prompt file {:?} leaked on disk after submit cancellation!",
+        uploaded_path
+    );
+    let leftover_prompt_files: Vec<String> = std::fs::read_dir(&isolated_tmp)
+        .expect("read isolated tmp dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("gemini_prompt_") && name.ends_with(".txt"))
+        .collect();
+    assert!(
+        leftover_prompt_files.is_empty(),
+        "R3-P1.2: leftover gemini_prompt_*.txt files in isolated tmp: {:?}",
+        leftover_prompt_files
+    );
 }
