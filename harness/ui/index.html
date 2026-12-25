@@ -2635,12 +2635,29 @@ function buildPlaygroundUserContent(proto, text, attachments) {
   return parts;
 }
 
-function serializePlaygroundMessages(proto) {
-  return pgHistory.map((item) => {
+function formatHistoryAttachmentSummary(text, attachments) {
+  const tags = (attachments || []).map((a) => `[历史已上传附件: ${a.name} (${a.mime})]`).join(' ');
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return tags;
+  return tags ? `${tags}\n${trimmed}` : trimmed;
+}
+
+function serializePlaygroundMessages(proto, history = pgHistory) {
+  const lastIdx = history.length - 1;
+  return history.map((item, idx) => {
     if (item.role === 'user' && item.attachments && item.attachments.length) {
+      // Only attach full base64 payloads for the current (latest) user turn;
+      // earlier succeeded turns keep lightweight summaries so multi-turn sessions
+      // never re-send historical base64 or trip the 10-file / 40 MiB per-request limit.
+      if (idx === lastIdx) {
+        return {
+          role: 'user',
+          content: buildPlaygroundUserContent(proto, item.text || '', item.attachments),
+        };
+      }
       return {
         role: 'user',
-        content: buildPlaygroundUserContent(proto, item.text || '', item.attachments),
+        content: formatHistoryAttachmentSummary(item.text || '', item.attachments),
       };
     }
     return { role: item.role, content: item.text || '' };
@@ -2689,10 +2706,12 @@ function bindPlaygroundMultimodalEvents() {
 
 window.__pgMultimodal = {
   buildPlaygroundUserContent,
+  serializePlaygroundMessages,
   inferMimeFromFile,
   addPlaygroundFiles,
   clearPgAttachments,
   getPendingAttachments: () => pgPendingAttachments.slice(),
+  getHistory: () => pgHistory.slice(),
 };
 
 function newPgSession() {
@@ -2743,10 +2762,23 @@ async function sendPlayground() {
   }
 
   const attMeta = attachments.length ? ` · ${attachments.length} 个附件` : '';
-  appendMsg('user', text || '（仅发送附件）', `user · ${sid}${attMeta}`, attachments);
-  pgHistory.push({ role: 'user', text, attachments });
+  const userBubble = appendMsg('user', text || '（仅发送附件）', `user · ${sid}${attMeta}`, attachments);
+  const userEntry = { role: 'user', text, attachments };
+  pgHistory.push(userEntry);
   input.value = '';
   clearPgAttachments();
+
+  const rollbackFailedTurn = (reason) => {
+    const idx = pgHistory.lastIndexOf(userEntry);
+    if (idx >= 0) pgHistory.splice(idx, 1);
+    const metaNode = userBubble?.querySelector?.('.meta');
+    if (metaNode && !metaNode.textContent.includes('发送失败')) {
+      metaNode.textContent += ' · 发送失败（未计入会话）';
+    }
+    if (attachments.length) {
+      showPgAttachNotice(reason || '本次附件发送失败，已从当前会话移除，可直接重新提问', 'err');
+    }
+  };
 
   const btn = document.getElementById('pgSendBtn');
   btn.disabled = true;
@@ -2844,13 +2876,19 @@ async function sendPlayground() {
         rawEl.textContent = `[${r.status} · ${timing} · SSE]\n` + r.body;
         pgHistory.push({ role: 'assistant', text: finalReply, attachments: [] });
       } else {
+        rollbackFailedTurn(`请求被拒绝（HTTP ${r.status}），已从会话历史移除，不影响后续提问`);
         if (metaEl) metaEl.textContent = `${proto} · error ${r.status}`;
         if (bodyEl) bodyEl.textContent = r.body;
         rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + r.body;
       }
     } else {
       const r = await gwFetch('POST', path, payload, sid);
-      const data = JSON.parse(r.body);
+      let data;
+      try {
+        data = JSON.parse(r.body);
+      } catch (_) {
+        data = { error: { message: r.body } };
+      }
       rawEl.textContent = `[${r.status} · ${r.duration_ms}ms]\n` + JSON.stringify(data, null, 2);
       let reply = '';
       if (proto === 'openai') {
@@ -2863,9 +2901,14 @@ async function sendPlayground() {
       }
       if (!reply) reply = JSON.stringify(data?.error || data);
       appendMsg('assistant', reply, `${proto} · ${model} · ${r.duration_ms}ms`);
-      if (r.ok) pgHistory.push({ role: 'assistant', text: reply, attachments: [] });
+      if (r.ok) {
+        pgHistory.push({ role: 'assistant', text: reply, attachments: [] });
+      } else {
+        rollbackFailedTurn(`请求被拒绝（HTTP ${r.status}），已从会话历史移除，不影响后续提问`);
+      }
     }
   } catch (e) {
+    rollbackFailedTurn('本次发送异常，已从会话历史移除，不影响后续提问');
     rawEl.textContent = '请求异常: ' + e;
     appendMsg('assistant', '请求异常: ' + e, 'error');
   } finally {

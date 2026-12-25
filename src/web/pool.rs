@@ -3556,6 +3556,42 @@ impl Drop for SingleTempFileGuard {
     }
 }
 
+fn evaluate_attachment_readiness_response(
+    val: &Value,
+    expected_count: usize,
+) -> Result<(), BridgeError> {
+    if let Some(err_msg) = val
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(BridgeError::CaptureFailed(format!(
+            "页面拒绝或上传附件失败：{err_msg}"
+        )));
+    }
+    let ready = val.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let loading = val.get("loading").and_then(Value::as_u64).unwrap_or(0);
+    let actual_count = val
+        .get("chips")
+        .or_else(|| val.get("count"))
+        .and_then(Value::as_u64);
+
+    if !ready || loading > 0 {
+        return Err(BridgeError::CaptureFailed(format!(
+            "附件上传未全部就绪（预期 {} 个，实际就绪 {:?} 个，上传中 {} 个）",
+            expected_count, actual_count, loading
+        )));
+    }
+    match actual_count {
+        Some(c) if c >= expected_count as u64 => Ok(()),
+        other => Err(BridgeError::CaptureFailed(format!(
+            "附件预览数量不足（预期 {} 个，实际确认 {:?} 个），已中止发送防止遗漏附件",
+            expected_count, other
+        ))),
+    }
+}
+
 async fn upload_files_to_composer(tab: &CdpTab, files: &[PathBuf]) -> Result<(), BridgeError> {
     if files.is_empty() {
         return Ok(());
@@ -3603,21 +3639,45 @@ async fn upload_files_to_composer(tab: &CdpTab, files: &[PathBuf]) -> Result<(),
         r#"(async () => {{
             const sleep = ms => new Promise(r => setTimeout(r, ms));
             const expected = {expected_count};
-            const previewSel = '[data-test-id*="file"], [data-test-id*="image-preview"], .file-preview, uploader-file-preview, button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"]';
+            const removeBtnSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"]';
+            const previewSel = 'uploader-file-preview, .file-preview, [data-test-id*="file-preview"], [data-test-id*="image-preview"], [data-test-id*="file"]';
             const loadingSel = 'mat-progress-spinner, [role="progressbar"], .upload-spinner, [aria-label*="Uploading"], [aria-label*="正在上传"]';
-            let seenAny = false;
-            for (let i = 0; i < 45; i++) {{
+            const countChips = () => {{
+                const removeBtns = document.querySelectorAll(removeBtnSel).length;
+                if (removeBtns > 0) return removeBtns;
+                return document.querySelectorAll(previewSel).length;
+            }};
+            const detectUploadError = () => {{
+                const alerts = document.querySelectorAll('[role="alert"], mat-snack-bar-container, .error-message');
+                for (const el of alerts) {{
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (!t) continue;
+                    const lower = t.toLowerCase();
+                    if (lower.includes('upload') || lower.includes('unsupported') || lower.includes('too large') || lower.includes('failed') || t.includes('上传失败') || t.includes('不支持') || t.includes('过大')) {{
+                        return t.slice(0, 160);
+                    }}
+                }}
+                return '';
+            }};
+            for (let i = 0; i < 60; i++) {{
                 await sleep(100);
-                const chips = document.querySelectorAll(previewSel).length;
+                const err = detectUploadError();
+                if (err) return {{ ready: false, chips: countChips(), count: countChips(), expected, loading: document.querySelectorAll(loadingSel).length, error: err }};
+                const chips = countChips();
                 const loading = document.querySelectorAll(loadingSel).length;
-                if (chips > 0) seenAny = true;
-                if (chips >= expected && loading === 0) return {{ ready: true, chips }};
-                if (seenAny && loading === 0 && i >= 12) return {{ ready: true, chips }};
+                if (chips >= expected && loading === 0) {{
+                    return {{ ready: true, chips, count: chips, expected, loading: 0, error: '' }};
+                }}
             }}
-            return {{ ready: seenAny, chips: document.querySelectorAll(previewSel).length }};
+            const finalChips = countChips();
+            const finalLoading = document.querySelectorAll(loadingSel).length;
+            return {{ ready: false, chips: finalChips, count: finalChips, expected, loading: finalLoading, error: '' }};
         }})()"#
     );
-    let _ = tab.eval_json(&wait_script).await;
+    let readiness = tab.eval_json(&wait_script).await.map_err(|e| {
+        BridgeError::CaptureFailed(format!("校验附件上传就绪状态失败：{e}"))
+    })?;
+    evaluate_attachment_readiness_response(&readiness, expected_count)?;
     Ok(())
 }
 
@@ -3740,15 +3800,25 @@ async fn submit_prompt(
     );
     let _ = tab.eval_json(&inject_fallback_script).await;
 
+    let had_uploaded_files = !attachments.is_empty() || large_txt_path.is_some();
+
     // Fast micro-polled click & composer-clear check inside a single in-page Promise (~35-70ms happy path).
-    let fast_submit_script = r#"(async () => {
+    let fast_submit_script = format!(
+        r#"(async () => {{
         const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const hadAttachments = {had_uploaded_files};
         const editorSel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
-        const getEditorText = () => {
+        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
+        const getEditorText = () => {{
             const el = document.querySelector(editorSel);
             if (!el || el.offsetParent === null) return '';
             return (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
-        };
+        }};
+        const isComposerCleared = () => {{
+            if (getEditorText().length !== 0) return false;
+            if (hadAttachments && document.querySelectorAll(attChipSel).length > 0) return false;
+            return true;
+        }};
         const isEnabled = (btn) =>
             btn &&
             btn.offsetParent !== null &&
@@ -3767,67 +3837,73 @@ async fn submit_prompt(
             'button:has(mat-icon[fonticon="arrow_upward"])'
         ];
 
-        const findBtn = () => {
-            for (const s of selectors) {
-                try {
+        const findBtn = () => {{
+            for (const s of selectors) {{
+                try {{
                     const btn = document.querySelector(s);
                     if (isEnabled(btn)) return btn;
-                } catch (_) {}
-            }
+                }} catch (_) {{}}
+            }}
             const ed = document.querySelector(editorSel);
             const box = ed && (ed.closest('input-container, .input-area-container, form, .text-input-field') || ed.parentElement?.parentElement?.parentElement);
-            if (box) {
+            if (box) {{
                 const btns = Array.from(box.querySelectorAll('button')).filter(isEnabled);
-                if (btns.length > 0) {
+                if (btns.length > 0) {{
                     btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
                     return btns[0];
-                }
-            }
+                }}
+            }}
             return null;
-        };
+        }};
 
         let target = null;
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 10; i++) {{
             target = findBtn();
             if (target) break;
             await sleep(20);
-        }
-        if (!target) return { submitted: false, clicked: false };
+        }}
+        if (!target) return {{ submitted: false, clicked: false }};
 
         const rect = target.getBoundingClientRect();
         target.click();
 
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 8; i++) {{
             await sleep(22);
-            if (getEditorText().length === 0) {
-                return { submitted: true, clicked: true };
-            }
-        }
-        return {
+            if (isComposerCleared()) {{
+                return {{ submitted: true, clicked: true }};
+            }}
+        }}
+        return {{
             submitted: false,
             clicked: true,
             x: rect.left + rect.width / 2,
             y: rect.top + rect.height / 2
-        };
-    })()"#;
+        }};
+    }})()"#
+    );
 
-    let wait_composer_clear = r#"(async () => {
+    let wait_composer_clear = format!(
+        r#"(async () => {{
         const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const hadAttachments = {had_uploaded_files};
         const sel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
-        for (let i = 0; i < 8; i++) {
+        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
+        for (let i = 0; i < 8; i++) {{
             const el = document.querySelector(sel);
             const txt = el && el.offsetParent !== null
                 ? (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim()
                 : '';
-            if (txt.length === 0) return true;
+            const pendingChips = hadAttachments ? document.querySelectorAll(attChipSel).length : 0;
+            if (txt.length === 0 && pendingChips === 0) return true;
             await sleep(30);
-        }
+        }}
         return false;
-    })()"#;
+    }})()"#
+    );
 
     let mut submitted = false;
     for attempt in 0..4 {
-        let info = tab.eval_json(fast_submit_script).await.unwrap_or(Value::Null);
+        let info = tab.eval_json(&fast_submit_script).await.unwrap_or(Value::Null);
         if info.get("submitted").and_then(|v| v.as_bool()).unwrap_or(false) {
             submitted = true;
             break;
@@ -3840,7 +3916,7 @@ async fn submit_prompt(
         ) {
             let _ = tab.click_point(x, y).await;
             let cleared = tab
-                .eval_json(wait_composer_clear)
+                .eval_json(&wait_composer_clear)
                 .await
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -3855,7 +3931,7 @@ async fn submit_prompt(
         let _ = tab.eval_json(focus_script_keep_text()).await;
         let _ = tab.press_enter().await;
         let cleared = tab
-            .eval_json(wait_composer_clear)
+            .eval_json(&wait_composer_clear)
             .await
             .ok()
             .and_then(|v| v.as_bool())
@@ -4806,6 +4882,7 @@ async fn probe_tab_quota_dom(tab: &CdpTab) -> Result<Value, BridgeError> {
 #[cfg(test)]
 mod pool_unit_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn maps_picker_labels_and_proto_thinking_enums_accurately() {
@@ -4820,5 +4897,51 @@ mod pool_unit_tests {
         assert_eq!(proto_enum_to_thinking_level(4), Some("medium"));
         assert_eq!(proto_enum_to_thinking_level(2), Some("high"));
         assert_eq!(proto_enum_to_thinking_level(0), None);
+    }
+
+    #[test]
+    fn attachment_readiness_check_rejects_partial_loading_or_error_states() {
+        // Exact expected count & ready=true passes (both `chips` and `count` shapes)
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 2, "loading": 0, "error": "" }),
+            2
+        )
+        .is_ok());
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "count": 2 }),
+            2
+        )
+        .is_ok());
+
+        // Partial readiness (only 1 of 2 chips visible) MUST fail
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 1, "loading": 0 }),
+            2
+        )
+        .is_err());
+
+        // Still uploading (loading > 0) MUST fail
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 2, "loading": 1 }),
+            2
+        )
+        .is_err());
+
+        // Explicit ready=false MUST fail
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": false, "chips": 2, "loading": 0 }),
+            2
+        )
+        .is_err());
+
+        // Page upload error alert MUST fail even if chips present
+        assert!(evaluate_attachment_readiness_response(
+            &json!({ "ready": true, "chips": 2, "loading": 0, "error": "Unsupported file type" }),
+            2
+        )
+        .is_err());
+
+        // Missing count/chips field MUST fail
+        assert!(evaluate_attachment_readiness_response(&json!({ "ready": true }), 1).is_err());
     }
 }

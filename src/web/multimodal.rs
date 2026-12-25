@@ -85,6 +85,7 @@ pub struct MaterializedAttachment {
     pub filename: String,
     pub mime_type: String,
     pub size_bytes: usize,
+    pub content_fingerprint: String,
     pub path: PathBuf,
 }
 
@@ -93,6 +94,25 @@ impl MaterializedAttachment {
         let kb = (self.size_bytes + 1023) / 1024;
         format!("[附件: {} ({}, {} KB)]", self.filename, self.mime_type, kb.max(1))
     }
+
+    /// Stable, content-addressed token (MIME + exact byte size + dual 64-bit FNV-1a digest)
+    /// used for session fingerprinting so distinct images never collide even with identical size.
+    pub fn fingerprint_token(&self) -> String {
+        format!("{}:{}:{}", self.mime_type, self.size_bytes, self.content_fingerprint)
+    }
+}
+
+fn compute_content_fingerprint(bytes: &[u8]) -> String {
+    // Dual salted 64-bit FNV-1a (128-bit total) for deterministic, zero-dependency content hashing.
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add((idx as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{h1:016x}{h2:016x}")
 }
 
 /// RAII attachment batch tied to a per-request temporary directory.
@@ -109,6 +129,7 @@ impl AttachmentBatch {
         self.items.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -123,6 +144,18 @@ impl AttachmentBatch {
             .map(MaterializedAttachment::summary_tag)
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Deterministic content-addressed fingerprint over a sub-range of attachments.
+    pub fn slice_fingerprint(&self, start: usize, end: usize) -> String {
+        let Some(slice) = self.items.get(start..end) else {
+            return String::new();
+        };
+        slice
+            .iter()
+            .map(MaterializedAttachment::fingerprint_token)
+            .collect::<Vec<_>>()
+            .join("|")
     }
 
     #[allow(dead_code)]
@@ -837,6 +870,7 @@ pub fn materialize_attachments(
             filename: safe_filename,
             mime_type: canonical_mime.to_string(),
             size_bytes: bytes.len(),
+            content_fingerprint: compute_content_fingerprint(&bytes),
             path: target_path,
         });
     }

@@ -2784,19 +2784,39 @@ fn map_multimodal_error_http(err: MultimodalError) -> Response {
         .into_response()
 }
 
+fn build_first_user_fingerprint(
+    text: &str,
+    attachments: &AttachmentBatch,
+    att_range: (usize, usize),
+) -> Option<String> {
+    let trimmed = text.trim();
+    let att_fp = if att_range.1 > att_range.0 {
+        attachments.slice_fingerprint(att_range.0, att_range.1)
+    } else {
+        String::new()
+    };
+    match (trimmed.is_empty(), att_fp.is_empty()) {
+        (false, true) => Some(trimmed.to_string()),
+        (true, false) => Some(format!("[att_fp:{att_fp}]")),
+        (false, false) => Some(format!("{trimmed}\n[att_fp:{att_fp}]")),
+        (true, true) => None,
+    }
+}
+
 fn prepare_openai_turn_payload(
     tool_specs: &[ToolSpec],
     system_text: &str,
     non_sys_msgs: &[&OpenAiMessage],
 ) -> Result<PreparedTurnPayload, MultimodalError> {
     let mut parsed_texts: Vec<String> = Vec::with_capacity(non_sys_msgs.len());
-    let mut msg_att_counts: Vec<usize> = Vec::with_capacity(non_sys_msgs.len());
+    let mut msg_att_ranges: Vec<(usize, usize)> = Vec::with_capacity(non_sys_msgs.len());
     let mut all_pending: Vec<PendingAttachment> = Vec::new();
 
     for msg in non_sys_msgs {
         let extracted = extract_openai_content(&msg.content)?;
-        msg_att_counts.push(extracted.attachments.len());
+        let start = all_pending.len();
         all_pending.extend(extracted.attachments);
+        msg_att_ranges.push((start, all_pending.len()));
         parsed_texts.push(extracted.text);
     }
 
@@ -2813,7 +2833,12 @@ fn prepare_openai_turn_payload(
     } else {
         0
     };
-    let delta_att_count: usize = msg_att_counts.get(delta_start..).unwrap_or(&[]).iter().sum();
+    let delta_att_count: usize = msg_att_ranges
+        .get(delta_start..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|(s, e)| e - s)
+        .sum();
 
     let full_attachments = materialize_attachments(&all_pending)?;
     let delta_attachments = full_attachments.tail_subset(delta_att_count);
@@ -2845,17 +2870,9 @@ fn prepare_openai_turn_payload(
         .iter()
         .enumerate()
         .find(|(_, m)| m.role == "user")
-        .map(|(i, _)| {
-            let t = parsed_texts[i].trim();
-            if !t.is_empty() {
-                t.to_string()
-            } else if !full_attachments.is_empty() {
-                full_attachments.summary_line()
-            } else {
-                String::new()
-            }
-        })
-        .filter(|s| !s.is_empty());
+        .and_then(|(i, _)| {
+            build_first_user_fingerprint(&parsed_texts[i], &full_attachments, msg_att_ranges[i])
+        });
 
     Ok(PreparedTurnPayload {
         full_prompt,
@@ -2874,17 +2891,21 @@ fn prepare_anthropic_turn_payload(
     messages: &[AnthropicMessage],
 ) -> Result<PreparedTurnPayload, MultimodalError> {
     let mut parsed_texts: Vec<String> = Vec::with_capacity(messages.len());
-    let mut msg_att_counts: Vec<usize> = Vec::with_capacity(messages.len());
+    let mut msg_att_ranges: Vec<(usize, usize)> = Vec::with_capacity(messages.len());
     let mut all_pending: Vec<PendingAttachment> = Vec::new();
 
     for msg in messages {
         let extracted = extract_anthropic_content(&msg.content)?;
-        msg_att_counts.push(extracted.attachments.len());
+        let start = all_pending.len();
         all_pending.extend(extracted.attachments);
+        msg_att_ranges.push((start, all_pending.len()));
         parsed_texts.push(extracted.text);
     }
 
-    let delta_att_count = msg_att_counts.last().copied().unwrap_or(0);
+    let delta_att_count = msg_att_ranges
+        .last()
+        .map(|(s, e)| e - s)
+        .unwrap_or(0);
     let full_attachments = materialize_attachments(&all_pending)?;
     let delta_attachments = full_attachments.tail_subset(delta_att_count);
 
@@ -2922,17 +2943,9 @@ fn prepare_anthropic_turn_payload(
         .iter()
         .enumerate()
         .find(|(_, m)| m.role == "user")
-        .map(|(i, _)| {
-            let t = parsed_texts[i].trim();
-            if !t.is_empty() {
-                t.to_string()
-            } else if !full_attachments.is_empty() {
-                full_attachments.summary_line()
-            } else {
-                String::new()
-            }
-        })
-        .filter(|s| !s.is_empty());
+        .and_then(|(i, _)| {
+            build_first_user_fingerprint(&parsed_texts[i], &full_attachments, msg_att_ranges[i])
+        });
 
     Ok(PreparedTurnPayload {
         full_prompt,
@@ -3216,6 +3229,33 @@ mod tests {
         assert_eq!(pure.delta_attachments.len(), 1);
         assert!(pure.first_user_fingerprint_text.is_some());
         assert!(!pure.last_user_trace_preview.is_empty());
+
+        // Turn 2 adding a PDF must preserve the exact same implicit session fingerprint (no re-upload of turn 1 image)
+        let pure_turn2 = prepare_openai_turn_payload(&[], "", &[&pure_img, &a1, &u2]).unwrap();
+        assert_eq!(
+            pure.first_user_fingerprint_text,
+            pure_turn2.first_user_fingerprint_text,
+            "implicit session key must stay stable across turns when later turns add attachments"
+        );
+        let empty_hdrs = HeaderMap::new();
+        let (sk1, _) = resolve_session_identity(&empty_hdrs, None, None, "", pure.first_user_fingerprint_text.as_deref());
+        let (sk2, _) = resolve_session_identity(&empty_hdrs, None, None, "", pure_turn2.first_user_fingerprint_text.as_deref());
+        assert_eq!(sk1, sk2);
+
+        // Two distinct pure-image conversations with identical byte size must NOT collide on session key
+        const SAMPLE_PNG_B64_ALT: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let pure_img_alt = OpenAiMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{SAMPLE_PNG_B64_ALT}") } }
+            ]),
+            name: None,
+            tool_call_id: None,
+        };
+        let pure_alt = prepare_openai_turn_payload(&[], "", &[&pure_img_alt]).unwrap();
+        let (sk_alt, _) = resolve_session_identity(&empty_hdrs, None, None, "", pure_alt.first_user_fingerprint_text.as_deref());
+        assert_ne!(sk1, sk_alt, "distinct pure-image conversations must not share the same session key");
     }
 
     #[test]
@@ -3263,6 +3303,36 @@ mod tests {
         assert!(temp_dir.exists());
         drop(prepared);
         assert!(!temp_dir.exists());
+
+        // Implicit session key stability for Anthropic pure-attachment first turn + second turn adding document
+        let pure_anth_t1 = vec![AnthropicMessage {
+            role: "user".to_string(),
+            content: json!([
+                { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+            ]),
+        }];
+        let pure_anth_t2 = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": SAMPLE_JPEG_B64 } }
+                ]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: Value::String("ok".to_string()),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    { "type": "document", "title": "extra.txt", "source": { "type": "text", "media_type": "text/plain", "data": "more" } }
+                ]),
+            },
+        ];
+        let p1 = prepare_anthropic_turn_payload(&[], "system", &pure_anth_t1).unwrap();
+        let p2 = prepare_anthropic_turn_payload(&[], "system", &pure_anth_t2).unwrap();
+        assert_eq!(p1.first_user_fingerprint_text, p2.first_user_fingerprint_text);
+        assert_eq!(p2.delta_attachments.len(), 1);
     }
 
     async fn send_raw_http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
