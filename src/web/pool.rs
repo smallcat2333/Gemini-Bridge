@@ -2773,6 +2773,12 @@ impl WebPool {
                         s.last_used = Instant::now();
                         let keep_for_target = s.current_session.is_none();
                         let restore_url = if keep_for_target {
+                            // Clear previous account ownership immediately before cross-account
+                            // navigation so a failed or LoginRequired probe can never hand a
+                            // wrong-account page back to the previous healthy account.
+                            s.account_id.clear();
+                            s.current_url = None;
+                            s.is_blank = false;
                             None
                         } else {
                             s.current_url.clone()
@@ -2842,13 +2848,29 @@ impl WebPool {
                     keep_for_target,
                 } => {
                     if let Some(url) = restore_url {
-                        let _ = tab.navigate(&url).await;
+                        if tab.navigate(&url).await.is_err() {
+                            let mut slots = self.tab_slots.lock().await;
+                            if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                                s.account_id.clear();
+                                s.current_session = None;
+                                s.current_url = None;
+                                s.is_blank = false;
+                            }
+                        }
                     } else if keep_for_target && healthy_for_pool {
                         let mut slots = self.tab_slots.lock().await;
                         if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                             s.account_id = rel_target_id;
                             s.current_url = Some(rel_target_url);
                             s.is_blank = true;
+                        }
+                    } else if keep_for_target {
+                        let mut slots = self.tab_slots.lock().await;
+                        if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
+                            s.account_id.clear();
+                            s.current_session = None;
+                            s.current_url = None;
+                            s.is_blank = false;
                         }
                     }
                     self.release_slot_idle(slot_id).await;
@@ -2898,7 +2920,19 @@ impl WebPool {
                 return Err(e);
             }
             Ok(()) => {
-                let raw = probe_tab_quota_dom(tab).await.unwrap_or(Value::Null);
+                let raw = match probe_tab_quota_dom(tab).await {
+                    Ok(val) if val.is_object() => val,
+                    Ok(_) => {
+                        release_lease(lease, false).await;
+                        return Err(BridgeError::CaptureFailed(
+                            "配额探测 DOM 返回非对象结果，跳过状态更新以保护现有冷却".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        release_lease(lease, false).await;
+                        return Err(e);
+                    }
+                };
                 let email = raw
                     .get("email")
                     .and_then(|v| v.as_str())
@@ -5974,8 +6008,8 @@ async fn probe_tab_quota_dom(tab: &CdpTab) -> Result<Value, BridgeError> {
             models.push({
                 modelId: mapModelId(activeModel),
                 label: activeModel,
-                status: 'available',
-                note: '当前页面激活模型（菜单未展开或处于锁定态）'
+                status: 'unknown',
+                note: '当前页面激活模型（菜单未展开或处于锁定态，未确认配额状态）'
             });
         }
 
@@ -6247,5 +6281,44 @@ mod pool_unit_tests {
 
         // Missing count/chips field MUST fail
         assert!(evaluate_attachment_readiness_response(&json!({ "ready": true }), 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_cross_account_patrol_borrow_clears_slot_ownership() {
+        let dir = std::env::temp_dir().join(format!("gb_pool_borrow_{}", Uuid::new_v4().simple()));
+        let mut cfg = WebPoolConfig::default();
+        cfg.accounts_path = Some(dir.join("accounts.json"));
+        cfg.initial_authusers = vec![0, 1];
+        let pool = WebPool::new_offline_for_test(cfg);
+        let tab = CdpTab::dummy_for_test("target-u0-warm");
+
+        // Park an idle unpinned warm slot belonging to u0
+        {
+            let mut slots = pool.tab_slots.lock().await;
+            slots.push(ManagedTabSlot {
+                id: 42,
+                tab,
+                account_id: "u0".to_string(),
+                current_session: None,
+                current_url: Some("https://gemini.google.com/u/0/app".to_string()),
+                in_use: false,
+                is_blank: true,
+                task_mode_active: false,
+                last_used: Instant::now(),
+            });
+        }
+
+        // Probing u1 silently borrows u0's unpinned slot and fails on offline tab.
+        // Regardless of failure/removal, u0 must NEVER see that slot still owned by "u0" with stale URL.
+        let _ = pool.probe_account_quota_inner("u1", true).await;
+        let slots = pool.tab_slots.lock().await;
+        for s in slots.iter() {
+            assert_ne!(
+                s.account_id, "u0",
+                "borrowed slot must not retain previous account ownership after cross-account probe failure"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

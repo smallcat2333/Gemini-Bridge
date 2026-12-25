@@ -93,7 +93,7 @@ async function run() {
   const mockState = {
     strategy: 'relay',
     auto_relay: true,
-    model_routes: { 'gemini-4-carbon': 'u1' },
+    model_routes: { 'gemini-web-auto': 'u0', '*': 'u1', 'gemini-4-carbon': 'u1' },
     patrol: {
       enabled: false,
       interval_secs: 600,
@@ -316,9 +316,12 @@ async function run() {
       switchTab('accounts', document.getElementById('navAccountsBtn'));
       await refreshStatus();
       await refreshAccounts();
-      // Switch to model_routing
+      // Switch to model_routing and save one route -> must preserve gemini-web-auto and *
       await setSchedulingStrategy('model_routing');
       const mrVisible = document.getElementById('modelRoutingBox').style.display !== 'none';
+      const neonSel = document.querySelector('#modelRouteGrid select[data-route-model="gemini-4-neon"]');
+      if (neonSel) neonSel.value = 'u0';
+      await saveModelRoutes();
       // Toggle patrol on
       await toggleQuotaPatrol();
       // Run patrol once
@@ -338,6 +341,10 @@ async function run() {
       };
     })()`);
     assert.equal(harnessResult.mrVisible, true, 'modelRoutingBox should be visible under model_routing');
+    assert.equal(mockState.model_routes['gemini-web-auto'], 'u0', 'saving one route must preserve gemini-web-auto default route');
+    assert.equal(mockState.model_routes['*'], 'u1', 'saving one route must preserve wildcard * route');
+    assert.equal(mockState.model_routes['gemini-4-carbon'], 'u1', 'saving one route must preserve existing carbon route');
+    assert.equal(mockState.model_routes['gemini-4-neon'], 'u0', 'newly edited neon route must be saved');
     assert.equal(harnessResult.kpiStrategy, '按模型分流');
     assert.equal(harnessResult.patrolBtn, '主动巡检: 开');
     assert.ok(harnessResult.alertItems >= 1, 'alert list should render items');
@@ -345,7 +352,7 @@ async function run() {
     assert.equal(harnessResult.overflowDesktop, false, 'harness desktop view has horizontal overflow');
     await cdp.screenshot(path.join(evidenceDir, 'harness_accounts_desktop.png'));
 
-    // Acknowledge alerts and verify narrow viewport (820x720)
+    // Acknowledge alerts, then inject a new background patrol alert and verify periodic polling updates the accounts page automatically (P1 #6)
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 820, height: 720, deviceScaleFactor: 1, mobile: false });
     await new Promise((r) => setTimeout(r, 300));
     const narrowResult = await cdp.evalJson(`(async () => {
@@ -357,6 +364,35 @@ async function run() {
     })()`);
     assert.equal(narrowResult.alertBadge, '告警已全部处理');
     assert.equal(narrowResult.overflowNarrow, false, 'harness narrow view has horizontal overflow');
+
+    // Simulate background patrol discovering a new exhaustion while user stays on tab-accounts
+    mockState.alerts.unshift({
+      id: 'al-bg-2',
+      ts: Math.floor(Date.now() / 1000),
+      level: 'error',
+      kind: 'exhausted',
+      account_id: 'u1',
+      account_display: 'bob@example.com',
+      model: null,
+      message: '账号 bob@example.com 后台巡检发现配额耗尽',
+      reset_hint: '约 1 小时后重置',
+      acknowledged: false,
+    });
+    mockState.patrol.unacknowledged_alert_count = 1;
+    // Wait up to 4s for the 2.5s status/accounts polling timer to automatically update the alert bar without manual click
+    let bgSynced = false;
+    for (let i = 0; i < 16; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      const snap = await cdp.evalJson(`({
+        badge: document.getElementById('quotaAlertBadge').textContent,
+        headline: document.getElementById('quotaAlertHeadline').textContent,
+      })`);
+      if (snap.badge.includes('1 条未读告警') && snap.headline.includes('后台巡检发现配额耗尽')) {
+        bgSynced = true;
+        break;
+      }
+    }
+    assert.equal(bgSynced, true, 'active accounts tab must automatically sync background patrol alerts via polling');
     await cdp.screenshot(path.join(evidenceDir, 'harness_accounts_narrow.png'));
 
     assert.equal(cdp.exceptions.length, 0, `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);

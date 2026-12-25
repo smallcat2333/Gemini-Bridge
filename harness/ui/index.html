@@ -3226,6 +3226,9 @@ function formatModelQuotaBadge(m) {
   if (st === 'upgrade_required') {
     return `<span class="badge idle" style="margin:2px 4px 2px 0;" title="${esc(tip)}">${esc(name)} · 需升级</span>`;
   }
+  if (st === 'unknown') {
+    return `<span class="badge idle" style="margin:2px 4px 2px 0;" title="${esc(tip)}">${esc(name)} · 待确认</span>`;
+  }
   return `<span class="badge fail" style="margin:2px 4px 2px 0;" title="${esc(tip)}">✗ ${esc(name)} · 限额</span>`;
 }
 
@@ -3252,7 +3255,9 @@ function renderQuotaDetailPanel(accounts, focusId = null) {
           const st = m.status || 'available';
           const badge = st === 'available'
             ? '<span class="badge pass">可用</span>'
-            : (st === 'upgrade_required' ? '<span class="badge idle">需升级</span>' : '<span class="badge fail">已达限额</span>');
+            : (st === 'upgrade_required'
+              ? '<span class="badge idle">需升级</span>'
+              : (st === 'unknown' ? '<span class="badge idle">待确认</span>' : '<span class="badge fail">已达限额</span>'));
           return `<div style="padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);">` +
             `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong>${esc(name)}</strong>${badge}</div>` +
             `<div class="mono muted" style="font-size:11px;margin-top:2px;">${esc(m.model_id || '')}</div>` +
@@ -3313,11 +3318,27 @@ function renderStrategyPanel() {
     return;
   }
   box.style.display = 'block';
-  const models = (lastSupportedModels || []).filter(m => m.id !== 'gemini-web-auto');
+  const baseModels = (lastSupportedModels || []).slice();
+  const seenIds = new Set(baseModels.map(m => m.id));
+  if (!seenIds.has('gemini-web-auto')) {
+    baseModels.push({ id: 'gemini-web-auto', description: '默认模型 (gemini-web-auto)' });
+    seenIds.add('gemini-web-auto');
+  }
+  if (lastModelRoutes && typeof lastModelRoutes === 'object') {
+    for (const k of Object.keys(lastModelRoutes)) {
+      if (!seenIds.has(k)) {
+        baseModels.push({ id: k, description: k === '*' ? '全局默认通配 (*)' : k });
+        seenIds.add(k);
+      }
+    }
+  }
   const activeEl = document.activeElement;
   if (activeEl && grid.contains(activeEl)) return;
-  grid.innerHTML = models.map(m => {
+  grid.innerHTML = baseModels.map(m => {
     const bound = (lastModelRoutes && lastModelRoutes[m.id]) || '';
+    const displayLabel = m.id === 'gemini-web-auto'
+      ? 'gemini-web-auto (默认)'
+      : (m.id === '*' ? '* (全局通配)' : m.id);
     const opts = [
       `<option value="">默认 / 按优先级</option>`,
       ...(lastAccountsSnapshot || []).map(a =>
@@ -3326,7 +3347,7 @@ function renderStrategyPanel() {
     ].join('');
     return `
       <div class="model-route-row">
-        <span class="mono">${esc(m.id)}</span>
+        <span class="mono">${esc(displayLabel)}</span>
         <select data-route-model="${esc(m.id)}" style="font-size:12px;max-width:190px;">${opts}</select>
       </div>
     `;
@@ -3463,12 +3484,16 @@ async function setSchedulingStrategy(strategy) {
 
 async function saveModelRoutes() {
   const grid = document.getElementById('modelRouteGrid');
-  const routes = {};
+  // Preserve any existing routes (e.g. default `gemini-web-auto`, wildcard `*`, or API-configured keys)
+  // that may not be currently rendered, only updating or clearing visible route controls.
+  const routes = { ...(lastModelRoutes || {}) };
   if (grid) {
     grid.querySelectorAll('select[data-route-model]').forEach(sel => {
       const modelId = sel.dataset.routeModel;
       const accId = (sel.value || '').trim();
-      if (modelId && accId) routes[modelId] = accId;
+      if (!modelId) return;
+      if (accId) routes[modelId] = accId;
+      else delete routes[modelId];
     });
   }
   try {
@@ -3477,7 +3502,8 @@ async function saveModelRoutes() {
       model_routes: routes,
     });
     if (r.ok) {
-      lastModelRoutes = routes;
+      const d = JSON.parse(r.body || '{}');
+      lastModelRoutes = (d.model_routes && typeof d.model_routes === 'object') ? d.model_routes : routes;
       showToast('已保存按模型分流映射规则并持久化', 'ok');
       refreshAccounts();
     } else {
@@ -3561,7 +3587,11 @@ async function ackQuotaAlerts(alertId) {
   } catch (e) { showToast('确认告警失败: ' + e, 'err'); }
 }
 
+let refreshingAccountsInFlight = false;
+
 async function refreshAccounts() {
+  if (refreshingAccountsInFlight) return;
+  refreshingAccountsInFlight = true;
   try {
     const r = await gwFetch('GET', '/api/accounts');
     const d = JSON.parse(r.body);
@@ -3679,6 +3709,9 @@ async function refreshAccounts() {
     }).join('');
     renderQuotaDetailPanel(list, focusedQuotaAccountId);
   } catch (_) {}
+  finally {
+    refreshingAccountsInFlight = false;
+  }
 }
 
 async function toggleAutoRelay() {
@@ -4793,10 +4826,18 @@ async function toggleMinimizeToTray() {
   );
 }
 
+function isAccountsTabActive() {
+  const el = document.getElementById('tab-accounts');
+  return Boolean(el && el.classList.contains('active'));
+}
+
 function startStatusPolling() {
   if (statusPollTimer) return;
   statusPollTimer = setInterval(() => {
-    if (!document.hidden) refreshStatus();
+    if (!document.hidden) {
+      refreshStatus();
+      if (isAccountsTabActive()) refreshAccounts();
+    }
   }, 2500);
 }
 
@@ -4869,6 +4910,7 @@ async function init() {
   await listen('window-restored-from-tray', () => {
     startStatusPolling();
     refreshStatus();
+    if (isAccountsTabActive()) refreshAccounts();
   });
   await listen('window-hidden-to-tray', () => {
     stopStatusPolling();
@@ -4879,6 +4921,7 @@ async function init() {
     } else {
       startStatusPolling();
       refreshStatus();
+      if (isAccountsTabActive()) refreshAccounts();
     }
   });
   await listen('cli-event', (ev) => {

@@ -714,6 +714,9 @@ pub struct AccountManager {
     path: PathBuf,
     default_cooldown_secs: u64,
     inner: Mutex<ManagerInner>,
+    /// Strictly serializes atomic disk writes (lock order: `persist_lock` -> `inner`, never reversed)
+    /// so concurrent mutations can never overwrite a newer in-memory state with an older snapshot.
+    persist_lock: Mutex<()>,
 }
 
 impl AccountManager {
@@ -844,6 +847,7 @@ impl AccountManager {
             path,
             default_cooldown_secs: default_cooldown_secs.max(60),
             inner: Mutex::new(inner),
+            persist_lock: Mutex::new(()),
         };
         mgr.save_best_effort();
         mgr
@@ -1561,16 +1565,76 @@ impl AccountManager {
                         ));
                     }
 
-                    // 1. Check account-wide limit banners
-                    let mut banner_hit: Option<(String, Option<String>, u64)> = None;
+                    let has_available_model = report.models.iter().any(|m| m.status == "available");
+                    let limited_model_ids: Vec<String> = report
+                        .models
+                        .iter()
+                        .filter(|m| {
+                            (m.status == "limited" || m.status == "disabled")
+                                && !m.model_id.trim().is_empty()
+                                && m.model_id != "unknown"
+                        })
+                        .map(|m| m.model_id.clone())
+                        .collect();
+
+                    // 1. Classify quota banners: model-specific banners only restrict the target model(s)
+                    //    instead of blocking other healthy models on the same account.
+                    let mut account_wide_banner_hit: Option<(String, Option<String>, u64)> = None;
+                    let mut banner_limited_models: Vec<(String, String, Option<String>, u64)> =
+                        Vec::new();
                     for b in &report.banners {
-                        if let Some(hit) = detect_quota_exhaustion(b) {
-                            banner_hit = Some(hit);
-                            break;
+                        let Some((summary, hint, secs)) = detect_quota_exhaustion(b) else {
+                            continue;
+                        };
+                        if let Some(target_model) = detect_banner_target_model(b, &report) {
+                            banner_limited_models.push((target_model, summary, hint, secs));
+                        } else if has_available_model && !limited_model_ids.is_empty() {
+                            for m_id in &limited_model_ids {
+                                banner_limited_models.push((
+                                    m_id.clone(),
+                                    summary.clone(),
+                                    hint.clone(),
+                                    secs,
+                                ));
+                            }
+                        } else if account_wide_banner_hit.is_none() {
+                            account_wide_banner_hit = Some((summary, hint, secs));
                         }
                     }
 
-                    if let Some((summary, hint, secs)) = banner_hit {
+                    for (model_id, summary, hint, secs) in banner_limited_models {
+                        let cd_secs = if secs > 0 { secs } else { default_cd };
+                        let was_limited = acc
+                            .exhausted_models
+                            .get(&model_id)
+                            .is_some_and(|e| e.until > now);
+                        let eff_hint = hint.or_else(|| report.reset_hint.clone());
+                        acc.exhausted_models.insert(
+                            model_id.clone(),
+                            ExhaustedModelEntry {
+                                until: now + Duration::from_secs(cd_secs),
+                                until_ts: now_ts.saturating_add(cd_secs),
+                                reset_hint: eff_hint.clone(),
+                            },
+                        );
+                        acc.reset_hint = eff_hint.clone();
+                        acc.last_error = Some(summary.clone());
+                        if !was_limited {
+                            pending_alerts.push((
+                                QuotaAlertLevel::Warn,
+                                QuotaAlertKind::ModelLimited,
+                                account_id.to_string(),
+                                disp.clone(),
+                                Some(model_id.clone()),
+                                format!(
+                                    "账号 {disp} 的模型 {model_id} 巡检发现受限（冷却 {cd_secs}s）：{summary}"
+                                ),
+                                eff_hint,
+                            ));
+                        }
+                    }
+
+                    if let Some((summary, hint, secs)) = account_wide_banner_hit {
                         let cd_secs = if secs > 0 { secs } else { default_cd };
                         acc.status = AccountStatus::Exhausted;
                         acc.cooldown_until = Some(now + Duration::from_secs(cd_secs));
@@ -1588,8 +1652,9 @@ impl AccountManager {
                                 acc.reset_hint.clone(),
                             ));
                         }
-                    } else if had_account_cd {
-                        // Probe succeeded cleanly without any account-wide limit banner -> recovered!
+                    } else if had_account_cd && has_available_model {
+                        // Only clear unexpired account-wide cooldown when probe positively confirms
+                        // at least one available model in an expanded picker without limit banners.
                         acc.cooldown_until = None;
                         acc.cooldown_until_ts = None;
                         acc.last_error = None;
@@ -1604,16 +1669,16 @@ impl AccountManager {
                         ));
                     }
 
-                    // 2. Check per-model limit / recovery transitions
+                    // 2. Check per-model limit / recovery transitions (ignore `unknown` entries).
                     for m in &report.models {
-                        if m.model_id == "unknown" || m.model_id.trim().is_empty() {
+                        if m.model_id == "unknown"
+                            || m.model_id == "gemini-web-auto"
+                            || m.model_id.trim().is_empty()
+                        {
                             continue;
                         }
                         if m.status == "limited" || m.status == "disabled" {
-                            let parsed = m
-                                .note
-                                .as_deref()
-                                .and_then(detect_quota_exhaustion);
+                            let parsed = m.note.as_deref().and_then(detect_quota_exhaustion);
                             let (hint, secs) = match parsed {
                                 Some((_, h, s)) => (h, if s > 0 { s } else { default_cd }),
                                 None => (m.note.clone(), default_cd),
@@ -1818,6 +1883,7 @@ impl AccountManager {
     }
 
     fn save_best_effort(&self) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let payload = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1849,6 +1915,66 @@ impl AccountManager {
             warn!("Failed to atomically persist accounts state to {}: {err}", self.path.display());
         }
     }
+}
+
+fn map_text_to_model_id(text: &str) -> Option<&'static str> {
+    let low = text.to_ascii_lowercase();
+    if low.contains("carbon") || low.contains("ultra") {
+        return Some("gemini-4-carbon");
+    }
+    if low.contains("hydrogen") || text.contains('氢') {
+        return Some("gemini-4-hydrogen");
+    }
+    if low.contains("neon")
+        || low.contains("thinking")
+        || low.contains("gemini pro")
+        || low.contains("for pro")
+        || low.contains("2.5 pro")
+        || low.contains("3 pro")
+        || low.contains("pro ")
+        || low.ends_with(" pro")
+        || text.contains("思考")
+    {
+        return Some("gemini-4-neon");
+    }
+    if low.contains("helium")
+        || low.contains("flash")
+        || low.contains("fast")
+        || text.contains("快速")
+        || text.contains('氦')
+    {
+        return Some("gemini-4-helium");
+    }
+    None
+}
+
+/// Determine whether a quota banner targets a specific model rather than the entire account.
+fn detect_banner_target_model(banner: &str, report: &AccountQuotaReport) -> Option<String> {
+    if let Some(id) = map_text_to_model_id(banner) {
+        return Some(id.to_string());
+    }
+    let low = banner.to_ascii_lowercase();
+    let mentions_this_model = banner.contains("此模型")
+        || banner.contains("该模型")
+        || low.contains("this model")
+        || low.contains("selected model")
+        || low.contains("current model");
+    if mentions_this_model {
+        if let Some(ref active) = report.active_model {
+            if let Some(id) = map_text_to_model_id(active) {
+                return Some(id.to_string());
+            }
+        }
+        if let Some(lim) = report.models.iter().find(|m| {
+            (m.status == "limited" || m.status == "disabled")
+                && !m.model_id.trim().is_empty()
+                && m.model_id != "unknown"
+                && m.model_id != "gemini-web-auto"
+        }) {
+            return Some(lim.model_id.clone());
+        }
+    }
+    None
 }
 
 pub fn extract_authuser_from_url(url: &str) -> Option<u32> {
@@ -2278,6 +2404,230 @@ mod tests {
         // Patrol interval validation
         assert!(mgr.set_patrol_config(Some(true), Some(10), None).is_err());
         assert!(mgr.set_patrol_config(Some(true), Some(120), Some(true)).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_never_regress_persisted_state() {
+        let dir = std::env::temp_dir().join(format!("gb_acc_conc_{}", Uuid::new_v4().simple()));
+        let path = dir.join("accounts.json");
+        let mgr = Arc::new(AccountManager::load_or_init(
+            Some(path.clone()),
+            &[0, 1, 2],
+            None,
+            true,
+            600,
+        ));
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let m = Arc::clone(&mgr);
+            handles.push(std::thread::spawn(move || {
+                for step in 0..15usize {
+                    match (tid + step) % 4 {
+                        0 => {
+                            let _ = m.update_scheduling(
+                                SchedulingStrategy::ModelRouting,
+                                Some(true),
+                                Some(HashMap::from([
+                                    ("gemini-web-auto".into(), "u0".into()),
+                                    ("gemini-4-carbon".into(), format!("u{}", step % 3)),
+                                ])),
+                            );
+                        }
+                        1 => {
+                            let _ = m.mark_quota_exhausted(
+                                "u1",
+                                "gemini-4-neon",
+                                "rate limit",
+                                None,
+                                900,
+                            );
+                        }
+                        2 => {
+                            let _ = m.set_patrol_config(Some(step % 2 == 0), Some(300), Some(true));
+                        }
+                        _ => {
+                            let _ = m.reset_quota(Some("u1"));
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        // Final reloaded disk state must exactly match final in-memory state
+        let expected_strategy = mgr.strategy();
+        let expected_routes = mgr.model_routes();
+        let expected_patrol = mgr.patrol_config();
+        let expected_u1_ex = mgr
+            .list_snapshots()
+            .into_iter()
+            .find(|a| a.id == "u1")
+            .unwrap()
+            .exhausted_models;
+
+        let reloaded = AccountManager::load_or_init(Some(path.clone()), &[], None, true, 600);
+        assert_eq!(reloaded.strategy(), expected_strategy);
+        assert_eq!(reloaded.model_routes(), expected_routes);
+        assert_eq!(reloaded.patrol_config(), expected_patrol);
+        let reloaded_u1_ex = reloaded
+            .list_snapshots()
+            .into_iter()
+            .find(|a| a.id == "u1")
+            .unwrap()
+            .exhausted_models;
+        assert_eq!(reloaded_u1_ex, expected_u1_ex);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_or_unknown_probe_never_clears_active_cooldown() {
+        let dir = std::env::temp_dir().join(format!("gb_acc_unk_{}", Uuid::new_v4().simple()));
+        let path = dir.join("accounts.json");
+        let mgr = AccountManager::load_or_init(Some(path.clone()), &[0], None, true, 600);
+
+        // Set account-wide cooldown AND per-model exhaustion
+        let _ = mgr.mark_quota_exhausted("u0", "gemini-web-auto", "account limit", None, 1800);
+        let _ = mgr.mark_quota_exhausted("u0", "gemini-4-carbon", "pro limit", None, 1800);
+
+        // Empty models report (e.g. menu didn't expand) must NOT clear unexpired cooldown or model limit
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Carbon".into()),
+                logged_in: true,
+                models: vec![],
+                banners: vec![],
+                reset_hint: None,
+                checked_at: now_unix_ts(),
+            },
+        );
+        let snap1 = mgr.list_snapshots().into_iter().next().unwrap();
+        assert_eq!(snap1.status, AccountStatus::Exhausted);
+        assert!(snap1.cooldown_remaining_secs > 1500);
+        assert_eq!(snap1.exhausted_models, vec!["gemini-4-carbon".to_string()]);
+
+        // Unknown-status model report (locked/unexpanded picker fallback) must also NOT clear cooldown
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Carbon".into()),
+                logged_in: true,
+                models: vec![ModelQuotaEntry {
+                    model_id: "gemini-4-carbon".into(),
+                    label: "Carbon".into(),
+                    status: "unknown".into(),
+                    note: Some("菜单未展开".into()),
+                }],
+                banners: vec![],
+                reset_hint: None,
+                checked_at: now_unix_ts(),
+            },
+        );
+        let snap2 = mgr.list_snapshots().into_iter().next().unwrap();
+        assert_eq!(snap2.status, AccountStatus::Exhausted);
+        assert!(snap2.cooldown_remaining_secs > 1500);
+        assert_eq!(snap2.exhausted_models, vec!["gemini-4-carbon".to_string()]);
+
+        // Positive `available` confirmation from expanded picker DOES recover both
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Carbon".into()),
+                logged_in: true,
+                models: vec![ModelQuotaEntry {
+                    model_id: "gemini-4-carbon".into(),
+                    label: "Carbon".into(),
+                    status: "available".into(),
+                    note: None,
+                }],
+                banners: vec![],
+                reset_hint: None,
+                checked_at: now_unix_ts(),
+            },
+        );
+        let snap3 = mgr.list_snapshots().into_iter().next().unwrap();
+        assert_eq!(snap3.status, AccountStatus::Ready);
+        assert_eq!(snap3.cooldown_remaining_secs, 0);
+        assert!(snap3.exhausted_models.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_specific_limit_banner_preserves_other_healthy_models() {
+        let dir = std::env::temp_dir().join(format!("gb_acc_banner_{}", Uuid::new_v4().simple()));
+        let path = dir.join("accounts.json");
+        let mgr = AccountManager::load_or_init(Some(path.clone()), &[0], None, true, 600);
+
+        // Banner specifically mentions Gemini Pro while Helium is available
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Gemini Pro".into()),
+                logged_in: true,
+                models: vec![
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-neon".into(),
+                        label: "Pro".into(),
+                        status: "limited".into(),
+                        note: Some("Limit resets in 2 hours".into()),
+                    },
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-helium".into(),
+                        label: "Helium Fast".into(),
+                        status: "available".into(),
+                        note: None,
+                    },
+                ],
+                banners: vec![
+                    "You've reached your limit for Gemini Pro. Limit resets in 2 hours.".into(),
+                ],
+                reset_hint: Some("约 2 小时后重置".into()),
+                checked_at: now_unix_ts(),
+            },
+        );
+
+        let snap = mgr.list_snapshots().into_iter().next().unwrap();
+        // Must be per-model Cooldown, NOT account-wide Exhausted!
+        assert_eq!(snap.status, AccountStatus::Cooldown);
+        assert_eq!(snap.cooldown_remaining_secs, 0);
+        assert!(snap.cooldown_until_ts.is_none());
+        assert_eq!(snap.exhausted_models, vec!["gemini-4-neon".to_string()]);
+        // gemini-4-neon is blocked on u0, while healthy gemini-4-helium stays selectable!
+        assert!(mgr.select_for_request("gemini-4-neon", None, &[]).is_none());
+        let ok_helium = mgr
+            .select_for_request("gemini-4-helium", None, &[])
+            .expect("healthy helium must remain selectable");
+        assert_eq!(ok_helium.id, "u0");
 
         let _ = fs::remove_dir_all(&dir);
     }
