@@ -1,13 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod client_config;
+mod single_instance;
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -24,6 +29,8 @@ struct AppState {
     cli_child: Mutex<Option<Child>>,
     logs: Mutex<VecDeque<String>>,
     http: reqwest::Client,
+    minimize_to_tray: AtomicBool,
+    is_exiting: AtomicBool,
 }
 
 impl AppState {
@@ -38,6 +45,8 @@ impl AppState {
             cli_child: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             http,
+            minimize_to_tray: AtomicBool::new(true),
+            is_exiting: AtomicBool::new(false),
         }
     }
 
@@ -112,6 +121,8 @@ struct GatewayStreamLinePayload {
 struct OpenBrowserArgs {
     gateway_port: u16,
     cdp_port: u16,
+    #[serde(default)]
+    api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,14 +294,15 @@ async fn open_chrome_browser(
     // 1. If the gateway is online, ask it to activate/unminimize the Gemini Web tab via CDP.
     let scheme = "http";
     let gw_url = format!("{scheme}://127.0.0.1:{}/api/browser/open", args.gateway_port);
-    if let Ok(resp) = state
-        .http
-        .post(&gw_url)
-        .timeout(Duration::from_millis(2200))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
+    let mut req = state.http.post(&gw_url).timeout(Duration::from_millis(2200));
+    if let Some(key) = args.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req
+            .header("Authorization", format!("Bearer {}", key.trim()))
+            .header("x-api-key", key.trim());
+    }
+    if let Ok(resp) = req.send().await {
+        let status = resp.status();
+        if status.is_success() {
             // Also nudge Chrome executable with the same profile so Windows brings the window in front.
             if let Ok(exe) = locate_browser_exe() {
                 let profile = default_chrome_profile_dir();
@@ -305,6 +317,9 @@ async fn open_chrome_browser(
                     .spawn();
             }
             return Ok("已激活 Gemini Web 浏览器窗口".to_string());
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("网关已启用 API Key 鉴权（401），请在控制台顶栏填写匹配的 API Key 后再试".to_string());
         }
         if let Ok(err_txt) = resp.text().await {
             if err_txt.contains("无头模式") || err_txt.contains("Headless") {
@@ -437,15 +452,17 @@ async fn stop_gateway(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<GatewayProcStatus, String> {
-    let mut stopped_managed = false;
-    {
+    let taken_child = {
         let mut guard = state.gateway_child.lock().await;
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stopped_managed = true;
-        }
-    }
+        guard.take()
+    };
+    let stopped_managed = if let Some(mut child) = taken_child {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        true
+    } else {
+        false
+    };
     *state.gateway_pid.lock().await = None;
 
     // If the gateway was running externally (unmanaged), also terminate external gemini-bridge.exe
@@ -703,16 +720,17 @@ async fn run_cli_task(
         }
     });
 
-    let exit_code = {
+    let taken_cli = {
         let mut guard = state.cli_child.lock().await;
-        if let Some(mut c) = guard.take() {
-            c.wait()
-                .await
-                .map(|s| s.code().unwrap_or(-1))
-                .unwrap_or(-1)
-        } else {
-            -1
-        }
+        guard.take()
+    };
+    let exit_code = if let Some(mut c) = taken_cli {
+        c.wait()
+            .await
+            .map(|s| s.code().unwrap_or(-1))
+            .unwrap_or(-1)
+    } else {
+        -1
     };
 
     let _ = out_task.await;
@@ -722,25 +740,200 @@ async fn run_cli_task(
 
 #[tauri::command]
 async fn stop_cli_task(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let mut guard = state.cli_child.lock().await;
-    if let Some(mut c) = guard.take() {
+    let taken = {
+        let mut guard = state.cli_child.lock().await;
+        guard.take()
+    };
+    if let Some(mut c) = taken {
         let _ = c.kill().await;
     }
     Ok(())
 }
 
+#[tauri::command]
+fn set_minimize_to_tray(state: State<'_, Arc<AppState>>, enabled: bool) -> bool {
+    state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+    enabled
+}
+
+#[tauri::command]
+fn get_minimize_to_tray(state: State<'_, Arc<AppState>>) -> bool {
+    state.minimize_to_tray.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    restore_main_window(&app);
+}
+
+#[tauri::command]
+fn hide_to_tray(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+        let _ = window.emit("window-hidden-to-tray", true);
+    }
+}
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("window-restored-from-tray", true);
+    }
+}
+
+fn kill_managed_children_nonblocking(state: &Arc<AppState>) {
+    let gw = state
+        .gateway_child
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(mut child) = gw {
+        let _ = child.start_kill();
+    }
+    let cli = state.cli_child.try_lock().ok().and_then(|mut g| g.take());
+    if let Some(mut child) = cli {
+        let _ = child.start_kill();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let clients_item =
+        MenuItem::with_id(app, "tray_clients", "打开客户端接入中心", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let start_gw_item = MenuItem::with_id(app, "tray_start_gw", "启动网关", true, None::<&str>)?;
+    let stop_gw_item = MenuItem::with_id(app, "tray_stop_gw", "停止网关", true, None::<&str>)?;
+    let browser_item =
+        MenuItem::with_id(app, "tray_open_browser", "打开浏览器", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "tray_quit",
+        "退出控制台（停止托管网关）",
+        true,
+        None::<&str>,
+    )?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &clients_item,
+            &sep1,
+            &start_gw_item,
+            &stop_gw_item,
+            &browser_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
+
+    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned());
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("Gemini Bridge · Desktop Harness")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => restore_main_window(app),
+            "tray_clients" => {
+                restore_main_window(app);
+                let _ = app.emit("tray-navigate", "clients");
+            }
+            "tray_start_gw" => {
+                let _ = app.emit("tray-action", "start-gateway");
+            }
+            "tray_stop_gw" => {
+                let _ = app.emit("tray-action", "stop-gateway");
+            }
+            "tray_open_browser" => {
+                let _ = app.emit("tray-action", "open-browser");
+            }
+            "tray_quit" => {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    state.is_exiting.store(true, Ordering::SeqCst);
+                    kill_managed_children_nonblocking(state.inner());
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                restore_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = tray_icon {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
+    let mut single_guard = match single_instance::acquire_default() {
+        Ok(single_instance::AcquireOutcome::Primary(guard)) => Some(guard),
+        Ok(single_instance::AcquireOutcome::AlreadyRunning { .. }) => {
+            return;
+        }
+        Err(err) => {
+            eprintln!("[harness] single-instance guard init warning: {err}");
+            None
+        }
+    };
+
     let state = Arc::new(AppState::new());
     let state_for_exit = Arc::clone(&state);
+    let state_for_window = Arc::clone(&state);
 
     let app = tauri::Builder::default()
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = appearance::apply(&window, true);
                 let _ = appearance::refresh(&window);
             }
+            if let Err(err) = setup_system_tray(app) {
+                eprintln!("[harness] system tray setup failed: {err}");
+            }
+            if let Some(guard) = single_guard.as_mut() {
+                let handle = app.handle().clone();
+                guard.spawn_activation_listener(move || {
+                    restore_main_window(&handle);
+                });
+            }
+            if let Some(guard) = single_guard.take() {
+                app.manage(guard);
+            }
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if !state_for_window.is_exiting.load(Ordering::SeqCst)
+                        && state_for_window.minimize_to_tray.load(Ordering::SeqCst)
+                    {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let _ = window.emit("window-hidden-to-tray", true);
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_env_info,
@@ -754,6 +947,13 @@ fn main() {
             gateway_http_stream,
             run_cli_task,
             stop_cli_task,
+            set_minimize_to_tray,
+            get_minimize_to_tray,
+            show_main_window,
+            hide_to_tray,
+            client_config::inspect_client_configs,
+            client_config::install_pi_config_local,
+            client_config::install_claude_code_config,
             appearance::set_window_glass,
         ])
         .build(tauri::generate_context!())
@@ -761,16 +961,7 @@ fn main() {
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            if let Ok(mut guard) = state_for_exit.gateway_child.try_lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.start_kill();
-                }
-            }
-            if let Ok(mut guard) = state_for_exit.cli_child.try_lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.start_kill();
-                }
-            }
+            kill_managed_children_nonblocking(&state_for_exit);
         }
     });
 }
