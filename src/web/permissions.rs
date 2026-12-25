@@ -137,13 +137,44 @@ struct PendingProjectedPermission {
     tx: oneshot::Sender<PermissionDecision>,
 }
 
+struct PendingPermissionGuard {
+    pending: std::sync::Arc<Mutex<HashMap<String, PendingProjectedPermission>>>,
+    id: String,
+    armed: bool,
+}
+
+impl PendingPermissionGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingPermissionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.pending.try_lock() {
+            guard.remove(&self.id);
+        } else {
+            let pending = std::sync::Arc::clone(&self.pending);
+            let id = self.id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    pending.lock().await.remove(&id);
+                });
+            }
+        }
+    }
+}
+
 /// Central policy & projection broker shared between `WebPool` and HTTP management routes.
 /// - Supports 0ms runtime hot-switching of `PermissionMode` from Harness UI.
 /// - Executes instant synchronous decisions in `Bypass` / `Deny` / `FailFast` modes.
 /// - Pre-wires async `oneshot` suspension queue for Phase 2 `Project` mode.
 pub struct PermissionBroker {
     mode: RwLock<PermissionMode>,
-    pending: Mutex<HashMap<String, PendingProjectedPermission>>,
+    pending: std::sync::Arc<Mutex<HashMap<String, PendingProjectedPermission>>>,
     audit_log: Mutex<VecDeque<PermissionAuditEntry>>,
     pub auto_approved_total: AtomicU64,
     pub auto_skipped_total: AtomicU64,
@@ -153,7 +184,7 @@ impl PermissionBroker {
     pub fn new(initial_mode: PermissionMode) -> Self {
         Self {
             mode: RwLock::new(initial_mode),
-            pending: Mutex::new(HashMap::new()),
+            pending: std::sync::Arc::new(Mutex::new(HashMap::new())),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_PERMISSION_AUDIT_HISTORY)),
             auto_approved_total: AtomicU64::new(0),
             auto_skipped_total: AtomicU64::new(0),
@@ -213,6 +244,11 @@ impl PermissionBroker {
         }
     }
 
+    /// Cancel and remove a suspended `Project` permission prompt (e.g. when the SSE client disconnects).
+    pub async fn cancel_projected(&self, prompt_id: &str) -> bool {
+        self.pending.lock().await.remove(prompt_id).is_some()
+    }
+
     /// Resolve a detected permission card according to `effective_mode`.
     pub async fn resolve(
         &self,
@@ -236,11 +272,20 @@ impl PermissionBroker {
                     let mut guard = self.pending.lock().await;
                     guard.insert(id.clone(), PendingProjectedPermission { prompt, tx });
                 }
+                let mut cleanup_guard = PendingPermissionGuard {
+                    pending: std::sync::Arc::clone(&self.pending),
+                    id: id.clone(),
+                    armed: true,
+                };
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout(remaining, rx).await {
-                    Ok(Ok(decision)) => Ok(decision),
+                    Ok(Ok(decision)) => {
+                        cleanup_guard.disarm();
+                        Ok(decision)
+                    }
                     _ => {
                         self.pending.lock().await.remove(&id);
+                        cleanup_guard.disarm();
                         Err(BridgeError::Blocked {
                             reason: kind_str,
                             detail: format!("权限投射等待审批超时: {fallback_detail}"),
@@ -419,5 +464,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BridgeError::Blocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn dropping_projected_permission_wait_cleans_up_pending_entry() {
+        use std::time::Duration;
+        let broker = std::sync::Arc::new(PermissionBroker::new(PermissionMode::Project));
+        let prompt = build_permission_prompt(
+            0,
+            Some("sess-cancel".into()),
+            "tab-1",
+            "命令执行".into(),
+            "Run cargo test".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        let prompt_id = prompt.id.clone();
+
+        let broker_task = std::sync::Arc::clone(&broker);
+        let waiter = tokio::spawn(async move {
+            broker_task
+                .resolve(
+                    PermissionMode::Project,
+                    prompt,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(broker.pending_count().await, 1);
+
+        waiter.abort();
+        let _ = waiter.await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(broker.pending_count().await, 0);
+        assert!(
+            !broker
+                .submit_projected_decision(&prompt_id, PermissionDecision::Allow)
+                .await,
+            "cancelled pending permission must no longer accept decisions"
+        );
     }
 }

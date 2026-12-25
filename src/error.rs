@@ -8,6 +8,9 @@ pub enum BridgeError {
     #[error("Operation timed out: {0}")]
     Timeout(String),
 
+    #[error("Request cancelled: {0}")]
+    Cancelled(String),
+
     #[error("User confirmation required ({reason}): {detail}")]
     Blocked { reason: String, detail: String },
 
@@ -43,6 +46,7 @@ impl BridgeError {
             BridgeError::Timeout(_) => 2,
             BridgeError::Blocked { .. } | BridgeError::LoginRequired(_) => 3,
             BridgeError::QuotaExhausted { .. } => 4,
+            BridgeError::Cancelled(_) => 130,
             _ => 1,
         }
     }
@@ -51,6 +55,7 @@ impl BridgeError {
         match self {
             BridgeError::WindowNotFound(_) => "WINDOW_NOT_FOUND",
             BridgeError::Timeout(_) => "TIMEOUT",
+            BridgeError::Cancelled(_) => "CLIENT_CANCELLED",
             BridgeError::Blocked { .. } => "BLOCKED",
             BridgeError::LoginRequired(_) => "LOGIN_REQUIRED",
             BridgeError::QuotaExhausted { .. } => "QUOTA_EXHAUSTED",
