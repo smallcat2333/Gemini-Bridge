@@ -14,8 +14,9 @@ fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
 function resolveGatewayBinary() {
   const candidates = [
     process.env.GB_BIN,
-    path.resolve(WORKTREE_ROOT, 'target-tt131', 'debug', 'gemini-bridge.exe'),
     path.resolve(WORKTREE_ROOT, 'target', 'debug', 'gemini-bridge.exe'),
+    path.resolve(WORKTREE_ROOT, '..', '..', 'target', 'debug', 'gemini-bridge.exe'),
+    path.resolve(WORKTREE_ROOT, 'target-tt131', 'debug', 'gemini-bridge.exe'),
   ].filter(Boolean);
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
