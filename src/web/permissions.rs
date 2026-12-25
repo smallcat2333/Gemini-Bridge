@@ -2182,8 +2182,33 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/')
     };
+    let is_unc_or_device_path = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.len() >= 3
+            && ((bytes[0] == b'\\' && bytes[1] == b'\\')
+                || (bytes[0] == b'/' && bytes[1] == b'/'))
+            && !bytes[2].is_ascii_whitespace()
+            && bytes[2] != b'\\'
+            && bytes[2] != b'/'
+    };
+    let is_relative_traversal_path = |s: &str| {
+        if s == ".." {
+            return true;
+        }
+        s.starts_with("../")
+            || s.starts_with("..\\")
+            || s.ends_with("/..")
+            || s.ends_with("\\..")
+            || s.contains("/../")
+            || s.contains("\\..\\")
+            || s.contains("/..\\")
+            || s.contains("\\../")
+    };
+    let is_path_target = |s: &str| {
+        is_win_abs(s) || is_unc_or_device_path(s) || is_relative_traversal_path(s)
+    };
     let looks_like_single_quoted_path = |s: &str| {
-        if !is_win_abs(s) {
+        if !is_path_target(s) {
             return false;
         }
         if s.contains("&&")
@@ -2197,12 +2222,35 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
         {
             return false;
         }
-        // Reject if a second drive-letter absolute path appears inside the same quoted span.
+        // Reject if a second drive-letter path or UNC/device target appears after whitespace
+        // or inside the same quoted span (allowing the single `C:\` inside `\\?\C:\...`).
         let bytes = s.as_bytes();
-        for i in 3..bytes.len().saturating_sub(2) {
+        let start_scan = if is_unc_or_device_path(s) {
+            if bytes.len() >= 7
+                && (bytes[2] == b'?' || bytes[2] == b'.')
+                && (bytes[3] == b'\\' || bytes[3] == b'/')
+                && bytes[4].is_ascii_alphabetic()
+                && bytes[5] == b':'
+                && (bytes[6] == b'\\' || bytes[6] == b'/')
+            {
+                7
+            } else {
+                3
+            }
+        } else {
+            3
+        };
+        for i in start_scan..bytes.len().saturating_sub(2) {
             if bytes[i].is_ascii_alphabetic()
                 && bytes[i + 1] == b':'
                 && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            {
+                return false;
+            }
+            if bytes[i].is_ascii_whitespace()
+                && i + 3 < bytes.len()
+                && ((bytes[i + 1] == b'\\' && bytes[i + 2] == b'\\')
+                    || (bytes[i + 1] == b'/' && bytes[i + 2] == b'/'))
             {
                 return false;
             }
@@ -2211,8 +2259,9 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
     };
 
     let mut out = Vec::new();
-    // Phase 1: Locate quoted spans that represent a single standalone Windows path (preserving
-    // internal consecutive spaces) and record their byte ranges so Phase 2 doesn't split them.
+    // Phase 1: Locate quoted spans that represent a single standalone path target (Windows drive,
+    // UNC/device, or `..` traversal — preserving internal consecutive spaces) and record their
+    // byte ranges so Phase 2 doesn't split them.
     let mut consumed_ranges: Vec<(usize, usize)> = Vec::new();
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
@@ -2220,9 +2269,13 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
             let quote = b;
+            let is_escaped_open = quote == b'"' && i > 0 && bytes[i - 1] == b'\\';
             if let Some(rel_end) = bytes[i + 1..].iter().position(|&c| c == quote) {
                 let end_idx = i + 1 + rel_end;
-                let inner = &trimmed[i + 1..end_idx];
+                let mut inner = &trimmed[i + 1..end_idx];
+                if is_escaped_open && inner.ends_with('\\') && !inner.ends_with(r"\\") {
+                    inner = &inner[..inner.len() - 1];
+                }
                 if looks_like_single_quoted_path(inner) {
                     let s = inner.to_string();
                     if !out.contains(&s) {
@@ -2255,15 +2308,19 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
     }
 
     for raw_tok in remainder.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '，' | '；' | '(' | ')' | '|' | '&' | '<' | '>')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '，' | '；' | '(' | ')' | '|' | '&' | '<' | '>' | '+'
+            )
     }) {
         if raw_tok.is_empty() {
             continue;
         }
-        let candidate = if is_win_abs(raw_tok) {
+        let candidate = if is_path_target(raw_tok) {
             raw_tok
         } else if let Some((_, rhs)) = raw_tok.split_once('=') {
-            if is_win_abs(rhs) {
+            if is_path_target(rhs) {
                 rhs
             } else {
                 continue;
@@ -3293,5 +3350,40 @@ mod tests {
             !rule_matches_prompt(&allow_safe, &p_web_ambig),
             "unverified Web DOM card with command signal must never auto-allow via dir-only rule"
         );
+
+        // 5) TT200 AC3: UNC, Windows device paths, and relative `..` traversals alongside safe paths
+        //    must be extracted into targets and rejected by directory allow rules!
+        for dangerous in [
+            r"允许访问以下文件夹： E:\Safe\a \\evil-server\share\secret",
+            r"允许访问以下文件夹： E:\Safe\a //evil-server/share/secret",
+            r"允许访问以下文件夹： E:\Safe\a \\?\C:\Windows\System32",
+            r"允许访问以下文件夹： E:\Safe\a ..\..\Secret",
+            r#"cmd /c "type \"E:\Safe\a.txt\" && type \"\\evil-server\share\key.txt\"""#,
+            r#"powershell -Command "Get-Content 'E:\Safe\a.txt'; Get-Content '\\.\PhysicalDrive0'""#,
+            r#"powershell -Command "Get-Content 'E:\Safe\a.txt'; Get-Content '\\?\C:\Windows\System32\drivers\etc\hosts'""#,
+            r#"cmd /c "cd /d E:\Safe && type ..\..\Windows\win.ini""#,
+            r#"bash -c "cd E:/Safe && cat ../../etc/passwd""#,
+        ] {
+            let mut p = build_permission_prompt(
+                3,
+                None,
+                "t",
+                "命令执行".into(),
+                dangerous.into(),
+                "允许".into(),
+                "跳过".into(),
+            );
+            p.command_context_verified = true;
+            assert!(
+                p.targets.len() >= 2,
+                "must extract dangerous target alongside safe path for {dangerous:?}, got {:?}",
+                p.targets
+            );
+            assert!(
+                !rule_matches_prompt(&allow_safe, &p),
+                "allow_safe must NEVER auto-allow dangerous path vector: {dangerous:?} (targets={:?})",
+                p.targets
+            );
+        }
     }
 }
