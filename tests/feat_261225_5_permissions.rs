@@ -485,6 +485,81 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
     assert_eq!(dec_val["decision"], "allow");
     assert_eq!(dec_val["saved_rule"]["path_prefix"], "E:\\SafeWorkspace2\\other");
 
+    // 5b. RV438 P1 #1: RunCommand save_rule MUST preserve command_pattern and NEVER allow other commands in same dir
+    let sim_cmd_1 = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "cargo test --manifest-path E:\\CmdDir\\Cargo.toml",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_1),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd1_id = serde_json::from_str::<Value>(&body).unwrap()["prompt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{cmd1_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"allow","save_rule":{}}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd_dec_val: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        cmd_dec_val["saved_rule"]["command_pattern"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cargo test"),
+        "command save_rule must retain command_pattern: {cmd_dec_val}"
+    );
+    // A DIFFERENT command mentioning the same directory E:\CmdDir must NOT be auto-allowed!
+    let sim_cmd_2 = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "rm -rf E:\\CmdDir\\Cargo.toml",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_2),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd2_val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        cmd2_val["pending"], true,
+        "different command in same dir must NOT be auto-allowed by previous command rule"
+    );
+    let cmd2_id = cmd2_val["prompt"]["id"].as_str().unwrap().to_string();
+    // Unknown scope in save_rule must NOT create a wildcard rule
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{cmd2_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"skip","save_rule":{"scope":"bogus_scope"}}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd2_dec: Value = serde_json::from_str(&body).unwrap();
+    assert!(cmd2_dec["saved_rule"].is_null());
+    assert!(cmd2_dec["rule_error"].as_str().is_some());
+
     // 6. AC2: Config validation + timeout auto-skip closed loop
     let (st_bad_cfg, _) = raw_http(
         gw.port,
@@ -547,7 +622,7 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
     let (st, audit_manual_body) = raw_http(
         gw.port,
         "GET",
-        "/api/permissions/audit?source=manual&decision=allow",
+        "/api/permissions/audit?source=manual&decision=allow&q=SafeWorkspace2",
         &[auth_bearer],
         None,
     )
@@ -623,7 +698,7 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
     assert_eq!(st, 200);
     let rules_after_val: Value = serde_json::from_str(&rules_after).unwrap();
     let rules_arr = rules_after_val["rules"].as_array().unwrap();
-    assert_eq!(rules_arr.len(), 3);
+    assert_eq!(rules_arr.len(), 4);
     let updated_entry = rules_arr
         .iter()
         .find(|r| r["id"] == allow_rule_id)

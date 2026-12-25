@@ -23,13 +23,15 @@ WORKTREE_ROOT = REPO_ROOT.parents[1]
 
 def find_gateway_bin() -> Path:
     candidates = [
+        REPO_ROOT / "target" / "tt177" / "debug" / "gemini-bridge.exe",
         WORKTREE_ROOT / "target" / "debug" / "gemini-bridge.exe",
         REPO_ROOT / "target" / "debug" / "gemini-bridge.exe",
         REPO_ROOT / "target" / "release" / "gemini-bridge.exe",
     ]
-    for c in candidates:
-        if c.exists():
-            return c
+    existing = [c for c in candidates if c.exists()]
+    if existing:
+        existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return existing[0]
     raise FileNotFoundError(f"gemini-bridge.exe not found in {candidates}")
 
 
@@ -360,21 +362,44 @@ def test_prototype_and_formal_ui():
             page.wait_for_selector("[data-testid='perm-pending-card']", timeout=5000)
             page.screenshot(path=str(EVIDENCE_DIR / "ui_permissions_pending.png"))
 
-            # Enter reason and click "允许并加规则"
+            # Enter reason and verify RV438 P2 #1: arriving 2nd pending card preserves draft reason!
             card_id = page.get_attribute("[data-testid='perm-pending-card']", "data-perm-id")
             page.fill(f"#perm-reason-{card_id}", "E2E 人工放行并沉淀规则")
-            page.click("[data-testid='perm-allow-rule-btn']")
+            sim_resp_2 = proxy_http({
+                "port": gw.port,
+                "method": "POST",
+                "path": "/api/permissions/simulate",
+                "api_key": api_key,
+                "body": json.dumps({
+                    "kind": "run_command",
+                    "title": "命令执行",
+                    "summary": "cargo --version",
+                    "timeout_secs": 45,
+                }),
+            })
+            assert sim_resp_2["ok"], sim_resp_2
+            page.wait_for_function("document.querySelectorAll('[data-testid=\"perm-pending-card\"]').length === 2", timeout=5000)
+            preserved = page.input_value(f"#perm-reason-{card_id}")
+            assert preserved == "E2E 人工放行并沉淀规则", f"Draft reason was wiped on new card: {preserved}"
+
+            # Approve card 1 with save_rule and skip card 2
+            page.click(f"[data-perm-id='{card_id}'] [data-testid='perm-allow-rule-btn']")
+            page.wait_for_function("document.querySelectorAll('[data-testid=\"perm-pending-card\"]').length === 1", timeout=5000)
+            page.click("[data-testid='perm-skip-btn']")
             page.wait_for_function("document.querySelectorAll('[data-testid=\"perm-pending-card\"]').length === 0", timeout=5000)
 
-            # Verify audit table shows the manual approval reason
+            # Verify audit table shows the manual approval reason & RV438 P2 #2: clear works while filtered!
             page.wait_for_function("document.getElementById('auditTableBody').textContent.includes('E2E 人工放行并沉淀规则')", timeout=5000)
             page.select_option("#auditFilterSource", "manual")
+            page.select_option("#auditFilterDecision", "allow")
             page.wait_for_function("document.getElementById('auditFilterStats').textContent.startsWith('1 /')", timeout=5000)
             page.screenshot(path=str(EVIDENCE_DIR / "ui_permissions_audit.png"))
 
-            # Switch to Rules subtab -> verify auto-saved rule exists, and test path traversal validation error display
+            # Switch to Rules subtab -> verify auto-saved rule exists, zero inline onclick (P1 #5), and test path traversal error
             page.click("#permSubtabRulesBtn")
             page.wait_for_function("document.getElementById('rulesTableBody').textContent.includes('E:\\\\DemoRepo\\\\app')", timeout=5000)
+            inline_onclicks = page.evaluate("document.querySelectorAll('#rulesTableBody [onclick], #permPendingList [onclick], #permFloatModalBody [onclick]').length")
+            assert inline_onclicks == 0, f"Found unsafe inline onclick handlers: {inline_onclicks}"
             page.fill("#ruleFormName", "非法路径测试")
             page.fill("#ruleFormPath", "E:\\DemoRepo\\..\\Secret")
             page.click("#ruleFormSaveBtn")
@@ -382,6 +407,13 @@ def test_prototype_and_formal_ui():
             err_txt = page.text_content("#ruleFormError")
             assert ".." in err_txt, f"Expected verbatim path traversal error, got: {err_txt}"
             page.screenshot(path=str(EVIDENCE_DIR / "ui_permissions_rules.png"))
+
+            # Switch back to filtered Audit subtab and clear -> table & stats MUST reset immediately to 0 / 0!
+            page.click("#permSubtabAuditBtn")
+            page.click("#auditClearBtn")
+            page.wait_for_function("document.getElementById('auditFilterStats').textContent.startsWith('0 / 0')", timeout=5000)
+            cleared_body = page.text_content("#auditTableBody") or ""
+            assert "E2E 人工放行并沉淀规则" not in cleared_body, f"Stale filtered audit remained after clear: {cleared_body}"
 
             # Narrow viewport check (960x540)
             page.set_viewport_size({"width": 960, "height": 540})

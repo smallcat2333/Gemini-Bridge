@@ -704,19 +704,17 @@ async fn management_events_handler(
         return resp;
     }
 
-    let last_event_id_header = headers
+    // Reconnect clients may send Last-Event-ID; we immediately deliver an authoritative
+    // full `snapshot` captured AFTER subscribing to the broadcast channel so no pending
+    // item can be dropped between snapshot and live stream, and resolved items are never
+    // resurrected by replaying stale historical events after the snapshot.
+    let _last_event_id_header = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
     let broker = Arc::clone(state.pool.permission_broker());
-    // Subscribe BEFORE snapshotting so no live event is missed between snapshot and stream start.
-    let rx = broker.subscribe_events();
-    let snapshot_payload = broker.build_snapshot_payload();
-    let snapshot_seq = snapshot_payload
-        .get("last_event_id")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(|| broker.last_event_id());
+    let (snapshot_seq, snapshot_payload, rx) = broker.subscribe_with_snapshot();
 
     let mut initial: VecDeque<Event> = VecDeque::new();
     let mut snap_event = Event::default()
@@ -727,19 +725,6 @@ async fn management_events_handler(
         snap_event = snap_event.id(snapshot_seq.to_string());
     }
     initial.push_back(snap_event);
-
-    if let Some(since_id) = last_event_id_header {
-        for ev in broker.events_since(since_id) {
-            if ev.seq <= snapshot_seq {
-                initial.push_back(
-                    Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event)
-                        .data(ev.data.to_string()),
-                );
-            }
-        }
-    }
 
     struct MgmtSseState {
         broker: Arc<crate::web::permissions::PermissionBroker>,
@@ -773,14 +758,11 @@ async fn management_events_handler(
                         return Some((Ok::<Event, Infallible>(sse_ev), st));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        let mut snap = st.broker.build_snapshot_payload();
+                        let (new_seq, mut snap, new_rx) = st.broker.subscribe_with_snapshot();
                         if let Some(obj) = snap.as_object_mut() {
                             obj.insert("lagged_skipped".to_string(), json!(skipped));
                         }
-                        let new_seq = snap
-                            .get("last_event_id")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(st.last_seq);
+                        st.rx = new_rx;
                         st.last_seq = st.last_seq.max(new_seq);
                         let mut sse_ev = Event::default().event("snapshot").data(snap.to_string());
                         if st.last_seq > 0 {
@@ -1016,13 +998,22 @@ async fn clear_permission_audit_handler(
     if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
         return resp;
     }
-    state.pool.permission_broker().clear_audit().await;
-    Json(json!({
-        "ok": true,
-        "status": "ok",
-        "ts": now_unix_ts()
-    }))
-    .into_response()
+    match state.pool.permission_broker().clear_audit().await {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "status": "ok",
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": { "message": msg }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1468,38 +1459,89 @@ async fn decide_permission_handler(
     let mut saved_rule = None;
     let mut rule_error = None;
     if let Some(opt) = body.save_rule {
+        let default_scope = match prompt.kind {
+            PermissionKind::ConnectFolders if !prompt.targets.is_empty() => "dir",
+            _ => "command",
+        };
         let scope = opt
             .scope
             .as_deref()
             .map(str::trim)
-            .unwrap_or(if prompt.targets.is_empty() { "command" } else { "dir" })
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_scope)
             .to_ascii_lowercase();
-        let (path_prefix, command_pattern) = match scope.as_str() {
-            "dir" | "directory" | "path" => (prompt.targets.first().cloned(), None),
-            "command" | "summary" => (
-                None,
-                Some(prompt.summary.chars().take(120).collect::<String>()),
-            ),
-            _ => (None, None),
+        let trimmed_summary: Option<String> = {
+            let s: String = prompt.summary.trim().chars().take(120).collect();
+            (!s.is_empty()).then_some(s)
         };
-        let input = PermissionRuleInput {
-            id: None,
-            name: opt.name,
-            enabled: Some(true),
-            priority: opt.priority.or(Some(50)),
-            kind: Some(prompt.kind.as_str().to_string()),
-            path_prefix,
-            command_pattern,
-            action: dec.as_str().to_string(),
-            reason: body
-                .reason
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| Some("由人工审批卡片快捷沉淀".to_string())),
+        let rule_cond: Result<(Option<String>, Option<String>), String> = match scope.as_str() {
+            "dir" | "directory" | "path" => {
+                let first_target = prompt.targets.first().cloned().filter(|s| !s.trim().is_empty());
+                if prompt.kind == PermissionKind::RunCommand {
+                    // Never broaden a command approval into an unconstrained directory-wide allow rule.
+                    match trimmed_summary {
+                        Some(cmd) => Ok((first_target, Some(cmd))),
+                        None => Err("命令审批缺少具体命令摘要，拒绝沉淀为宽泛目录规则".to_string()),
+                    }
+                } else if let Some(dir) = first_target {
+                    if dec == PermissionDecision::Allow && prompt.targets.len() > 1 {
+                        Err("多目录组合审批无法自动沉淀单目录放行规则，请在规则表中按需配置".to_string())
+                    } else {
+                        Ok((Some(dir), None))
+                    }
+                } else {
+                    Err("当前审批请求缺少有效目录路径，无法沉淀目录规则".to_string())
+                }
+            }
+            "command" | "summary" => match trimmed_summary {
+                Some(cmd) => {
+                    let bound_dir = if prompt.kind == PermissionKind::RunCommand
+                        && prompt.targets.len() == 1
+                    {
+                        prompt.targets.first().cloned()
+                    } else {
+                        None
+                    };
+                    Ok((bound_dir, Some(cmd)))
+                }
+                None => Err("当前审批请求缺少有效摘要或命令文本，无法沉淀规则".to_string()),
+            },
+            other => Err(format!(
+                "不支持的规则沉淀范围 '{}'（仅支持 dir | command）",
+                other
+            )),
         };
-        match broker.create_rule(input).await {
-            Ok(rule) => saved_rule = Some(rule),
-            Err(err) => rule_error = Some(err),
+
+        match rule_cond {
+            Ok((path_prefix, command_pattern))
+                if path_prefix.is_some() || command_pattern.is_some() =>
+            {
+                let input = PermissionRuleInput {
+                    id: None,
+                    name: opt.name,
+                    enabled: Some(true),
+                    priority: opt.priority.or(Some(50)),
+                    kind: Some(prompt.kind.as_str().to_string()),
+                    path_prefix,
+                    command_pattern,
+                    action: dec.as_str().to_string(),
+                    reason: body
+                        .reason
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| Some("由人工审批卡片快捷沉淀".to_string())),
+                };
+                match broker.create_rule(input).await {
+                    Ok(rule) => saved_rule = Some(rule),
+                    Err(err) => rule_error = Some(err),
+                }
+            }
+            Ok(_) => {
+                rule_error = Some("拒绝沉淀缺少明确目录或关键词条件的宽泛规则".to_string());
+            }
+            Err(err) => {
+                rule_error = Some(err);
+            }
         }
     }
 

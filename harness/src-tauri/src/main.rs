@@ -386,6 +386,7 @@ async fn start_events_stream(
         let mut last_event_id: Option<String> = None;
         let mut attempt: u32 = 0;
         let mut backoff_secs: u64 = 1;
+        let mut ended_unauthorized = false;
 
         loop {
             if state_arc.events_stream_seq.load(Ordering::SeqCst) != seq {
@@ -429,6 +430,7 @@ async fn start_events_stream(
                 Ok(mut resp) => {
                     let code = resp.status().as_u16();
                     if code == 401 {
+                        ended_unauthorized = true;
                         let _ = app.emit(
                             "gateway-event-status",
                             GatewayEventStatusPayload {
@@ -521,7 +523,7 @@ async fn start_events_stream(
             }
         }
 
-        if state_arc.events_stream_seq.load(Ordering::SeqCst) == seq {
+        if !ended_unauthorized && state_arc.events_stream_seq.load(Ordering::SeqCst) == seq {
             let _ = app.emit(
                 "gateway-event-status",
                 GatewayEventStatusPayload {

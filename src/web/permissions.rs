@@ -81,6 +81,168 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("原子替换 {} 失败（原文件未受损）: {e}", dst.display()))
 }
 
+/// Cross-process exclusive file lock on a sibling `.lock` file.
+/// On Windows uses kernel-managed `LockFileEx` / `UnlockFileEx` (auto-released on crash).
+struct CrossProcessFileLock {
+    file: fs::File,
+}
+
+#[cfg(windows)]
+mod win_lock {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub fn lock_exclusive(file: &std::fs::File) -> Result<(), String> {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        // SAFETY: `file` handle is valid for the duration of this call; `ov` is zero-initialized.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as *mut c_void,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            Err(format!(
+                "获取跨进程文件锁失败: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn unlock(file: &std::fs::File) {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        // SAFETY: `file` handle is valid; releases lock acquired by `lock_exclusive`.
+        unsafe {
+            let _ = UnlockFileEx(
+                file.as_raw_handle() as *mut c_void,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            );
+        }
+    }
+}
+
+impl CrossProcessFileLock {
+    fn acquire_for(target: &Path) -> Result<Self, String> {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建锁目录 {} 失败: {e}", parent.display()))?;
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("permissions.json");
+        let lock_path = parent.join(format!(".{name}.lock"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("打开跨进程锁文件 {} 失败: {e}", lock_path.display()))?;
+        #[cfg(windows)]
+        win_lock::lock_exclusive(&file)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for CrossProcessFileLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        win_lock::unlock(&self.file);
+    }
+}
+
+fn load_rules_from_file(path: &Path) -> Vec<PermissionRule> {
+    let mut loaded: Vec<PermissionRule> = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<PermissionRule>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|mut r| {
+            if let Some(ref p) = r.path_prefix {
+                match validate_and_normalize_rule_path(p) {
+                    Ok(norm) => r.path_prefix = Some(norm),
+                    Err(err) => {
+                        warn!("忽略磁盘中非法路径规则 {}: {}", r.id, err);
+                        return None;
+                    }
+                }
+            }
+            Some(r)
+        })
+        .collect();
+    sort_rules(&mut loaded);
+    loaded
+}
+
+fn load_audit_from_file(path: &Path) -> VecDeque<PermissionAuditEntry> {
+    let mut loaded: VecDeque<PermissionAuditEntry> = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<PermissionAuditEntry>>(&raw).ok())
+        .map(|mut v| {
+            v.truncate(MAX_PERMISSION_AUDIT_HISTORY);
+            VecDeque::from(v)
+        })
+        .unwrap_or_else(|| VecDeque::with_capacity(MAX_PERMISSION_AUDIT_HISTORY));
+    while loaded.len() > MAX_PERMISSION_AUDIT_HISTORY {
+        loaded.pop_back();
+    }
+    loaded
+}
+
 /// Write bytes to a unique sibling temp file, fsync, and atomically replace `path`.
 /// Never truncates `path` in place; removes temp file on any error.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -654,8 +816,12 @@ fn validate_rule_input(
         })
         .unwrap_or_else(|| format!("rule_{}", Uuid::new_v4().simple()));
 
-    if id.chars().any(|c| c == '\0' || (c as u32) < 0x20 || c == '/' || c == '\\') {
-        return Err("规则 ID 包含非法字符".to_string());
+    if id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        return Err("规则 ID 仅允许字母、数字及 _ - . : 且不超过 128 字符".to_string());
     }
 
     let priority = input
@@ -750,6 +916,11 @@ pub fn rule_matches_prompt(rule: &PermissionRule, prompt: &PermissionPrompt) -> 
     true
 }
 
+struct EventBusState {
+    seq: u64,
+    history: VecDeque<ManagementEvent>,
+}
+
 /// Central policy, rule, audit & SSE projection broker shared between `WebPool` and HTTP routes.
 /// Strict concurrency invariant: NO lock is ever held across `.await` or disk I/O.
 pub struct PermissionBroker {
@@ -757,17 +928,15 @@ pub struct PermissionBroker {
     project_timeout_secs: AtomicU64,
     timeout_action: RwLock<TimeoutAction>,
     pending: Arc<StdMutex<HashMap<String, PendingProjectedPermission>>>,
-    rules: StdMutex<Vec<PermissionRule>>,
+    rules: Arc<StdMutex<Vec<PermissionRule>>>,
     rules_path: Option<PathBuf>,
-    rules_rev: AtomicU64,
-    rules_disk_guard: Arc<StdMutex<u64>>,
-    audit_log: StdMutex<VecDeque<PermissionAuditEntry>>,
+    rules_disk_guard: Arc<StdMutex<()>>,
+    audit_log: Arc<StdMutex<VecDeque<PermissionAuditEntry>>>,
     audit_path: Option<PathBuf>,
-    audit_rev: AtomicU64,
-    audit_disk_guard: Arc<StdMutex<u64>>,
+    audit_disk_guard: Arc<StdMutex<()>>,
+    audit_sync_meta: StdMutex<Option<(SystemTime, u64)>>,
     events_tx: broadcast::Sender<ManagementEvent>,
-    event_seq: AtomicU64,
-    event_history: StdMutex<VecDeque<ManagementEvent>>,
+    event_bus: StdMutex<EventBusState>,
     pub auto_approved_total: AtomicU64,
     pub auto_skipped_total: AtomicU64,
 }
@@ -797,36 +966,20 @@ impl PermissionBroker {
             .map(|v| v.clamp(MIN_PROJECT_TIMEOUT_SECS, MAX_PROJECT_TIMEOUT_SECS))
             .unwrap_or(DEFAULT_PROJECT_TIMEOUT_SECS);
 
-        let mut loaded_rules: Vec<PermissionRule> = rules_path
+        let loaded_rules = rules_path
             .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<Vec<PermissionRule>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|mut r| {
-                if let Some(ref p) = r.path_prefix {
-                    match validate_and_normalize_rule_path(p) {
-                        Ok(norm) => r.path_prefix = Some(norm),
-                        Err(err) => {
-                            warn!("忽略磁盘中非法路径规则 {}: {}", r.id, err);
-                            return None;
-                        }
-                    }
-                }
-                Some(r)
-            })
-            .collect();
-        sort_rules(&mut loaded_rules);
+            .map(|p| load_rules_from_file(p))
+            .unwrap_or_default();
 
-        let mut loaded_audit: VecDeque<PermissionAuditEntry> = audit_path
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<Vec<PermissionAuditEntry>>(&raw).ok())
-            .map(|mut v| {
-                v.truncate(MAX_PERMISSION_AUDIT_HISTORY);
-                VecDeque::from(v)
-            })
-            .unwrap_or_else(|| VecDeque::with_capacity(MAX_PERMISSION_AUDIT_HISTORY));
+        let (loaded_audit, initial_audit_meta) = match audit_path.as_ref() {
+            Some(p) => {
+                let meta = fs::metadata(p)
+                    .ok()
+                    .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+                (load_audit_from_file(p), meta)
+            }
+            None => (VecDeque::with_capacity(MAX_PERMISSION_AUDIT_HISTORY), None),
+        };
 
         let mut approved_init = 0u64;
         let mut skipped_init = 0u64;
@@ -837,9 +990,6 @@ impl PermissionBroker {
                 skipped_init += 1;
             }
         }
-        while loaded_audit.len() > MAX_PERMISSION_AUDIT_HISTORY {
-            loaded_audit.pop_back();
-        }
 
         let (events_tx, _) = broadcast::channel(MANAGEMENT_EVENT_CHANNEL_CAP);
         Self {
@@ -847,17 +997,18 @@ impl PermissionBroker {
             project_timeout_secs: AtomicU64::new(initial_timeout),
             timeout_action: RwLock::new(TimeoutAction::Skip),
             pending: Arc::new(StdMutex::new(HashMap::new())),
-            rules: StdMutex::new(loaded_rules),
+            rules: Arc::new(StdMutex::new(loaded_rules)),
             rules_path,
-            rules_rev: AtomicU64::new(0),
-            rules_disk_guard: Arc::new(StdMutex::new(0)),
-            audit_log: StdMutex::new(loaded_audit),
+            rules_disk_guard: Arc::new(StdMutex::new(())),
+            audit_log: Arc::new(StdMutex::new(loaded_audit)),
             audit_path,
-            audit_rev: AtomicU64::new(0),
-            audit_disk_guard: Arc::new(StdMutex::new(0)),
+            audit_disk_guard: Arc::new(StdMutex::new(())),
+            audit_sync_meta: StdMutex::new(initial_audit_meta),
             events_tx,
-            event_seq: AtomicU64::new(0),
-            event_history: StdMutex::new(VecDeque::with_capacity(MANAGEMENT_EVENT_HISTORY_CAP)),
+            event_bus: StdMutex::new(EventBusState {
+                seq: 0,
+                history: VecDeque::with_capacity(MANAGEMENT_EVENT_HISTORY_CAP),
+            }),
             auto_approved_total: AtomicU64::new(approved_init),
             auto_skipped_total: AtomicU64::new(skipped_init),
         }
@@ -920,53 +1071,26 @@ impl PermissionBroker {
         Ok((secs, act))
     }
 
+    #[cfg(test)]
     pub fn subscribe_events(&self) -> broadcast::Receiver<ManagementEvent> {
         self.events_tx.subscribe()
     }
 
-    pub fn last_event_id(&self) -> u64 {
-        self.event_seq.load(Ordering::Relaxed)
-    }
-
-    pub fn events_since(&self, last_id: u64) -> Vec<ManagementEvent> {
-        let guard = match self.event_history.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        guard
-            .iter()
-            .filter(|ev| ev.seq > last_id)
-            .cloned()
-            .collect()
-    }
-
-    pub fn emit_event(&self, event_name: &str, data: Value) -> ManagementEvent {
-        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let ev = ManagementEvent {
-            seq,
-            event: event_name.to_string(),
-            ts: now_unix_ts(),
-            data,
-        };
-        {
-            let mut guard = match self.event_history.lock() {
+    /// Atomically subscribe to live events and capture the sequence floor BEFORE reading state,
+    /// guaranteeing no event emitted during snapshot construction can be dropped.
+    pub fn subscribe_with_snapshot(&self) -> (u64, Value, broadcast::Receiver<ManagementEvent>) {
+        let (start_seq, rx) = {
+            let bus = match self.event_bus.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            if guard.len() >= MANAGEMENT_EVENT_HISTORY_CAP {
-                guard.pop_front();
-            }
-            guard.push_back(ev.clone());
-        }
-        let _ = self.events_tx.send(ev.clone());
-        ev
-    }
-
-    pub fn build_snapshot_payload(&self) -> Value {
+            (bus.seq, self.events_tx.subscribe())
+        };
         let pending = self.list_pending_sync();
         let audit = self.list_audit_sync();
         let rules = self.list_rules_sync();
-        json!({
+        let audit_total = audit.len();
+        let payload = json!({
             "permission_mode": self.current_mode().as_str(),
             "project_timeout_secs": self.project_timeout_secs(),
             "timeout_action": self.timeout_action().as_str(),
@@ -974,10 +1098,34 @@ impl PermissionBroker {
             "auto_skipped_total": self.auto_skipped_total.load(Ordering::Relaxed),
             "pending": pending,
             "audit": audit,
+            "audit_total": audit_total,
             "rules": rules,
-            "last_event_id": self.last_event_id(),
+            "last_event_id": start_seq,
             "ts": now_unix_ts(),
-        })
+        });
+        (start_seq, payload, rx)
+    }
+
+    pub fn emit_event(&self, event_name: &str, data: Value) -> ManagementEvent {
+        let mut bus = match self.event_bus.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        bus.seq += 1;
+        let ev = ManagementEvent {
+            seq: bus.seq,
+            event: event_name.to_string(),
+            ts: now_unix_ts(),
+            data,
+        };
+        if bus.history.len() >= MANAGEMENT_EVENT_HISTORY_CAP {
+            bus.history.pop_front();
+        }
+        bus.history.push_back(ev.clone());
+        // Broadcast while holding `event_bus` (sync, O(1), non-blocking) so subscribers
+        // strictly receive monotonically increasing `seq` values with zero reordering.
+        let _ = self.events_tx.send(ev.clone());
+        ev
     }
 
     pub fn pending_count_sync(&self) -> usize {
@@ -1029,28 +1177,51 @@ impl PermissionBroker {
             .cloned()
     }
 
-    async fn persist_rules_snapshot(
-        &self,
-        snapshot: Vec<PermissionRule>,
-        rev: u64,
-    ) -> Result<(), String> {
-        let Some(path) = self.rules_path.clone() else {
-            return Ok(());
-        };
-        let bytes = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|e| format!("序列化权限规则失败: {e}"))?;
+    /// Disk-first transactional rule mutation: validates, writes atomically to disk under
+    /// intra-process + cross-process lock inside `spawn_blocking`, and ONLY publishes to live
+    /// memory after disk persistence succeeds. Never holds any lock across `.await`.
+    async fn mutate_rules_transactional<F, R>(&self, mutator: F) -> Result<(R, Vec<PermissionRule>), String>
+    where
+        F: FnOnce(&mut Vec<PermissionRule>) -> Result<(R, bool), String> + Send + 'static,
+        R: Send + 'static,
+    {
+        let rules_mem = Arc::clone(&self.rules);
         let disk_guard = Arc::clone(&self.rules_disk_guard);
+        let rules_path = self.rules_path.clone();
+
         tokio::task::spawn_blocking(move || {
-            let mut last_rev = match disk_guard.lock() {
+            let _guard = match disk_guard.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            if rev < *last_rev {
-                return Ok(());
+            let _file_lock = match rules_path.as_ref() {
+                Some(p) => Some(CrossProcessFileLock::acquire_for(p)?),
+                None => None,
+            };
+
+            let mut working = match rules_path.as_ref() {
+                Some(p) if p.is_file() => load_rules_from_file(p),
+                _ => match rules_mem.lock() {
+                    Ok(g) => g.clone(),
+                    Err(e) => e.into_inner().clone(),
+                },
+            };
+
+            let (result, changed) = mutator(&mut working)?;
+            if changed {
+                sort_rules(&mut working);
+                if let Some(ref path) = rules_path {
+                    let bytes = serde_json::to_vec_pretty(&working)
+                        .map_err(|e| format!("序列化权限规则失败: {e}"))?;
+                    atomic_write_file(path, &bytes)?;
+                }
+                let mut mem = match rules_mem.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                *mem = working.clone();
             }
-            atomic_write_file(&path, &bytes)?;
-            *last_rev = rev;
-            Ok(())
+            Ok((result, working))
         })
         .await
         .map_err(|e| format!("后台持久化权限规则任务异常: {e}"))?
@@ -1058,33 +1229,21 @@ impl PermissionBroker {
 
     pub async fn create_rule(&self, input: PermissionRuleInput) -> Result<PermissionRule, String> {
         let rule = validate_rule_input(input, None)?;
-        let (snapshot, rev) = {
-            let mut guard = match self.rules.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            if guard.iter().any(|r| r.id == rule.id) {
-                return Err(format!("规则 ID '{}' 已存在", rule.id));
-            }
-            guard.push(rule.clone());
-            sort_rules(&mut guard);
-            let rev = self.rules_rev.fetch_add(1, Ordering::SeqCst) + 1;
-            (guard.clone(), rev)
-        };
-        if let Err(err) = self.persist_rules_snapshot(snapshot.clone(), rev).await {
-            // Roll back in-memory insertion if disk persistence fails.
-            let mut guard = match self.rules.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            guard.retain(|r| r.id != rule.id);
-            return Err(err);
-        }
+        let rule_clone = rule.clone();
+        let (created, snapshot) = self
+            .mutate_rules_transactional(move |list| {
+                if list.iter().any(|r| r.id == rule_clone.id) {
+                    return Err(format!("规则 ID '{}' 已存在", rule_clone.id));
+                }
+                list.push(rule_clone.clone());
+                Ok((rule_clone, true))
+            })
+            .await?;
         self.emit_event(
             "permission_rules_changed",
-            json!({ "action": "created", "rule": rule, "rules": snapshot }),
+            json!({ "action": "created", "rule": created, "rules": snapshot }),
         );
-        Ok(rule)
+        Ok(created)
     }
 
     pub async fn update_rule(
@@ -1092,68 +1251,82 @@ impl PermissionBroker {
         id: &str,
         input: PermissionRuleInput,
     ) -> Result<Option<PermissionRule>, String> {
-        let (updated, prev_snapshot, next_snapshot, rev) = {
-            let mut guard = match self.rules.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            let Some(pos) = guard.iter().position(|r| r.id == id) else {
-                return Ok(None);
-            };
-            let existing = guard[pos].clone();
-            let updated = validate_rule_input(input, Some(&existing))?;
-            let prev_snapshot = guard.clone();
-            guard[pos] = updated.clone();
-            sort_rules(&mut guard);
-            let rev = self.rules_rev.fetch_add(1, Ordering::SeqCst) + 1;
-            (updated, prev_snapshot, guard.clone(), rev)
-        };
-        if let Err(err) = self.persist_rules_snapshot(next_snapshot.clone(), rev).await {
-            let mut guard = match self.rules.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            *guard = prev_snapshot;
-            return Err(err);
+        let id_owned = id.to_string();
+        let (updated_opt, snapshot) = self
+            .mutate_rules_transactional(move |list| {
+                let Some(pos) = list.iter().position(|r| r.id == id_owned) else {
+                    return Ok((None, false));
+                };
+                let existing = list[pos].clone();
+                let updated = validate_rule_input(input, Some(&existing))?;
+                list[pos] = updated.clone();
+                Ok((Some(updated), true))
+            })
+            .await?;
+        if let Some(ref updated) = updated_opt {
+            self.emit_event(
+                "permission_rules_changed",
+                json!({ "action": "updated", "rule": updated, "rules": snapshot }),
+            );
         }
-        self.emit_event(
-            "permission_rules_changed",
-            json!({ "action": "updated", "rule": updated, "rules": next_snapshot }),
-        );
-        Ok(Some(updated))
+        Ok(updated_opt)
     }
 
     pub async fn delete_rule(&self, id: &str) -> Result<bool, String> {
-        let (prev_snapshot, next_snapshot, rev) = {
-            let mut guard = match self.rules.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            let prev_len = guard.len();
-            let prev_snapshot = guard.clone();
-            guard.retain(|r| r.id != id);
-            if guard.len() == prev_len {
-                return Ok(false);
-            }
-            let rev = self.rules_rev.fetch_add(1, Ordering::SeqCst) + 1;
-            (prev_snapshot, guard.clone(), rev)
-        };
-        if let Err(err) = self.persist_rules_snapshot(next_snapshot.clone(), rev).await {
-            let mut guard = match self.rules.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            *guard = prev_snapshot;
-            return Err(err);
+        let id_owned = id.to_string();
+        let (deleted, snapshot) = self
+            .mutate_rules_transactional(move |list| {
+                let prev_len = list.len();
+                list.retain(|r| r.id != id_owned);
+                let changed = list.len() != prev_len;
+                Ok((changed, changed))
+            })
+            .await?;
+        if deleted {
+            self.emit_event(
+                "permission_rules_changed",
+                json!({ "action": "deleted", "rule_id": id, "rules": snapshot }),
+            );
         }
-        self.emit_event(
-            "permission_rules_changed",
-            json!({ "action": "deleted", "rule_id": id, "rules": next_snapshot }),
-        );
-        Ok(true)
+        Ok(deleted)
+    }
+
+    fn sync_audit_from_disk_if_changed(&self) {
+        let Some(ref path) = self.audit_path else {
+            return;
+        };
+        let current_meta = fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        let needs_reload = {
+            let meta_guard = match self.audit_sync_meta.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            *meta_guard != current_meta
+        };
+        if !needs_reload {
+            return;
+        }
+        let fresh = if path.is_file() {
+            load_audit_from_file(path)
+        } else {
+            VecDeque::new()
+        };
+        {
+            let mut guard = match self.audit_log.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            *guard = fresh;
+        }
+        if let Ok(mut meta_guard) = self.audit_sync_meta.lock() {
+            *meta_guard = current_meta;
+        }
     }
 
     pub fn list_audit_sync(&self) -> Vec<PermissionAuditEntry> {
+        self.sync_audit_from_disk_if_changed();
         let guard = match self.audit_log.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -1256,55 +1429,78 @@ impl PermissionBroker {
         (total, filtered, items)
     }
 
-    async fn persist_audit_snapshot(&self, snapshot: Vec<PermissionAuditEntry>, rev: u64) {
-        let Some(path) = self.audit_path.clone() else {
-            return;
-        };
-        let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
-            return;
-        };
-        let disk_guard = Arc::clone(&self.audit_disk_guard);
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut last_rev = match disk_guard.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            if rev < *last_rev {
-                return;
-            }
-            if let Err(err) = atomic_write_file(&path, &bytes) {
-                warn!("持久化权限审计记录失败: {err}");
-                return;
-            }
-            *last_rev = rev;
-        })
-        .await;
-    }
-
     pub async fn record_audit(&self, entry: PermissionAuditEntry) {
         if entry.decision == "allow" {
             self.auto_approved_total.fetch_add(1, Ordering::Relaxed);
         } else if entry.decision == "skip" {
             self.auto_skipped_total.fetch_add(1, Ordering::Relaxed);
         }
-        let (snapshot, rev) = {
-            let mut guard = match self.audit_log.lock() {
+        let audit_mem = Arc::clone(&self.audit_log);
+        let disk_guard = Arc::clone(&self.audit_disk_guard);
+        let audit_path = self.audit_path.clone();
+        let entry_for_io = entry.clone();
+
+        let (audit_total, new_meta) = tokio::task::spawn_blocking(move || {
+            let _guard = match disk_guard.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            if guard.len() >= MAX_PERMISSION_AUDIT_HISTORY {
-                guard.pop_back();
+            let _file_lock = match audit_path.as_ref() {
+                Some(p) => CrossProcessFileLock::acquire_for(p).ok(),
+                None => None,
+            };
+
+            let mut merged = match audit_path.as_ref() {
+                Some(p) if p.is_file() => load_audit_from_file(p),
+                _ => match audit_mem.lock() {
+                    Ok(g) => g.clone(),
+                    Err(e) => e.into_inner().clone(),
+                },
+            };
+            merged.retain(|e| e.id != entry_for_io.id);
+            merged.push_front(entry_for_io);
+            while merged.len() > MAX_PERMISSION_AUDIT_HISTORY {
+                merged.pop_back();
             }
-            guard.push_front(entry.clone());
-            let rev = self.audit_rev.fetch_add(1, Ordering::SeqCst) + 1;
-            (guard.iter().cloned().collect::<Vec<_>>(), rev)
-        };
-        self.persist_audit_snapshot(snapshot, rev).await;
+
+            let mut meta_out = None;
+            if let Some(ref path) = audit_path {
+                let snapshot: Vec<PermissionAuditEntry> = merged.iter().cloned().collect();
+                if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
+                    if let Err(err) = atomic_write_file(path, &bytes) {
+                        warn!("持久化权限审计记录失败: {err}");
+                    } else {
+                        meta_out = fs::metadata(path)
+                            .ok()
+                            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+                    }
+                }
+            }
+            let total = merged.len();
+            {
+                let mut mem = match audit_mem.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                *mem = merged;
+            }
+            (total, meta_out)
+        })
+        .await
+        .unwrap_or((self.list_audit_sync().len(), None));
+
+        if new_meta.is_some() {
+            if let Ok(mut meta_guard) = self.audit_sync_meta.lock() {
+                *meta_guard = new_meta;
+            }
+        }
+
         self.emit_event(
             "permission_resolved",
             json!({
                 "id": entry.id,
                 "audit": entry,
+                "audit_total": audit_total,
                 "pending_count": self.pending_count_sync(),
                 "auto_approved_total": self.auto_approved_total.load(Ordering::Relaxed),
                 "auto_skipped_total": self.auto_skipped_total.load(Ordering::Relaxed),
@@ -1312,23 +1508,52 @@ impl PermissionBroker {
         );
     }
 
-    pub async fn clear_audit(&self) {
-        let rev = {
-            let mut guard = match self.audit_log.lock() {
+    pub async fn clear_audit(&self) -> Result<(), String> {
+        let audit_mem = Arc::clone(&self.audit_log);
+        let disk_guard = Arc::clone(&self.audit_disk_guard);
+        let audit_path = self.audit_path.clone();
+
+        let new_meta = tokio::task::spawn_blocking(move || -> Result<Option<(SystemTime, u64)>, String> {
+            let _guard = match disk_guard.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            guard.clear();
-            self.audit_rev.fetch_add(1, Ordering::SeqCst) + 1
-        };
-        self.persist_audit_snapshot(Vec::new(), rev).await;
+            let _file_lock = match audit_path.as_ref() {
+                Some(p) => Some(CrossProcessFileLock::acquire_for(p)?),
+                None => None,
+            };
+
+            let mut meta_out = None;
+            if let Some(ref path) = audit_path {
+                atomic_write_file(path, b"[]")?;
+                meta_out = fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+            }
+            {
+                let mut mem = match audit_mem.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                mem.clear();
+            }
+            Ok(meta_out)
+        })
+        .await
+        .map_err(|e| format!("后台清空审计历史任务异常: {e}"))??;
+
+        if let Ok(mut meta_guard) = self.audit_sync_meta.lock() {
+            *meta_guard = new_meta;
+        }
         self.emit_event(
             "permission_audit_cleared",
             json!({ "ts": now_unix_ts() }),
         );
+        Ok(())
     }
 
     /// Submit an external decision (with optional reason) for a suspended `Project` prompt.
+    /// Returns `Some(prompt)` ONLY if the waiter was still active and actually received the decision.
     pub async fn submit_projected_decision_with_reason(
         &self,
         prompt_id: &str,
@@ -1344,8 +1569,11 @@ impl PermissionBroker {
         };
         if let Some(item) = removed {
             let prompt = item.prompt;
-            let _ = item.tx.send(SubmittedDecision { decision, reason });
-            Some(prompt)
+            if item.tx.send(SubmittedDecision { decision, reason }).is_ok() {
+                Some(prompt)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1419,6 +1647,7 @@ impl PermissionBroker {
             }),
             PermissionMode::Project => {
                 // Step 1: Evaluate persistent directory/kind rules before suspending.
+                let mut matched_ask_rule: Option<(String, String)> = None;
                 if let Some(matched) = self.evaluate_rules(&prompt) {
                     let rule_reason = if matched.reason.is_empty() {
                         format!("命中规则「{}」", matched.name)
@@ -1447,7 +1676,8 @@ impl PermissionBroker {
                             });
                         }
                         PermissionRuleAction::Ask => {
-                            // Explicitly requires interactive human approval.
+                            // Explicitly requires interactive human approval; retain matched rule metadata for audit.
+                            matched_ask_rule = Some((matched.id, matched.name));
                         }
                     }
                 }
@@ -1518,8 +1748,8 @@ impl PermissionBroker {
                             decision: submitted.decision,
                             decision_source: "manual".to_string(),
                             reason,
-                            matched_rule_id: None,
-                            matched_rule_name: None,
+                            matched_rule_id: matched_ask_rule.as_ref().map(|(rid, _)| rid.clone()),
+                            matched_rule_name: matched_ask_rule.as_ref().map(|(_, name)| name.clone()),
                             duration_ms: started.elapsed().as_millis() as u64,
                         })
                     }
@@ -1554,8 +1784,8 @@ impl PermissionBroker {
                                     "等待人工审批超时（{}s），已按策略自动跳过",
                                     prompt.timeout_secs
                                 ),
-                                matched_rule_id: None,
-                                matched_rule_name: None,
+                                matched_rule_id: matched_ask_rule.as_ref().map(|(rid, _)| rid.clone()),
+                                matched_rule_name: matched_ask_rule.as_ref().map(|(_, name)| name.clone()),
                                 duration_ms: elapsed_ms,
                             }),
                             TimeoutAction::Block => {
@@ -1564,7 +1794,7 @@ impl PermissionBroker {
                                     ts: now_unix_ts(),
                                     session_key: prompt.session_key.clone(),
                                     mode: PermissionMode::Project.as_str().to_string(),
-                                    decision: "skip".to_string(),
+                                    decision: "blocked".to_string(),
                                     kind: prompt.kind.as_str().to_string(),
                                     title: prompt.title.clone(),
                                     summary: prompt.summary.clone(),
@@ -1575,8 +1805,8 @@ impl PermissionBroker {
                                         "等待人工审批超时（{}s），已按策略阻塞终止",
                                         prompt.timeout_secs
                                     ),
-                                    matched_rule_id: None,
-                                    matched_rule_name: None,
+                                    matched_rule_id: matched_ask_rule.as_ref().map(|(rid, _)| rid.clone()),
+                                    matched_rule_name: matched_ask_rule.as_ref().map(|(_, name)| name.clone()),
                                     duration_ms: Some(elapsed_ms),
                                 };
                                 self.record_audit(audit).await;
@@ -2019,5 +2249,221 @@ mod tests {
         assert_eq!(total, 4);
         assert_eq!(filtered, 3);
         assert_eq!(items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cross_process_brokers_merge_audit_and_respect_clear() {
+        let dir = std::env::temp_dir().join(format!("gb_xproc_{}", Uuid::new_v4().simple()));
+        let rules_path = dir.join("rules.json");
+        let audit_path = dir.join("audit.json");
+
+        let daemon = PermissionBroker::load_or_init(
+            PermissionMode::Project,
+            Some(rules_path.clone()),
+            Some(audit_path.clone()),
+        );
+        let cli = PermissionBroker::load_or_init(
+            PermissionMode::Project,
+            Some(rules_path),
+            Some(audit_path),
+        );
+
+        let mk = |id: &str| PermissionAuditEntry {
+            id: id.to_string(),
+            ts: now_unix_ts(),
+            session_key: None,
+            mode: "project".into(),
+            decision: "allow".into(),
+            kind: "run_command".into(),
+            title: "cmd".into(),
+            summary: id.to_string(),
+            targets: Vec::new(),
+            click_method: "simulated".into(),
+            decision_source: "manual".into(),
+            reason: "ok".into(),
+            matched_rule_id: None,
+            matched_rule_name: None,
+            duration_ms: Some(1),
+        };
+
+        daemon.record_audit(mk("daemon_1")).await;
+        cli.record_audit(mk("cli_1")).await;
+        daemon.record_audit(mk("daemon_2")).await;
+
+        let daemon_ids: Vec<String> = daemon.list_audit_sync().into_iter().map(|e| e.id).collect();
+        assert!(daemon_ids.contains(&"daemon_1".to_string()));
+        assert!(daemon_ids.contains(&"cli_1".to_string()));
+        assert!(daemon_ids.contains(&"daemon_2".to_string()));
+
+        // Clear from daemon, then cli writes a new entry: cleared entries must NOT resurrect!
+        daemon.clear_audit().await.unwrap();
+        assert!(daemon.list_audit_sync().is_empty());
+
+        cli.record_audit(mk("cli_after_clear")).await;
+        let synced_ids: Vec<String> = daemon.list_audit_sync().into_iter().map(|e| e.id).collect();
+        assert_eq!(synced_ids, vec!["cli_after_clear".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disk_write_failure_leaves_live_rules_and_audit_untouched() {
+        let dir = std::env::temp_dir().join(format!("gb_diskfail_{}", Uuid::new_v4().simple()));
+        let bad_rules_dir = dir.join("rules_is_dir");
+        let bad_audit_dir = dir.join("audit_is_dir");
+        fs::create_dir_all(&bad_rules_dir).unwrap();
+        fs::create_dir_all(&bad_audit_dir).unwrap();
+
+        let broker = PermissionBroker::load_or_init(
+            PermissionMode::Project,
+            Some(bad_rules_dir),
+            Some(bad_audit_dir),
+        );
+
+        let err = broker
+            .create_rule(PermissionRuleInput {
+                id: None,
+                name: Some("should fail".into()),
+                enabled: Some(true),
+                priority: Some(10),
+                kind: Some("connect_folders".into()),
+                path_prefix: Some("E:\\ValidDir".into()),
+                command_pattern: None,
+                action: "allow".into(),
+                reason: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("目录"), "expected directory write failure, got: {err}");
+        assert!(
+            broker.list_rules_sync().is_empty(),
+            "failed disk write must NEVER publish rule into live memory"
+        );
+
+        // Record an entry in memory (disk write warns) then clear_audit MUST fail and preserve memory
+        broker
+            .record_audit(PermissionAuditEntry {
+                id: "keep_me".into(),
+                ts: now_unix_ts(),
+                session_key: None,
+                mode: "project".into(),
+                decision: "allow".into(),
+                kind: "run_command".into(),
+                title: "t".into(),
+                summary: "s".into(),
+                targets: Vec::new(),
+                click_method: "simulated".into(),
+                decision_source: "manual".into(),
+                reason: "r".into(),
+                matched_rule_id: None,
+                matched_rule_name: None,
+                duration_ms: Some(1),
+            })
+            .await;
+        assert!(broker.clear_audit().await.is_err());
+        assert_eq!(broker.list_audit_sync().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_rule_metadata_preserved_and_timeout_block_records_blocked_decision() {
+        let broker = Arc::new(PermissionBroker::new_in_memory(PermissionMode::Project));
+        let ask_rule = broker
+            .create_rule(PermissionRuleInput {
+                id: Some("ask_deploy_rule".into()),
+                name: Some("高危部署强制询问".into()),
+                enabled: Some(true),
+                priority: Some(1),
+                kind: Some("run_command".into()),
+                path_prefix: None,
+                command_pattern: Some("deploy".into()),
+                action: "ask".into(),
+                reason: Some("必须人工确认".into()),
+            })
+            .await
+            .unwrap();
+
+        // 1) Manual allow preserves ask_rule metadata
+        let p1 = build_permission_prompt(
+            0,
+            None,
+            "t",
+            "命令执行".into(),
+            "deploy prod".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        let p1_id = p1.id.clone();
+        let b1 = Arc::clone(&broker);
+        let h1 = tokio::spawn(async move {
+            b1.resolve_detailed(
+                PermissionMode::Project,
+                p1,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(broker
+            .submit_projected_decision_with_reason(&p1_id, PermissionDecision::Allow, Some("ok".into()))
+            .await
+            .is_some());
+        let res1 = h1.await.unwrap().unwrap();
+        assert_eq!(res1.matched_rule_id.as_deref(), Some(ask_rule.id.as_str()));
+        assert_eq!(res1.matched_rule_name.as_deref(), Some("高危部署强制询问"));
+
+        // 2) TimeoutAction::Block records decision="blocked" (NOT "skip") + ask_rule metadata
+        broker
+            .set_project_config(Some(5), Some(TimeoutAction::Block))
+            .unwrap();
+        let p2 = build_permission_prompt(
+            1,
+            None,
+            "t",
+            "命令执行".into(),
+            "deploy staging".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        let err = broker
+            .resolve_detailed(
+                PermissionMode::Project,
+                p2,
+                Instant::now() + Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Blocked { .. }));
+        let audits = broker.list_audit_sync();
+        assert_eq!(audits[0].decision, "blocked");
+        assert_eq!(audits[0].decision_source, "timeout");
+        assert_eq!(audits[0].matched_rule_id.as_deref(), Some(ask_rule.id.as_str()));
+        assert_eq!(broker.auto_skipped_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribe_with_snapshot_and_concurrent_emit_are_strictly_ordered() {
+        let broker = Arc::new(PermissionBroker::new_in_memory(PermissionMode::Project));
+        let (start_seq, _snap, mut rx) = broker.subscribe_with_snapshot();
+        assert_eq!(start_seq, 0);
+
+        let mut handles = Vec::new();
+        for i in 0..32u64 {
+            let b = Arc::clone(&broker);
+            handles.push(tokio::spawn(async move {
+                b.emit_event("permission_mode_changed", json!({ "idx": i }));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let mut prev = 0u64;
+        for _ in 0..32 {
+            let ev = rx.try_recv().expect("all 32 events must arrive in order");
+            assert_eq!(ev.seq, prev + 1, "event seq must be strictly consecutive");
+            prev = ev.seq;
+        }
     }
 }
