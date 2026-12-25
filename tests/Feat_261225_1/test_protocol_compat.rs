@@ -4081,3 +4081,485 @@ async fn p1_r3_cross_account_nav_cancel_and_long_prompt_temp_file_cleanup_e2e() 
         leftover_prompt_files
     );
 }
+
+#[tokio::test]
+async fn tt150_ac1_cross_account_relay_preserves_tool_calls_and_nested_args() {
+    let isolated_tmp = std::env::temp_dir().join(format!(
+        "gb_tt150_ac1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&isolated_tmp).expect("create isolated tmp dir");
+
+    let state = Arc::new(Mutex::new(MockCdpState {
+        current_page_url: "https://gemini.google.com/u/0/app".to_string(),
+        ..MockCdpState::default()
+    }));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server =
+        spawn_bridge_multi_account_with_tmp(cdp_port, "0,1", 1, 1, &isolated_tmp).await;
+
+    // Warm up account u0 first so u1 switch represents a cross-account cold-start rebuild
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "u0 warmup ok".into(),
+        thought: String::new(),
+    });
+    let warm = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "account_id": "u0",
+                "messages": [{"role": "user", "content": "WARMUP_U0"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(warm.status, 200, "u0 warmup failed: {}", warm.body);
+
+    // Switch to account u1 with multi-turn OpenAI tool_calls (content: null + nested JSON args) & tool result
+    {
+        let mut g = state.lock().unwrap();
+        g.captured_prompts.clear();
+        g.captured_submissions.clear();
+        g.set_mode(MockTurnMode::Instant {
+            text: "RELAY_HISTORY_INTACT".into(),
+            thought: String::new(),
+        });
+    }
+    let nested_args = r#"{"path":"src/web/gateway.rs","filter":{"lines":[10,20],"regex":"tool_calls\\s*:"}}"#;
+    let relay_body = json!({
+        "model": "gemini-4-neon",
+        "account_id": "u1",
+        "messages": [
+            {"role": "user", "content": "Check gateway tool_calls"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_tt150_nested_01",
+                    "type": "function",
+                    "function": {
+                        "name": "inspect_ast",
+                        "arguments": nested_args
+                    }
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_tt150_nested_01",
+                "content": "{\"matches\":2,\"status\":\"ok\"}"
+            },
+            {"role": "user", "content": "Summarize the AST result"}
+        ]
+    })
+    .to_string();
+
+    let resp = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&relay_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200, "u1 relay failed: {}", resp.body);
+    assert!(resp.body.contains("RELAY_HISTORY_INTACT"));
+
+    let g = state.lock().unwrap();
+    let (url, prompt) = g
+        .captured_submissions
+        .last()
+        .expect("expected u1 submission");
+    assert!(
+        url.contains("/u/1/app"),
+        "Expected submission on /u/1/app, got {}",
+        url
+    );
+    assert!(
+        prompt.contains("inspect_ast")
+            && prompt.contains("call_tt150_nested_01")
+            && prompt.contains("src/web/gateway.rs")
+            && prompt.contains("\"lines\"")
+            && prompt.contains("\"matches\":2"),
+        "Cross-account rebuild dropped tool_calls metadata or nested args: {}",
+        prompt
+    );
+}
+
+#[tokio::test]
+async fn tt150_ac2_anthropic_long_prompt_cancel_and_back_to_back_protocol_disconnects() {
+    let isolated_tmp = std::env::temp_dir().join(format!(
+        "gb_tt150_ac2_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&isolated_tmp).expect("create isolated tmp dir");
+
+    let state = Arc::new(Mutex::new(MockCdpState {
+        current_page_url: "https://gemini.google.com/u/0/app".to_string(),
+        ..MockCdpState::default()
+    }));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server =
+        spawn_bridge_multi_account_with_tmp(cdp_port, "0", 1, 1, &isolated_tmp).await;
+
+    // 1. Anthropic SSE long prompt (>24KB) cancelled during file-preview wait
+    let err_before = get_stats(server.port).await["total_errors"].as_u64().unwrap_or(0);
+    let stop_before = state.lock().unwrap().stop_clicked_count;
+    let closed_before = state.lock().unwrap().closed_targets;
+    {
+        let mut g = state.lock().unwrap();
+        g.uploaded_files.clear();
+        g.uploaded_file_existed_at_upload.clear();
+        g.slow_file_preview_delay_ms = 2600;
+        g.slow_submit_delay_ms = 2600;
+        g.set_mode(MockTurnMode::HangBeforeFirstToken);
+    }
+    let long_prompt = format!("ANTHROPIC_LONG_PROMPT_{}", "0123456789ABCDEF_".repeat(1600));
+    assert!(long_prompt.len() > 24_000);
+    let anth_long_body = json!({
+        "model": "gemini-4-neon",
+        "max_tokens": 256,
+        "stream": true,
+        "messages": [{"role": "user", "content": long_prompt}]
+    })
+    .to_string();
+    let anth_stream = open_sse_stream(server.port, "/v1/messages", &anth_long_body)
+        .await
+        .unwrap();
+
+    let wait_upload = Instant::now();
+    let mut uploaded_path = None;
+    while wait_upload.elapsed() < Duration::from_secs(8) {
+        if let Some(p) = state.lock().unwrap().uploaded_files.first().cloned() {
+            uploaded_path = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let uploaded_path = uploaded_path.expect("Expected Anthropic long prompt to upload temp file");
+
+    let disc_t = Instant::now();
+    drop(anth_stream);
+    let mut done_ms = None;
+    let mut last_st = json!({});
+    while disc_t.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        last_st = st.clone();
+        if st["active_slots"].as_u64() == Some(0) && st["queued"].as_u64() == Some(0) {
+            done_ms = Some(disc_t.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let done_ms = done_ms.unwrap_or_else(|| {
+        panic!(
+            "Anthropic long prompt cancel must release slot <= 2s; st={}",
+            last_st
+        )
+    });
+    assert!(done_ms <= 2000, "Anthropic long prompt cancel took {}ms", done_ms);
+    assert!(
+        !std::path::Path::new(&uploaded_path).exists(),
+        "Anthropic long prompt temp file leaked: {:?}",
+        uploaded_path
+    );
+    let _ = (stop_before, closed_before);
+
+    // 2. Back-to-back disconnects: OpenAI mid-stream -> Anthropic mid-stream -> healthy follow-up
+    {
+        let mut g = state.lock().unwrap();
+        g.slow_file_preview_delay_ms = 0;
+        g.slow_submit_delay_ms = 0;
+    }
+    for (label, path, body) in [
+        (
+            "OpenAI mid-stream",
+            "/v1/chat/completions",
+            json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "messages": [{"role": "user", "content": "BACK_TO_BACK_OAI"}]
+            })
+            .to_string(),
+        ),
+        (
+            "Anthropic mid-stream",
+            "/v1/messages",
+            json!({
+                "model": "gemini-4-neon",
+                "max_tokens": 128,
+                "stream": true,
+                "messages": [{"role": "user", "content": "BACK_TO_BACK_ANTH"}]
+            })
+            .to_string(),
+        ),
+    ] {
+        state.lock().unwrap().set_mode(MockTurnMode::SlowStream {
+            partial_text: format!("streaming chunk for {}", label),
+            thought: String::new(),
+        });
+        let prev_stops = state.lock().unwrap().stop_clicked_count;
+        let mut stream = open_sse_stream(server.port, path, &body).await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut buf)).await;
+
+        let t0 = Instant::now();
+        drop(stream);
+        let mut released = None;
+        while t0.elapsed() < Duration::from_millis(2500) {
+            let st = get_stats(server.port).await;
+            let stopped = state.lock().unwrap().stop_clicked_count > prev_stops;
+            if st["active_slots"].as_u64() == Some(0)
+                && st["queued"].as_u64() == Some(0)
+                && stopped
+            {
+                released = Some(t0.elapsed().as_millis());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ms = released.unwrap_or_else(|| panic!("[{}] did not stop & release <= 2s", label));
+        assert!(ms <= 2000, "[{}] cancel took {}ms (> 2000ms)", label, ms);
+    }
+
+    let st_after = get_stats(server.port).await;
+    assert_eq!(st_after["active_slots"].as_u64(), Some(0));
+    assert_eq!(st_after["queued"].as_u64(), Some(0));
+    assert_eq!(
+        st_after["total_errors"].as_u64().unwrap_or(0),
+        err_before,
+        "Client disconnects must not increment total_errors"
+    );
+    assert_eq!(
+        st_after["cooldown_remaining_ms"].as_u64().unwrap_or(0),
+        0,
+        "Client disconnects must not trigger error cooldown"
+    );
+
+    // Follow-up normal request succeeds immediately
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "HEALTHY_AFTER_BACK_TO_BACK_CANCELS".into(),
+        thought: String::new(),
+    });
+    let ok = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "messages": [{"role": "user", "content": "ping after cancels"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status, 200, "Follow-up failed: {}", ok.body);
+    assert!(ok.body.contains("HEALTHY_AFTER_BACK_TO_BACK_CANCELS"));
+}
+
+#[tokio::test]
+async fn tt150_ac3_count_tokens_custom_preflight_headers_and_malformed_json_cors() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(Some("tt150-secret"), cdp_port, 1).await;
+
+    for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
+        // 1. OPTIONS preflight with custom browser SDK headers returns 204 + CORS without auth
+        let pre = raw_http(
+            server.port,
+            "OPTIONS",
+            path,
+            &[
+                ("Origin", "https://app.example.com"),
+                ("Access-Control-Request-Method", "POST"),
+                (
+                    "Access-Control-Request-Headers",
+                    "authorization, x-api-key, anthropic-version, content-type",
+                ),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pre.status, 204, "OPTIONS {} expected 204, got {}", path, pre.status);
+        assert_cors_headers(&pre, &format!("OPTIONS {}", path));
+
+        // 2. Malformed JSON with valid auth returns 400 AND still carries CORS headers
+        let bad = raw_http(
+            server.port,
+            "POST",
+            path,
+            &[
+                ("Content-Type", "application/json"),
+                ("x-api-key", "tt150-secret"),
+                ("Origin", "https://app.example.com"),
+            ],
+            Some("{not-valid-json"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad.status, 400, "Malformed JSON {} expected 400, got {}", path, bad.status);
+        assert_cors_headers(&bad, &format!("POST {} malformed JSON", path));
+
+        // 3. Empty messages array with system prompt still returns valid integer input_tokens + CORS
+        let empty_msgs = raw_http(
+            server.port,
+            "POST",
+            path,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer tt150-secret"),
+                ("Origin", "https://app.example.com"),
+            ],
+            Some(
+                &json!({
+                    "model": "claude-sonnet-4-5",
+                    "system": "System instructions for token counting",
+                    "messages": []
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            empty_msgs.status, 200,
+            "Empty messages {} expected 200, got {}: {}",
+            path, empty_msgs.status, empty_msgs.body
+        );
+        assert_cors_headers(&empty_msgs, &format!("POST {} empty messages", path));
+        let v: Value = serde_json::from_str(&empty_msgs.body).unwrap();
+        assert!(
+            v["input_tokens"].as_u64().unwrap_or(0) > 0,
+            "Expected positive input_tokens for system prompt on {}: {}",
+            path,
+            empty_msgs.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn tt150_ac4_anthropic_sse_thinking_with_tolerant_specific_tool_and_openai_none_with_thoughts() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    // 1. Anthropic SSE: thinking enabled + specific tool_choice ("read_file") + unclosed fence with
+    //    comments, trailing comma, raw newline, AND an unauthorized extra tool ("delete_file")
+    let tolerant_unclosed = "```tool_calls\n{\n  // comment inside tool_calls\n  \"tool_calls\": [\n    {\"name\": \"read_file\", \"arguments\": {\"path\": \"README.md\", \"note\": \"line1\nline2\",}},\n    {\"name\": \"delete_file\", \"arguments\": {\"path\": \"danger.txt\",}},\n  ],\n}";
+    state.lock().unwrap().set_mode(MockTurnMode::TwoStepStream {
+        step1_text: String::new(),
+        step1_thought: "Let me inspect README.md first.".into(),
+        step2_text: tolerant_unclosed.into(),
+        step2_thought: "Let me inspect README.md first. Choosing read_file.".into(),
+    });
+
+    let anth_body = json!({
+        "model": "gemini-4-neon",
+        "max_tokens": 512,
+        "stream": true,
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "tool_choice": {"type": "tool", "name": "read_file"},
+        "tools": [
+            {
+                "name": "read_file",
+                "description": "Read a file",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            },
+            {
+                "name": "delete_file",
+                "description": "Delete a file",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        ],
+        "messages": [{"role": "user", "content": "Read README.md"}]
+    })
+    .to_string();
+
+    let resp = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(&anth_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200, "Anthropic SSE failed: {}", resp.body);
+    assert!(
+        resp.body.contains("thinking_delta") && resp.body.contains("Let me inspect README.md first."),
+        "Expected thinking_delta in Anthropic SSE: {}",
+        resp.body
+    );
+    assert!(
+        resp.body.contains("\"type\":\"tool_use\"") && resp.body.contains("\"name\":\"read_file\""),
+        "Expected read_file tool_use extracted from tolerant unclosed fence: {}",
+        resp.body
+    );
+    assert!(
+        !resp.body.contains("\"name\":\"delete_file\""),
+        "Specific tool_choice=read_file must filter out delete_file: {}",
+        resp.body
+    );
+
+    // 2. OpenAI sync: include_thoughts=true + tool_choice="none" -> keeps reasoning_content, suppresses tool_calls
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "Final answer without running tools.\n```tool_calls\n{\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}]}\n```".into(),
+        thought: "Internal reasoning that should appear in reasoning_content.".into(),
+    });
+    let oai_body = json!({
+        "model": "gemini-4-neon",
+        "include_thoughts": true,
+        "tool_choice": "none",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        }],
+        "messages": [{"role": "user", "content": "Explain without calling tools"}]
+    })
+    .to_string();
+
+    let oai_resp = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(&oai_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oai_resp.status, 200, "OpenAI sync failed: {}", oai_resp.body);
+    let oai_v: Value = serde_json::from_str(&oai_resp.body).unwrap();
+    let msg = &oai_v["choices"][0]["message"];
+    assert_eq!(
+        msg["reasoning_content"].as_str(),
+        Some("Internal reasoning that should appear in reasoning_content."),
+        "Expected reasoning_content preserved with tool_choice=none: {}",
+        oai_resp.body
+    );
+    assert!(
+        msg.get("tool_calls").is_none() || msg["tool_calls"].is_null(),
+        "tool_choice=none must suppress tool_calls: {}",
+        oai_resp.body
+    );
+}
