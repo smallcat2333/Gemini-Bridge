@@ -656,7 +656,7 @@ impl WebPool {
             browser: CdpBrowser::dummy_for_test(),
             app_url: "https://gemini.google.com/app".to_string(),
             accounts,
-            permissions: Arc::new(PermissionBroker::new(PermissionMode::Bypass)),
+            permissions: Arc::new(PermissionBroker::new_in_memory(PermissionMode::Bypass)),
             default_thinking: RwLock::new(None),
             temporary_chat: AtomicBool::new(false),
             max_concurrency_capped: 1,
@@ -5225,7 +5225,7 @@ async fn wait_for_reply_stream(
             }
 
             let prompt_id_for_cancel = prompt.id.clone();
-            let decision = tokio::select! {
+            let resolution = tokio::select! {
                 biased;
                 _ = wait_turn_cancelled(cancel) => {
                     info!(
@@ -5240,8 +5240,9 @@ async fn wait_for_reply_stream(
                         "SSE client disconnected during permission confirmation".into(),
                     ));
                 }
-                res = permission_broker.resolve(permission_mode, prompt.clone(), deadline) => res?,
+                res = permission_broker.resolve_detailed(permission_mode, prompt.clone(), deadline) => res?,
             };
+            let decision = resolution.decision;
 
             let click_method =
                 actuate_permission_card_click(tab, prev_reply_count, decision, card_val).await;
@@ -5259,10 +5260,16 @@ async fn wait_for_reply_stream(
                 summary: prompt.summary.clone(),
                 targets: prompt.targets.clone(),
                 click_method: click_method.to_string(),
+                decision_source: resolution.decision_source.clone(),
+                reason: resolution.reason.clone(),
+                matched_rule_id: resolution.matched_rule_id.clone(),
+                matched_rule_name: resolution.matched_rule_name.clone(),
+                duration_ms: Some(resolution.duration_ms),
             };
             info!(
                 mode = %permission_mode.as_str(),
                 decision = %decision.as_str(),
+                source = %resolution.decision_source,
                 kind = %prompt.kind.as_str(),
                 title = %prompt.title,
                 targets = ?prompt.targets,
