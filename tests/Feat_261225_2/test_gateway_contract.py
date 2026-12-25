@@ -17,13 +17,17 @@ WORKTREE_ROOT = REPO_ROOT.parents[1]
 
 
 def find_gateway_bin() -> Path:
-    snapshot = Path(tempfile.gettempdir()) / "gemini-bridge-tt133.exe"
-    for c in (
-        snapshot,
+    env_bin = os.environ.get("GEMINI_BRIDGE_BIN")
+    candidates = []
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend([
         WORKTREE_ROOT / "target" / "debug" / "gemini-bridge.exe",
         REPO_ROOT / "target" / "debug" / "gemini-bridge.exe",
         REPO_ROOT / "target" / "release" / "gemini-bridge.exe",
-    ):
+        Path(tempfile.gettempdir()) / "gemini-bridge-tt133.exe",
+    ])
+    for c in candidates:
         if c.exists():
             return c
     raise FileNotFoundError("gemini-bridge.exe not found")
@@ -35,6 +39,9 @@ def pick_free_port() -> int:
         return s.getsockname()[1]
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_req(port: int, method: str, path: str, headers=None, body=None):
     url = f"http://127.0.0.1:{port}{path}"
     hdrs = dict(headers or {})
@@ -44,7 +51,7 @@ def http_req(port: int, method: str, path: str, headers=None, body=None):
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _DIRECT_OPENER.open(req, timeout=15) as r:
             return r.status, r.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")
@@ -307,6 +314,313 @@ class Feat2612252GatewayContractTests(unittest.TestCase):
             parsed = json.loads(body)
             self.assertIn("traces", parsed)
             self.assertIsInstance(parsed["traces"], list)
+
+    def test_ac3_cli_headed_cold_start_and_gateway_reuse_preserve_browser_on_cli_exit(self):
+        """Verify BOTH RV400 recovery paths on real Windows Job Object + real Chrome/Edge CDP:
+        1) Default headed CLI cold-starts a browser on a free CDP port and exits (login probe / timeout)
+           -> closing the CLI Job handle MUST keep the browser alive.
+        2) Gateway attaches to and reuses that same browser while CLI runs & exits
+           -> browser AND gateway CDP session remain healthy after CLI exits and Job closes.
+        """
+        if os.name != "nt":
+            self.skipTest("Windows Job Object lifecycle regression test")
+
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0000_0800
+        PROCESS_SET_QUOTA = 0x0100
+        PROCESS_TERMINATE = 0x0001
+
+        class LARGE_INTEGER(ctypes.Structure):
+            _fields_ = [("QuadPart", ctypes.c_longlong)]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", LARGE_INTEGER),
+                ("PerJobUserTimeLimit", LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        def assign_to_cli_job(pid: int):
+            job = kernel32.CreateJobObjectW(None, None)
+            self.assertTrue(job, "CreateJobObjectW failed")
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            ok = kernel32.SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            self.assertTrue(ok, "SetInformationJobObject failed")
+            proc_h = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
+            self.assertTrue(proc_h, "OpenProcess failed")
+            try:
+                assigned = kernel32.AssignProcessToJobObject(job, proc_h)
+                self.assertTrue(assigned, "AssignProcessToJobObject failed")
+            finally:
+                kernel32.CloseHandle(proc_h)
+            return job
+
+        def fetch_cdp_version(port: int):
+            code, body = http_req(port, "GET", "/json/version")
+            if code != 200:
+                return None
+            return json.loads(body)
+
+        def close_cdp_browser_on_port(port: int):
+            # Cleanly close all browser processes using this CDP port via PowerShell CIM query
+            ps = (
+                f"Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*--remote-debugging-port={port}*' }} "
+                f"| ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                timeout=10,
+            )
+
+        cdp_port_1 = pick_free_port()
+        cdp_port_2 = pick_free_port()
+        gw_port = pick_free_port()
+        temp_dir = tempfile.TemporaryDirectory(prefix="gb-cli-browser-life-")
+        tmp_root = Path(temp_dir.name)
+        gw_proc = None
+        cli1_proc = None
+        cli2_proc = None
+        job1 = None
+        job2 = None
+        open_files = []
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            def make_cli_env(profile_name: str):
+                env = os.environ.copy()
+                # Keep real LOCALAPPDATA intact for Chrome runtime while isolating profile dir
+                env["GEMINI_BRIDGE_PROFILE_DIR"] = str(tmp_root / profile_name)
+                return env
+
+            def open_log(name: str):
+                f = open(tmp_root / name, "w", encoding="utf-8")
+                open_files.append(f)
+                return f
+
+            # Path 1: Standalone default headed Web CDP cold-start via CLI (no browser on cdp_port_1 yet)
+            cli1_out = open_log("cli1.out.log")
+            cli1_err = open_log("cli1.err.log")
+            cli1_proc = subprocess.Popen(
+                [
+                    str(find_gateway_bin()),
+                    "run",
+                    "--driver", "cdp",
+                    "--cdp-port", str(cdp_port_1),
+                    "--timeout", "6",
+                    "--prompt", "ping",
+                ],
+                env=make_cli_env("profile-1"),
+                stdin=subprocess.DEVNULL,
+                stdout=cli1_out,
+                stderr=cli1_err,
+                creationflags=creationflags,
+            )
+            job1 = assign_to_cli_job(cli1_proc.pid)
+
+            version_cold_1 = None
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    version_cold_1 = fetch_cdp_version(cdp_port_1)
+                    if version_cold_1 and version_cold_1.get("webSocketDebuggerUrl"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
+            self.assertIsNotNone(version_cold_1, "Path 1: Default headed CLI failed to cold-start CDP browser")
+            ws_url_1 = version_cold_1["webSocketDebuggerUrl"]
+            self.assertNotIn(
+                "Headless",
+                version_cold_1.get("User-Agent", ""),
+                f"Path 1: Expected default headed browser on cold start, got UA={version_cold_1.get('User-Agent')}",
+            )
+
+            # Wait for CLI #1 to finish naturally (e.g. unauthenticated login prompt / timeout) and drop Job
+            cli1_proc.wait(timeout=25)
+            kernel32.CloseHandle(job1)
+            job1 = None
+            time.sleep(0.6)
+
+            version_after_cli1 = fetch_cdp_version(cdp_port_1)
+            self.assertIsNotNone(version_after_cli1, "Path 1: Cold-started headed browser died after CLI exited")
+            self.assertEqual(
+                version_after_cli1.get("webSocketDebuggerUrl"),
+                ws_url_1,
+                "Path 1: Cold-started browser instance changed after CLI exited",
+            )
+            close_cdp_browser_on_port(cdp_port_1)
+
+            # Path 2: CLI #2 cold-starts headed browser, gateway attaches & reuses it, then CLI #2 exits
+            cli2_out = open_log("cli2.out.log")
+            cli2_err = open_log("cli2.err.log")
+            env2 = make_cli_env("profile-2")
+            cli2_proc = subprocess.Popen(
+                [
+                    str(find_gateway_bin()),
+                    "run",
+                    "--driver", "cdp",
+                    "--cdp-port", str(cdp_port_2),
+                    "--timeout", "8",
+                    "--prompt", "ping-reuse",
+                ],
+                env=env2,
+                stdin=subprocess.DEVNULL,
+                stdout=cli2_out,
+                stderr=cli2_err,
+                creationflags=creationflags,
+            )
+            job2 = assign_to_cli_job(cli2_proc.pid)
+
+            version_cold_2 = None
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    version_cold_2 = fetch_cdp_version(cdp_port_2)
+                    if version_cold_2 and version_cold_2.get("webSocketDebuggerUrl"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
+            self.assertIsNotNone(version_cold_2, "Path 2: CLI #2 failed to cold-start CDP browser")
+            ws_url_2 = version_cold_2["webSocketDebuggerUrl"]
+
+            # Attach gateway to cdp_port_2 while CLI #2 is active so gateway reuses CLI #2's browser
+            gw_log = open_log("gw_reuse.log")
+            gw_proc = subprocess.Popen(
+                [
+                    str(find_gateway_bin()),
+                    "serve",
+                    "--host", "127.0.0.1",
+                    "--port", str(gw_port),
+                    "--cdp-port", str(cdp_port_2),
+                    "--profile-dir", str(tmp_root / "profile-2"),
+                    "--no-magpie-usage",
+                ],
+                env=env2,
+                stdin=subprocess.DEVNULL,
+                stdout=gw_log,
+                stderr=gw_log,
+                creationflags=creationflags,
+            )
+
+            gw_ready = False
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if gw_proc.poll() is not None:
+                    break
+                try:
+                    code, _ = http_req(gw_port, "GET", "/api/status")
+                    if code == 200:
+                        gw_ready = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            self.assertTrue(gw_ready, f"Path 2: Gateway failed to reuse cold-started browser on :{cdp_port_2}")
+
+            # Wait for CLI #2 to finish naturally and close its Job handle
+            cli2_proc.wait(timeout=25)
+            kernel32.CloseHandle(job2)
+            job2 = None
+            time.sleep(0.6)
+
+            # Assert BOTH shared browser AND gateway remain healthy and connected
+            version_after_cli2 = fetch_cdp_version(cdp_port_2)
+            self.assertIsNotNone(version_after_cli2, "Path 2: Shared browser died after CLI #2 exited")
+            self.assertEqual(
+                version_after_cli2.get("webSocketDebuggerUrl"),
+                ws_url_2,
+                "Path 2: Shared browser was replaced after CLI #2 exited",
+            )
+            code, body = http_req(gw_port, "GET", "/api/status")
+            self.assertEqual(code, 200, f"Path 2: Gateway /api/status failed after CLI exit: {body}")
+            st = json.loads(body)
+            stats = st.get("stats", {})
+            self.assertEqual(stats.get("cdp_port"), cdp_port_2, f"Unexpected /api/status stats: {stats}")
+            self.assertIs(stats.get("headless"), False, f"Expected headed host: {stats}")
+            code_sess, body_sess = http_req(gw_port, "GET", "/api/sessions")
+            self.assertEqual(code_sess, 200, f"Path 2: Gateway /api/sessions failed after CLI exit: {body_sess}")
+            # Actively exercise gateway's live CDP WebSocket after CLI #2 exited
+            code_open, body_open = http_req(gw_port, "POST", "/api/browser/open", body={})
+            self.assertEqual(code_open, 200, f"Path 2: Gateway live CDP /api/browser/open failed after CLI exit: {body_open}")
+        finally:
+            for j in (job1, job2):
+                if j:
+                    try:
+                        kernel32.CloseHandle(j)
+                    except Exception:
+                        pass
+            for p in (cli1_proc, cli2_proc, gw_proc):
+                if p and p.poll() is None:
+                    try:
+                        p.kill()
+                        p.wait(timeout=3)
+                    except Exception:
+                        pass
+            for f in open_files:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            for p_num in (cdp_port_1, cdp_port_2):
+                try:
+                    close_cdp_browser_on_port(p_num)
+                except Exception:
+                    pass
+            time.sleep(0.3)
+            try:
+                temp_dir.cleanup()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

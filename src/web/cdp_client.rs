@@ -308,36 +308,7 @@ impl CdpBrowser {
             user_data_dir.display()
         );
 
-        let mut cmd = tokio::process::Command::new(&exe);
-        cmd.arg(format!("--remote-debugging-port={cdp_port}"))
-            .arg(format!("--user-data-dir={}", user_data_dir.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-mode")
-            .arg("--disable-background-timer-throttling")
-            .arg("--disable-renderer-backgrounding")
-            .arg("--disable-backgrounding-occluded-windows")
-            .arg("--disable-ipc-flooding-protection");
-        if launch_headless {
-            cmd.arg("--headless=new")
-                .arg("--window-size=1440,900")
-                .arg("--mute-audio")
-                .arg("about:blank");
-            #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000);
-        } else if let Some(url) = initial_url {
-            cmd.arg(url);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                BridgeError::DriverUnavailable(format!(
-                    "Failed to launch browser {}: {e}",
-                    exe.display()
-                ))
-            })?;
+        spawn_detached_browser(&exe, cdp_port, &user_data_dir, initial_url, launch_headless)?;
 
         for _ in 0..45 {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -997,9 +968,119 @@ fn resolve_browser_exe(override_path: Option<&Path>) -> Result<PathBuf, BridgeEr
     ))
 }
 
+#[cfg(windows)]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+#[cfg(windows)]
+fn browser_creation_flags(launch_headless: bool, breakaway_from_job: bool) -> u32 {
+    let mut flags = 0u32;
+    if launch_headless {
+        flags |= WIN_CREATE_NO_WINDOW;
+    }
+    if breakaway_from_job {
+        flags |= WIN_CREATE_BREAKAWAY_FROM_JOB;
+    }
+    flags
+}
+
+fn build_browser_command(
+    exe: &Path,
+    cdp_port: u16,
+    user_data_dir: &Path,
+    initial_url: Option<&str>,
+    launch_headless: bool,
+    #[cfg(windows)] breakaway_from_job: bool,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(format!("--remote-debugging-port={cdp_port}"))
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-mode")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-renderer-backgrounding")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-ipc-flooding-protection");
+    if launch_headless {
+        cmd.arg("--headless=new")
+            .arg("--window-size=1440,900")
+            .arg("--mute-audio")
+            .arg("about:blank");
+    } else if let Some(url) = initial_url {
+        cmd.arg(url);
+    }
+    #[cfg(windows)]
+    {
+        let flags = browser_creation_flags(launch_headless, breakaway_from_job);
+        if flags != 0 {
+            cmd.creation_flags(flags);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Launch Chromium/Edge detached from any parent CLI Job Object so the browser window
+/// (for interactive login or shared gateway reuse) survives CLI exit or cancellation.
+fn spawn_detached_browser(
+    exe: &Path,
+    cdp_port: u16,
+    user_data_dir: &Path,
+    initial_url: Option<&str>,
+    launch_headless: bool,
+) -> Result<(), BridgeError> {
+    #[cfg(windows)]
+    let res = match build_browser_command(
+        exe,
+        cdp_port,
+        user_data_dir,
+        initial_url,
+        launch_headless,
+        true,
+    )
+    .spawn()
+    {
+        Ok(child) => Ok(child),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            debug!(
+                "CREATE_BREAKAWAY_FROM_JOB denied for {}; retrying browser launch without breakaway",
+                exe.display()
+            );
+            build_browser_command(
+                exe,
+                cdp_port,
+                user_data_dir,
+                initial_url,
+                launch_headless,
+                false,
+            )
+            .spawn()
+        }
+        Err(e) => Err(e),
+    };
+
+    #[cfg(not(windows))]
+    let res = build_browser_command(exe, cdp_port, user_data_dir, initial_url, launch_headless)
+        .spawn();
+
+    res.map(|_| ()).map_err(|e| {
+        BridgeError::DriverUnavailable(format!("Failed to launch browser {}: {e}", exe.display()))
+    })
+}
+
 fn resolve_profile_dir(override_dir: Option<&Path>) -> PathBuf {
     if let Some(p) = override_dir {
         return p.to_path_buf();
+    }
+    if let Ok(custom_dir) = std::env::var("GEMINI_BRIDGE_PROFILE_DIR") {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local_app_data)
@@ -1062,5 +1143,20 @@ mod tests {
             Commands::Run(args) => assert!(args.headless),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn browser_creation_flags_set_breakaway_and_preserve_headed_window() {
+        assert_eq!(
+            browser_creation_flags(false, true),
+            WIN_CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(
+            browser_creation_flags(true, true),
+            WIN_CREATE_NO_WINDOW | WIN_CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(browser_creation_flags(false, false), 0);
+        assert_eq!(browser_creation_flags(true, false), WIN_CREATE_NO_WINDOW);
     }
 }
