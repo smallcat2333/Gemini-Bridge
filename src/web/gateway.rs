@@ -10,8 +10,9 @@ use crate::web::multimodal::{
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{
-    build_permission_prompt, PermissionAuditEntry, PermissionAuditFilter, PermissionDecision,
-    PermissionKind, PermissionMode, PermissionRuleInput, TimeoutAction,
+    build_permission_prompt, normalize_exact_command_text, PermissionAuditEntry,
+    PermissionAuditFilter, PermissionDecision, PermissionKind, PermissionMode, PermissionRuleInput,
+    TimeoutAction,
 };
 use crate::web::pi_config::{
     inspect_claude_code, inspect_pi_provider, install_claude_code, install_pi_provider,
@@ -675,6 +676,7 @@ async fn list_permissions_handler(
         return resp;
     }
     let broker = state.pool.permission_broker();
+    let last_event_id = broker.current_event_seq();
     let pending = broker.list_pending().await;
     let audit = broker.list_audit().await;
     let rules = broker.list_rules_sync();
@@ -691,6 +693,7 @@ async fn list_permissions_handler(
         "audit": audit,
         "audit_total": audit_total,
         "rules": rules,
+        "last_event_id": last_event_id,
         "ts": now_unix_ts()
     }))
     .into_response()
@@ -1470,42 +1473,63 @@ async fn decide_permission_handler(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_scope)
             .to_ascii_lowercase();
-        let trimmed_summary: Option<String> = {
-            let s: String = prompt.summary.trim().chars().take(120).collect();
-            (!s.is_empty()).then_some(s)
+        let exact_summary_res: Result<String, String> = {
+            let norm = normalize_exact_command_text(&prompt.summary);
+            if norm.is_empty() {
+                Err("当前审批请求缺少可确认的完整命令或摘要文本，无法沉淀规则".to_string())
+            } else if norm.chars().count() > 2048 {
+                Err("审批命令文本过长（>2048字符），无法可靠沉淀精确规则，请沿用人工审批".to_string())
+            } else if norm.ends_with("...") || norm.ends_with('…') {
+                Err("审批卡片摘要疑似被截断，缺少完整命令信息，拒绝沉淀规则以防扩大放行范围".to_string())
+            } else if norm
+                .chars()
+                .any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{7f}')
+            {
+                Err("审批命令文本包含非法控制字符，无法沉淀规则".to_string())
+            } else {
+                Ok(norm)
+            }
         };
-        let rule_cond: Result<(Option<String>, Option<String>), String> = match scope.as_str() {
+        let rule_cond: Result<(Option<String>, Option<String>, bool), String> = match scope.as_str()
+        {
             "dir" | "directory" | "path" => {
                 let first_target = prompt.targets.first().cloned().filter(|s| !s.trim().is_empty());
                 if prompt.kind == PermissionKind::RunCommand {
-                    // Never broaden a command approval into an unconstrained directory-wide allow rule.
-                    match trimmed_summary {
-                        Some(cmd) => Ok((first_target, Some(cmd))),
-                        None => Err("命令审批缺少具体命令摘要，拒绝沉淀为宽泛目录规则".to_string()),
+                    if dec == PermissionDecision::Allow && prompt.targets.len() > 1 {
+                        Err("多目录命令审批无法自动沉淀单目录放行规则，请沿用人工审批或手工配置规则".to_string())
+                    } else {
+                        // Never broaden a command approval into a directory-only or substring rule.
+                        exact_summary_res.map(|cmd| (first_target, Some(cmd), true))
                     }
                 } else if let Some(dir) = first_target {
                     if dec == PermissionDecision::Allow && prompt.targets.len() > 1 {
                         Err("多目录组合审批无法自动沉淀单目录放行规则，请在规则表中按需配置".to_string())
                     } else {
-                        Ok((Some(dir), None))
+                        Ok((Some(dir), None, false))
                     }
                 } else {
                     Err("当前审批请求缺少有效目录路径，无法沉淀目录规则".to_string())
                 }
             }
-            "command" | "summary" => match trimmed_summary {
-                Some(cmd) => {
-                    let bound_dir = if prompt.kind == PermissionKind::RunCommand
-                        && prompt.targets.len() == 1
-                    {
-                        prompt.targets.first().cloned()
-                    } else {
-                        None
-                    };
-                    Ok((bound_dir, Some(cmd)))
+            "command" | "summary" => {
+                if prompt.kind == PermissionKind::RunCommand
+                    && dec == PermissionDecision::Allow
+                    && prompt.targets.len() > 1
+                {
+                    Err("多目录命令审批无法自动沉淀放行规则，请沿用人工审批".to_string())
+                } else {
+                    exact_summary_res.map(|cmd| {
+                        let bound_dir = if prompt.kind == PermissionKind::RunCommand
+                            && prompt.targets.len() == 1
+                        {
+                            prompt.targets.first().cloned()
+                        } else {
+                            None
+                        };
+                        (bound_dir, Some(cmd), true)
+                    })
                 }
-                None => Err("当前审批请求缺少有效摘要或命令文本，无法沉淀规则".to_string()),
-            },
+            }
             other => Err(format!(
                 "不支持的规则沉淀范围 '{}'（仅支持 dir | command）",
                 other
@@ -1513,7 +1537,7 @@ async fn decide_permission_handler(
         };
 
         match rule_cond {
-            Ok((path_prefix, command_pattern))
+            Ok((path_prefix, command_pattern, exact_command))
                 if path_prefix.is_some() || command_pattern.is_some() =>
             {
                 let input = PermissionRuleInput {
@@ -1524,6 +1548,7 @@ async fn decide_permission_handler(
                     kind: Some(prompt.kind.as_str().to_string()),
                     path_prefix,
                     command_pattern,
+                    exact_command: Some(exact_command),
                     action: dec.as_str().to_string(),
                     reason: body
                         .reason

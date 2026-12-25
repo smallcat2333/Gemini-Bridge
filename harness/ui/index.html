@@ -1849,14 +1849,21 @@ async function gwFetch(method, path, bodyObj = null, sessionId = null) {
 }
 
 function switchTab(id, btn) {
+  // Capture drafts from the currently visible view (e.g. floating approval modal)
+  // BEFORE toggling tab visibility so hidden stale empty inputs never clobber user drafts.
+  capturePermReasonDrafts();
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
   const target = document.getElementById('tab-' + id);
   if (target) target.classList.add('active');
   if (btn) btn.classList.add('active');
   if (id === 'permissions') {
+    const modal = document.getElementById('permFloatModal');
+    const modalBody = document.getElementById('permFloatModalBody');
+    if (modal) modal.classList.remove('show');
+    if (modalBody) modalBody.innerHTML = '';
+    renderPermPendingList(false);
     refreshPermissionsCenter();
-    renderPermFloatModal();
   }
   if (id === 'clients') {
     renderClientSnippets();
@@ -2322,7 +2329,10 @@ async function refreshStatus() {
         s.pending_permissions ?? 0,
         true
       );
-      if (typeof s.pending_permissions === 'number' && s.pending_permissions !== permState.pending.length) {
+      const statusSeq = typeof s.permission_event_seq === 'number' ? s.permission_event_seq : null;
+      const seqBehind = statusSeq !== null && statusSeq > permState.lastEventSeq;
+      const countMismatch = typeof s.pending_permissions === 'number' && s.pending_permissions !== permState.pending.length;
+      if (seqBehind || countMismatch) {
         refreshPermissionsCenter();
       }
     }
@@ -4572,6 +4582,8 @@ let permState = {
   dismissedFloatId: null,
   sseKey: null,
   sseStatus: 'disconnected',
+  lastEventSeq: 0,
+  sseEpoch: 0,
 };
 let permNotifyEnabled = localStorage.getItem('gb_perm_notify') !== 'false';
 let permAuditDebounce = null;
@@ -4602,10 +4614,17 @@ function notifyPendingPromptIfNew(p) {
 }
 
 function capturePermReasonDrafts() {
+  const activeEl = document.activeElement;
+  const activePid = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-perm-reason-input') : null;
+  if (activePid && activeEl.offsetParent !== null) {
+    permReasonDrafts.set(activePid, activeEl.value);
+  }
   document.querySelectorAll('[data-perm-reason-input]').forEach(el => {
     if (el.offsetParent === null) return;
     const pid = el.getAttribute('data-perm-reason-input');
-    if (pid) permReasonDrafts.set(pid, el.value);
+    if (!pid || (activePid === pid && el !== activeEl)) return;
+    if (el.value === '' && (permReasonDrafts.get(pid) || '') !== '' && el !== activeEl) return;
+    permReasonDrafts.set(pid, el.value);
   });
 }
 
@@ -4777,10 +4796,10 @@ function updatePermNavAndKpis() {
   renderPermPill(permState.mode, permState.approvedTotal, permState.skippedTotal, pendingCount, gwRuntimeState.online);
 }
 
-function renderPermPendingList() {
+function renderPermPendingList(shouldCapture = true) {
   const box = document.getElementById('permPendingList');
   if (!box) return;
-  capturePermReasonDrafts();
+  if (shouldCapture) capturePermReasonDrafts();
   const activeEl = document.activeElement;
   const focusedPermId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-perm-reason-input') : null;
   const selStart = focusedPermId && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
@@ -4920,7 +4939,7 @@ function renderPermRulesTable() {
     const conds = [];
     conds.push(r.kind ? `类型: ${PERM_KIND_LABELS[r.kind] || r.kind}` : '任意操作类型');
     if (r.path_prefix) conds.push(`目录: ${r.path_prefix}`);
-    if (r.command_pattern) conds.push(`关键词: ${r.command_pattern}`);
+    if (r.command_pattern) conds.push(`${r.exact_command ? '精确命令' : '关键词'}: ${r.command_pattern}`);
     const actCls = r.action === 'allow' ? 'pass' : (r.action === 'skip' ? 'fail' : 'running');
     return `
       <tr data-rule-id="${esc(r.id)}">
@@ -5002,9 +5021,18 @@ function handleGatewayMgmtEvent(payload) {
     return;
   }
   const evName = payload.event || '';
+  const evSeq = Number(payload.id || data.last_event_id || 0);
   if (evName === 'snapshot') {
+    permState.sseEpoch += 1;
+    if (Number.isFinite(evSeq) && evSeq >= 0) {
+      permState.lastEventSeq = evSeq;
+    }
     applyPermissionSnapshot(data);
     return;
+  }
+  if (Number.isFinite(evSeq) && evSeq > 0) {
+    if (evSeq < permState.lastEventSeq) return;
+    permState.lastEventSeq = evSeq;
   }
   if (evName === 'permission_pending' && data.prompt) {
     const p = data.prompt;
@@ -5078,10 +5106,20 @@ function handleGatewayMgmtEvent(payload) {
 
 async function refreshPermissionsCenter() {
   if (!gwRuntimeState.online) return;
+  const reqSeq = permState.lastEventSeq;
+  const reqEpoch = permState.sseEpoch;
   try {
     const r = await gwFetch('GET', '/api/permissions');
     if (r.ok) {
-      applyPermissionSnapshot(JSON.parse(r.body));
+      const snap = JSON.parse(r.body);
+      const snapSeq = Number(snap.last_event_id || 0);
+      // Drop stale late HTTP response if a newer SSE snapshot or newer SSE event arrived while in flight.
+      if (permState.sseEpoch !== reqEpoch) return;
+      if (permState.lastEventSeq > reqSeq && snapSeq <= permState.lastEventSeq) return;
+      if (Number.isFinite(snapSeq) && snapSeq > permState.lastEventSeq) {
+        permState.lastEventSeq = snapSeq;
+      }
+      applyPermissionSnapshot(snap);
     }
   } catch (_) {}
 }
@@ -5325,6 +5363,7 @@ async function togglePermissionRule(id) {
       kind: r.kind || 'any',
       path_prefix: r.path_prefix || null,
       command_pattern: r.command_pattern || null,
+      exact_command: Boolean(r.exact_command),
       action: r.action,
       reason: r.reason || '',
     });

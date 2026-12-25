@@ -516,13 +516,96 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
     .unwrap();
     assert_eq!(st, 200);
     let cmd_dec_val: Value = serde_json::from_str(&body).unwrap();
-    assert!(
-        cmd_dec_val["saved_rule"]["command_pattern"]
-            .as_str()
-            .unwrap_or("")
-            .contains("cargo test"),
-        "command save_rule must retain command_pattern: {cmd_dec_val}"
+    assert_eq!(
+        cmd_dec_val["saved_rule"]["exact_command"], true,
+        "command save_rule must enforce exact_command matching: {cmd_dec_val}"
     );
+    assert_eq!(
+        cmd_dec_val["saved_rule"]["command_pattern"],
+        "cargo test --manifest-path E:\\CmdDir\\Cargo.toml"
+    );
+    // Exact same command in same dir MUST auto-allow via the saved rule
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_1),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd1_repeat: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cmd1_repeat["pending"], false);
+    assert_eq!(cmd1_repeat["decision"], "allow");
+    assert_eq!(cmd1_repeat["decision_source"], "rule");
+
+    // RV444 P1 #1: Same approved prefix with APPENDED operation MUST NOT auto-allow!
+    let sim_cmd_appended = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "cargo test --manifest-path E:\\CmdDir\\Cargo.toml && rm -rf E:\\CmdDir",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_appended),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd_app_val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        cmd_app_val["pending"], true,
+        "command containing approved prefix plus appended ops must NOT auto-allow: {cmd_app_val}"
+    );
+    let cmd_app_id = cmd_app_val["prompt"]["id"].as_str().unwrap().to_string();
+    let (st, _) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{cmd_app_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"skip","reason":"拦截附加命令"}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+
+    // Truncated command summary ending with ellipsis must be refused for quick save_rule
+    let sim_cmd_trunc = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "cargo test --manifest-path E:\\CmdDir\\Cargo.toml ...",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_trunc),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let cmd_trunc_id = serde_json::from_str::<Value>(&body).unwrap()["prompt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{cmd_trunc_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"allow","save_rule":{"scope":"command"}}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let trunc_dec: Value = serde_json::from_str(&body).unwrap();
+    assert!(trunc_dec["saved_rule"].is_null());
+    assert!(trunc_dec["rule_error"].as_str().is_some());
+
     // A DIFFERENT command mentioning the same directory E:\CmdDir must NOT be auto-allowed!
     let sim_cmd_2 = json!({
         "kind": "run_command",

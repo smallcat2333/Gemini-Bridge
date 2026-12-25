@@ -357,13 +357,17 @@ def test_prototype_and_formal_ui():
             assert len(notify_calls) >= 1, "notify_permission_request must be triggered on new pending approval"
             page.screenshot(path=str(EVIDENCE_DIR / "ui_floating_approval_modal.png"))
 
-            # Click into Permissions & Audit Center tab
-            page.click("#navPermissionsBtn")
+            # RV444 P2 #2: Typing reason in floating modal and clicking '前往审批中心' must preserve the draft!
+            page.fill("#permFloatModalBody [data-perm-reason-input]", "浮窗原因应保留到审批中心")
+            page.click("#permFloatModalBody button[data-action='goto-perm']")
             page.wait_for_selector("[data-testid='perm-pending-card']", timeout=5000)
             page.screenshot(path=str(EVIDENCE_DIR / "ui_permissions_pending.png"))
 
-            # Enter reason and verify RV438 P2 #1: arriving 2nd pending card preserves draft reason!
             card_id = page.get_attribute("[data-testid='perm-pending-card']", "data-perm-id")
+            from_float = page.input_value(f"#perm-reason-{card_id}")
+            assert from_float == "浮窗原因应保留到审批中心", f"Float modal reason draft was lost after goto-perm: {from_float}"
+
+            # Update reason and verify RV438 P2 #1: arriving 2nd pending card preserves draft reason!
             page.fill(f"#perm-reason-{card_id}", "E2E 人工放行并沉淀规则")
             sim_resp_2 = proxy_http({
                 "port": gw.port,
