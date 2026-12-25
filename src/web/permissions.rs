@@ -1023,18 +1023,14 @@ pub fn rule_matches_prompt(rule: &PermissionRule, prompt: &PermissionPrompt) -> 
     }
     if let Some(ref prefix) = rule.path_prefix {
         // Defense-in-depth for directory-only allow rules (without command_pattern):
-        // 1) For any `connect_folders` request (whether real Web DOM or explicit/simulated),
-        //    never auto-allow if title/operation text contains command signals, shell injection
-        //    syntax, or disguised command annotations inside folder items.
-        // 2) For unverified real Web DOM cards, non-ConnectFolders cards must never auto-allow
-        //    via directory-only rules.
+        // 1) Any `connect_folders` request (auto-classified or explicit) MUST conform to the
+        //    strict folder-grant whitelist structure (never allowing CLI commands like `rm`/`curl`/
+        //    `python` or injected shell fragments under a folder rule).
+        // 2) Unverified real Web DOM non-ConnectFolders cards must never auto-allow via
+        //    directory-only rules.
         if rule.action == PermissionRuleAction::Allow && rule.command_pattern.is_none() {
             if prompt.kind == PermissionKind::ConnectFolders {
-                let op_text = summary_operation_text(&prompt.summary);
-                if has_title_command_signal(&prompt.title)
-                    || has_command_signal(&op_text)
-                    || contains_shell_injection_syntax(&op_text)
-                {
+                if parse_strict_folder_grant(&prompt.title, &prompt.summary).is_none() {
                     return false;
                 }
             } else if !prompt.command_context_verified {
@@ -2165,54 +2161,132 @@ pub fn is_clean_folder_item(item: &str) -> bool {
     true
 }
 
-/// Extract the non-path operation description portion of a card summary for action-keyword
-/// classification.
-/// - For bullet-listed folder cards (`"允许访问以下文件夹： • E:\Project\Network"`), each bullet
-///   item that passes `is_clean_folder_item` is excluded so ordinary directory names containing
-///   words like `Network`, `PowerShell`, `shell`, or `脚本` never trigger command-keyword false
-///   positives; any non-path / injected / annotated bullet item is preserved so disguised commands
-///   stay visible to ambiguity and injection checks.
-/// - For non-bullet standard folder-grant summaries (`"允许访问以下文件夹： E:\Project\Network"` or
-///   `'允许访问以下文件夹： "E:\Project\My Network"'`), if the text before the first `:`/`：` is an
-///   explicit folder-grant prefix and the remainder is a clean standalone path, only the prefix is
-///   returned for operation-keyword inspection.
-pub fn summary_operation_text(summary: &str) -> String {
+fn split_outside_quotes<F: Fn(char) -> bool>(raw: &str, is_sep: F) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut active_quote: Option<char> = None;
+    for ch in raw.chars() {
+        if let Some(q) = active_quote {
+            cur.push(ch);
+            if ch == q {
+                active_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            active_quote = Some(ch);
+            cur.push(ch);
+        } else if is_sep(ch) {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
+}
+
+/// Strictly parse a pure path list (single path, comma/newline-separated paths, or
+/// whitespace-separated quoted/unquoted paths) where EVERY item MUST be a clean standalone
+/// directory path. Any stray CLI command name, flag, URL, relative traversal, UNC/device path,
+/// or shell syntax causes `None`.
+fn parse_strict_path_list(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || contains_shell_injection_syntax(trimmed) {
+        return None;
+    }
+    if is_clean_folder_item(trimmed) {
+        return Some(vec![trimmed.to_string()]);
+    }
+    // Comma / newline separated path list (e.g. `E:\Project\Network, E:\Project\Shell`)
+    let comma_or_line = split_outside_quotes(trimmed, |c| matches!(c, ',' | '，' | '\n' | '\r'));
+    if comma_or_line.len() >= 2 && comma_or_line.iter().all(|p| is_clean_folder_item(p)) {
+        return Some(comma_or_line);
+    }
+    // Space-separated pure path list (e.g. `"E:\Safe\a" "E:\Safe\b"` or `E:\Safe\a E:\Safe\b`)
+    let ws_parts = split_outside_quotes(trimmed, char::is_whitespace);
+    if ws_parts.len() >= 2 && ws_parts.iter().all(|p| is_clean_folder_item(p)) {
+        return Some(ws_parts);
+    }
+    None
+}
+
+/// Strict whitelist verifier for genuine folder-grant cards.
+/// Returns `Some(clean_paths)` ONLY when:
+/// 1) `title` carries no command-execution signal; AND
+/// 2) `summary` matches an explicit pure-folder structure:
+///    - Bullet list (`•`) with an empty or pure folder-grant prefix where EVERY bullet item passes
+///      `is_clean_folder_item`, OR
+///    - Non-bullet `<explicit folder-grant prefix>[:：] <pure path list>`, OR
+///    - Bare `<pure path list>` when `title` explicitly denotes a folder grant.
+/// Any disguised CLI command (`rm`, `del`, `curl`, `wget`, `python`, `node`, `git`, `npm`,
+/// `powershell`, `cmd`, etc.), shell metacharacter, or non-path commentary returns `None`.
+pub fn parse_strict_folder_grant(title: &str, summary: &str) -> Option<Vec<String>> {
+    if has_title_command_signal(title) {
+        return None;
+    }
     let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Structure A: Bullet-listed folder grant (`允许访问以下文件夹： • E:\Project\Network`)
     if trimmed.contains('•') {
         let mut parts = trimmed.split('•');
-        let mut op_segments: Vec<String> = Vec::new();
-        if let Some(prefix) = parts.next() {
-            let p = prefix.trim();
-            if !p.is_empty() {
-                op_segments.push(p.to_string());
+        let prefix = parts.next().unwrap_or("").trim();
+        if !prefix.is_empty() {
+            if has_title_command_signal(prefix)
+                || has_command_signal(prefix)
+                || contains_shell_injection_syntax(prefix)
+                || !(has_explicit_folder_grant_summary(prefix) || has_folder_signal(prefix))
+            {
+                return None;
             }
+        } else if !has_folder_signal(title) {
+            return None;
         }
-        for item in parts {
-            let cleaned = item.trim().trim_matches(['\r', '\n', ' ']);
+        let mut items = Vec::new();
+        for raw_item in parts {
+            let cleaned = raw_item.trim().trim_matches(['\r', '\n', ' ']);
             if cleaned.is_empty() {
                 continue;
             }
             if !is_clean_folder_item(cleaned) {
-                op_segments.push(cleaned.to_string());
+                return None;
             }
+            items.push(cleaned.to_string());
         }
-        return op_segments.join(" ");
+        return (!items.is_empty()).then_some(items);
     }
 
-    // Non-bullet standard folder grant: "<explicit folder grant prefix>[:：] <single clean path>"
+    // Structure B: Non-bullet explicit folder-grant prefix + colon + pure path list
     for sep in ['：', ':'] {
         if let Some((prefix, rest)) = trimmed.split_once(sep) {
             let prefix_t = prefix.trim();
             let rest_t = rest.trim();
-            if !rest_t.is_empty()
+            if prefix_t.len() >= 2
+                && !rest_t.is_empty()
                 && has_explicit_folder_grant_summary(prefix_t)
-                && is_clean_folder_item(rest_t)
+                && !has_title_command_signal(prefix_t)
+                && !has_command_signal(prefix_t)
+                && !contains_shell_injection_syntax(prefix_t)
             {
-                return prefix_t.to_string();
+                return parse_strict_path_list(rest_t);
             }
         }
     }
-    trimmed.to_string()
+
+    // Structure C: Bare pure path list when title explicitly denotes a folder grant
+    if has_folder_signal(title) {
+        return parse_strict_path_list(trimmed);
+    }
+
+    None
 }
 
 fn has_explicit_folder_grant_summary(summary: &str) -> bool {
@@ -2228,26 +2302,19 @@ fn has_explicit_folder_grant_summary(summary: &str) -> bool {
 }
 
 pub fn classify_permission_kind(title: &str, summary: &str) -> PermissionKind {
-    let op_summary = summary_operation_text(summary);
-    let title_cmd = has_title_command_signal(title);
-    let summary_cmd = has_command_signal(&op_summary) || contains_shell_injection_syntax(&op_summary);
-    let title_folder = has_folder_signal(title);
-    let summary_folder_grant = has_explicit_folder_grant_summary(&op_summary);
-    let title_ws = has_workspace_signal(title);
-    let summary_ws = has_workspace_signal(&op_summary);
+    // 1) Pure folder-grant whitelist structure (handles ordinary folder names like Network/PowerShell
+    //    while rejecting ANY disguised CLI command or shell-injection suffix).
+    if parse_strict_folder_grant(title, summary).is_some() {
+        return PermissionKind::ConnectFolders;
+    }
 
-    // Command title always wins so command cards referencing a "folder"/"目录" in their summary
-    // are NEVER misclassified as ConnectFolders.
+    let title_cmd = has_title_command_signal(title);
+    let summary_cmd = has_command_signal(summary) || contains_shell_injection_syntax(summary);
+    let title_ws = has_workspace_signal(title);
+    let summary_ws = has_workspace_signal(summary);
+
     if title_cmd {
         return PermissionKind::RunCommand;
-    }
-    if title_folder {
-        // Ambiguous card (folder title + command keywords in summary) falls back to Unknown
-        // so it will NOT be treated as a pure ConnectFolders grant.
-        if summary_cmd {
-            return PermissionKind::Unknown;
-        }
-        return PermissionKind::ConnectFolders;
     }
     if title_ws {
         if summary_cmd {
@@ -2255,13 +2322,14 @@ pub fn classify_permission_kind(title: &str, summary: &str) -> PermissionKind {
         }
         return PermissionKind::WorkspaceAction;
     }
+    if has_folder_signal(title) {
+        // Folder title that failed strict pure-folder structure verification is ambiguous
+        // (e.g. disguised CLI command or shell injection) -> Unknown (never ConnectFolders).
+        return PermissionKind::Unknown;
+    }
 
-    // No explicit kind in title: check command signals BEFORE folder grant phrases,
-    // and never classify as ConnectFolders merely because a file path contains "folder"/"目录".
     if summary_cmd {
         PermissionKind::RunCommand
-    } else if summary_folder_grant {
-        PermissionKind::ConnectFolders
     } else if summary_ws {
         PermissionKind::WorkspaceAction
     } else {
