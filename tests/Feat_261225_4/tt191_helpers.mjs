@@ -11,6 +11,7 @@ fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
 export function resolveGatewayBinary() {
   const candidates = [
     process.env.GB_BIN,
+    path.join(REPO_ROOT, 'target', 'tt194', 'debug', 'gemini-bridge.exe'),
     path.join(REPO_ROOT, 'target', 'tt191', 'debug', 'gemini-bridge.exe'),
     path.join(REPO_ROOT, 'target', 'tt185', 'debug', 'gemini-bridge.exe'),
     path.join(REPO_ROOT, 'target', 'debug', 'gemini-bridge.exe'),
