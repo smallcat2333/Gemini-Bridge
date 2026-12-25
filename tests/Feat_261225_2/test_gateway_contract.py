@@ -331,6 +331,7 @@ class Feat2612252GatewayContractTests(unittest.TestCase):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
         JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0000_0800
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x0000_2000
         PROCESS_SET_QUOTA = 0x0100
         PROCESS_TERMINATE = 0x0001
 
@@ -381,7 +382,9 @@ class Feat2612252GatewayContractTests(unittest.TestCase):
             job = kernel32.CreateJobObjectW(None, None)
             self.assertTrue(job, "CreateJobObjectW failed")
             info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            info.BasicLimitInformation.LimitFlags = (
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            )
             ok = kernel32.SetInformationJobObject(
                 job,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,

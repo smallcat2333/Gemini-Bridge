@@ -155,7 +155,15 @@ async fn run_child_with_timeout(
         }
     };
 
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
+    let child_pid = child.id();
+    let mut step_job = child_pid.and_then(step_job::StepProcessTreeJob::create_and_assign);
+
+    let outcome = match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        child.wait_with_output(),
+    )
+    .await
+    {
         Ok(Ok(output)) => {
             let stdout = truncate_middle(&String::from_utf8_lossy(&output.stdout));
             let stderr = truncate_middle(&String::from_utf8_lossy(&output.stderr));
@@ -177,15 +185,196 @@ async fn run_child_with_timeout(
             duration_ms: started.elapsed().as_millis() as u64,
             timed_out: false,
         },
-        Err(_) => ExecOutcome {
-            command: label.to_string(),
-            exit_code: 124,
-            stdout: String::new(),
-            stderr: format!("Execution timed out after {timeout_secs}s"),
-            duration_ms: started.elapsed().as_millis() as u64,
-            timed_out: true,
-        },
+        Err(_) => {
+            step_job::terminate_step_tree(child_pid, &mut step_job);
+            ExecOutcome {
+                command: label.to_string(),
+                exit_code: 124,
+                stdout: String::new(),
+                stderr: format!("Execution timed out after {timeout_secs}s"),
+                duration_ms: started.elapsed().as_millis() as u64,
+                timed_out: true,
+            }
+        }
+    };
+
+    // Dropping `step_job` (configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) also sweeps
+    // any stray descendants left behind by wrapper scripts (e.g. `cmd /C pi ...`) after step exit.
+    drop(step_job);
+    outcome
+}
+
+#[cfg(windows)]
+mod step_job {
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    #[cfg(test)]
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    #[cfg(test)]
+    const STILL_ACTIVE: u32 = 259;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
     }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        #[cfg(test)]
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct StepProcessTreeJob {
+        handle: usize,
+    }
+
+    impl StepProcessTreeJob {
+        pub fn create_and_assign(pid: u32) -> Option<Self> {
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if set_ok == 0 {
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            let proc_handle =
+                unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if proc_handle.is_null() {
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            let assigned = unsafe { AssignProcessToJobObject(job, proc_handle) };
+            unsafe { CloseHandle(proc_handle) };
+            if assigned == 0 {
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            Some(Self {
+                handle: job as usize,
+            })
+        }
+
+        pub fn terminate(&mut self) -> bool {
+            if self.handle == 0 {
+                return false;
+            }
+            let h = self.handle as *mut c_void;
+            let ok = unsafe { TerminateJobObject(h, 1) } != 0;
+            unsafe { CloseHandle(h) };
+            self.handle = 0;
+            ok
+        }
+    }
+
+    impl Drop for StepProcessTreeJob {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe { CloseHandle(self.handle as *mut c_void) };
+                self.handle = 0;
+            }
+        }
+    }
+
+    pub fn terminate_step_tree(pid: Option<u32>, job: &mut Option<StepProcessTreeJob>) {
+        if let Some(mut j) = job.take() {
+            if j.terminate() {
+                return;
+            }
+        }
+        if let Some(p) = pid {
+            let mut tk = std::process::Command::new("taskkill");
+            tk.args(["/F", "/T", "/PID", &p.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = tk.status();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_process_alive(pid: u32) -> bool {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+        unsafe { CloseHandle(handle) };
+        ok && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+mod step_job {
+    pub struct StepProcessTreeJob;
+
+    impl StepProcessTreeJob {
+        pub fn create_and_assign(_pid: u32) -> Option<Self> {
+            None
+        }
+    }
+
+    pub fn terminate_step_tree(_pid: Option<u32>, _job: &mut Option<StepProcessTreeJob>) {}
 }
 
 /// Format execution outcomes as a compact incremental feedback prompt for Gemini.
@@ -242,4 +431,57 @@ fn truncate_middle(s: &str) -> String {
     let head: String = chars[..head_len].iter().collect();
     let tail: String = chars[chars.len() - tail_len..].iter().collect();
     format!("{head}\n\n...[{omitted} chars omitted]...\n\n{tail}")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pi_cmd_wrapper_timeout_terminates_descendant_process_tree() {
+        let dir = std::env::temp_dir().join(format!(
+            "gb-exec-proxy-timeout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let shim_cmd = dir.join("fake_pi.cmd");
+
+        // Simulates default Windows `pi.cmd` launched via `cmd /C`: spawns a detached long-lived
+        // descendant process, records its PID, and hangs until `run_child_with_timeout` expires.
+        let script = format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive -Command \"$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/C ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 30\"\r\n",
+            pid_file.display()
+        );
+        std::fs::write(&shim_cmd, script).unwrap();
+
+        let cfg = ExecConfig {
+            backend: ExecBackend::Pi,
+            pi_cmd: shim_cmd.to_string_lossy().to_string(),
+            pi_args: Vec::new(),
+            timeout_secs: 3,
+        };
+
+        let outcome = execute_local_step("simulate hung pi", &dir, &cfg).await;
+        assert!(outcome.timed_out, "step must report timed_out=true");
+        assert_eq!(outcome.exit_code, 124, "timed-out step must return exit 124");
+
+        let pid_text = std::fs::read_to_string(&pid_file)
+            .expect("fake_pi.cmd should have written grandchild PID before timeout");
+        let grandchild_pid: u32 = pid_text.trim().parse().expect("valid grandchild PID");
+
+        let mut dead = false;
+        for _ in 0..30 {
+            if !step_job::is_process_alive(grandchild_pid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            dead,
+            "descendant process (PID {grandchild_pid}) spawned by timed-out `cmd /C` pi wrapper MUST be terminated"
+        );
+    }
 }

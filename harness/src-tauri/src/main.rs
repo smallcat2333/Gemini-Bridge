@@ -493,6 +493,7 @@ mod proc_control {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     #[cfg(test)]
     const STILL_ACTIVE: u32 = 259;
 
@@ -581,13 +582,12 @@ mod proc_control {
 
     /// Windows Job Object wrapper for CLI tasks.
     ///
-    /// Uses `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (and intentionally NOT `KILL_ON_JOB_CLOSE`) so that:
+    /// Uses `JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that:
     /// - Long-lived Chromium/Edge browsers launched with `CREATE_BREAKAWAY_FROM_JOB` leave this Job
-    ///   and survive both CLI normal exit and explicit cancel/quit (preserving login windows & shared gateways).
-    /// - Normal CLI exit only closes the Job handle without killing any surviving browser process even if
-    ///   an outer policy blocked breakaway.
-    /// - Explicit cancel (`stop_cli_task`) and tray exit (`kill_managed_children_nonblocking`) call
-    ///   `TerminateJobObject`, atomically killing the CLI entry process and all `exec-proxy` descendants.
+    ///   and survive CLI normal exit, explicit cancel, and tray quit (preserving login windows & shared gateways).
+    /// - Any stray non-breakaway CLI / `exec-proxy` descendants are atomically cleaned up both on
+    ///   CLI natural exit (`CloseHandle` triggers `KILL_ON_JOB_CLOSE`) and on explicit cancel / tray quit
+    ///   (`TerminateJobObject`).
     pub struct ProcessTreeJob {
         handle: usize,
     }
@@ -599,7 +599,8 @@ mod proc_control {
                 return None;
             }
             let mut info = JobObjectExtendedLimitInformation::default();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            info.basic_limit_information.limit_flags =
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let set_ok = unsafe {
                 SetInformationJobObject(
                     job,
@@ -1538,55 +1539,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cli_normal_exit_preserves_browser_and_cancel_preserves_breakaway_browser() {
-        // Part A: CLI exits normally (exit 0) and drops ProcessTreeJob; spawned child (simulating
-        // a cold-started browser) MUST remain alive because KILL_ON_JOB_CLOSE is not set.
-        let mut cmd_normal = Command::new("powershell");
-        cmd_normal
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/C ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru; Write-Output $p.Id; exit 0",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-
-        let mut child_normal = cmd_normal.spawn().unwrap();
-        let normal_parent_pid = child_normal.id().expect("normal parent pid");
-        let job_normal = proc_control::ProcessTreeJob::create_and_assign(normal_parent_pid);
-        assert!(job_normal.is_some(), "Job Object must attach to normal-exit CLI");
-
-        let mut lines_normal = BufReader::new(child_normal.stdout.take().unwrap()).lines();
-        let browser_pid_a: u32 = tokio::time::timeout(Duration::from_secs(6), lines_normal.next_line())
-            .await
-            .expect("timed out waiting for Part A browser PID")
-            .unwrap()
-            .expect("expected Part A browser PID")
-            .trim()
-            .parse()
-            .expect("valid Part A browser PID");
-
-        let status = tokio::time::timeout(Duration::from_secs(6), child_normal.wait())
-            .await
-            .expect("normal CLI should exit promptly")
-            .unwrap();
-        assert!(status.success(), "normal CLI should exit with code 0");
-
-        // Drop the Job handle exactly as run_cli_task does upon normal exit.
-        drop(job_normal);
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let survived_normal_exit = proc_control::is_process_alive(browser_pid_a);
-        let _ = proc_control::terminate_pid(browser_pid_a);
-        assert!(
-            survived_normal_exit,
-            "cold-started browser child (PID {browser_pid_a}) MUST survive CLI normal exit"
-        );
-
-        // Part B: CLI spawns BOTH a regular descendant (exec-proxy) AND a breakaway browser
-        // (CREATE_BREAKAWAY_FROM_JOB). Explicit cancel / tray quit MUST kill CLI + exec-proxy
-        // while keeping the breakaway browser alive.
-        let ps_breakaway = r#"
+        let win_spawn_cs = r#"
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -1620,14 +1573,73 @@ public static class WinSpawn {
     }
 }
 "@
-$proxy = Start-Process -FilePath 'cmd.exe' -ArgumentList '/C ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru
-$browserPid = [WinSpawn]::SpawnBreakaway('cmd.exe /C ping -n 30 127.0.0.1 >nul')
-Write-Output "$($proxy.Id),$browserPid"
-Start-Sleep -Seconds 30
 "#;
+
+        // Part A: CLI spawns BOTH a stray exec-proxy descendant (non-breakaway) AND a cold-started
+        // browser (CREATE_BREAKAWAY_FROM_JOB), then exits naturally (exit 0) and drops ProcessTreeJob.
+        // Assert: stray exec-proxy descendant is killed on Job close, while breakaway browser survives!
+        let ps_normal = format!(
+            "{win_spawn_cs}\n$proxy = Start-Process -FilePath 'cmd.exe' -ArgumentList '/C ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru\n$browserPid = [WinSpawn]::SpawnBreakaway('cmd.exe /C ping -n 30 127.0.0.1 >nul')\nWrite-Output \"$($proxy.Id),$browserPid\"\nexit 0\n"
+        );
+        let mut cmd_normal = Command::new("powershell");
+        cmd_normal
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_normal])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+
+        let mut child_normal = cmd_normal.spawn().unwrap();
+        let normal_parent_pid = child_normal.id().expect("normal parent pid");
+        let job_normal = proc_control::ProcessTreeJob::create_and_assign(normal_parent_pid);
+        assert!(job_normal.is_some(), "Job Object must attach to normal-exit CLI");
+
+        let mut lines_normal = BufReader::new(child_normal.stdout.take().unwrap()).lines();
+        let pids_a = tokio::time::timeout(Duration::from_secs(12), lines_normal.next_line())
+            .await
+            .expect("timed out waiting for Part A PIDs")
+            .unwrap()
+            .expect("expected Part A PIDs line");
+        let parts_a: Vec<&str> = pids_a.trim().split(',').collect();
+        assert_eq!(parts_a.len(), 2, "expected proxy,browser PIDs in Part A, got: {pids_a}");
+        let stray_proxy_pid: u32 = parts_a[0].parse().expect("valid stray proxy PID");
+        let browser_pid_a: u32 = parts_a[1].parse().expect("valid Part A browser PID");
+
+        let status = tokio::time::timeout(Duration::from_secs(6), child_normal.wait())
+            .await
+            .expect("normal CLI should exit promptly")
+            .unwrap();
+        assert!(status.success(), "normal CLI should exit with code 0");
+
+        // Drop the Job handle exactly as run_cli_task does upon normal exit.
+        drop(job_normal);
+        let mut stray_proxy_dead = false;
+        for _ in 0..30 {
+            if !proc_control::is_process_alive(stray_proxy_pid) {
+                stray_proxy_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let survived_normal_exit = proc_control::is_process_alive(browser_pid_a);
+        let _ = proc_control::terminate_pid(browser_pid_a);
+        assert!(
+            stray_proxy_dead,
+            "stray non-breakaway exec-proxy descendant (PID {stray_proxy_pid}) MUST be cleaned up on CLI exit"
+        );
+        assert!(
+            survived_normal_exit,
+            "breakaway cold-started browser (PID {browser_pid_a}) MUST survive CLI normal exit"
+        );
+
+        // Part B: CLI spawns BOTH a regular descendant (exec-proxy) AND a breakaway browser
+        // (CREATE_BREAKAWAY_FROM_JOB). Explicit cancel / tray quit MUST kill CLI + exec-proxy
+        // while keeping the breakaway browser alive.
+        let ps_breakaway = format!(
+            "{win_spawn_cs}\n$proxy = Start-Process -FilePath 'cmd.exe' -ArgumentList '/C ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru\n$browserPid = [WinSpawn]::SpawnBreakaway('cmd.exe /C ping -n 30 127.0.0.1 >nul')\nWrite-Output \"$($proxy.Id),$browserPid\"\nStart-Sleep -Seconds 30\n"
+        );
         let mut cmd_cancel = Command::new("powershell");
         cmd_cancel
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_breakaway])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_breakaway])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
