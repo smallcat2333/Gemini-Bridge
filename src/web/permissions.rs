@@ -989,13 +989,15 @@ pub fn rule_matches_prompt(rule: &PermissionRule, prompt: &PermissionPrompt) -> 
     if let Some(ref prefix) = rule.path_prefix {
         // Defense-in-depth for unverified real Web DOM cards: a directory-only allow rule
         // (without command_pattern) must NEVER auto-allow a card that carries command signals
-        // or is not an unambiguous ConnectFolders prompt.
+        // in its operation description or is not an unambiguous ConnectFolders prompt.
+        // Verified bullet-list path items (e.g. `• E:\Project\Network`) are excluded from
+        // keyword scanning so ordinary directory names never disable folder rules.
         if rule.action == PermissionRuleAction::Allow
             && rule.command_pattern.is_none()
             && !prompt.command_context_verified
             && (prompt.kind != PermissionKind::ConnectFolders
-                || has_command_signal(&prompt.title)
-                || has_command_signal(&prompt.summary))
+                || has_title_command_signal(&prompt.title)
+                || has_command_signal(&summary_operation_text(&prompt.summary)))
         {
             return false;
         }
@@ -2091,7 +2093,7 @@ fn has_workspace_signal(raw: &str) -> bool {
         || low.contains("drive")
 }
 
-fn has_title_command_signal(title: &str) -> bool {
+pub fn has_title_command_signal(title: &str) -> bool {
     let low = title.to_lowercase();
     has_command_signal(&low)
         || low.contains("执行")
@@ -2099,6 +2101,37 @@ fn has_title_command_signal(title: &str) -> bool {
         || low.starts_with("run ")
         || low.contains(" run ")
         || low.contains("execute")
+}
+
+/// Extract the non-path operation description portion of a card summary for action-keyword
+/// classification. For bullet-listed folder cards (`"允许访问以下文件夹： • E:\Project\Network"`),
+/// each bullet item that validates as a clean standalone filesystem path is excluded so ordinary
+/// folder names containing words like `Network`, `shell`, `command`, or `脚本` are NEVER mistaken
+/// for command-execution keywords; any non-path bullet item is preserved so disguised commands
+/// remain visible to ambiguity/command checks.
+pub fn summary_operation_text(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if !trimmed.contains('•') {
+        return trimmed.to_string();
+    }
+    let mut parts = trimmed.split('•');
+    let mut op_segments: Vec<String> = Vec::new();
+    if let Some(prefix) = parts.next() {
+        let p = prefix.trim();
+        if !p.is_empty() {
+            op_segments.push(p.to_string());
+        }
+    }
+    for item in parts {
+        let cleaned = item.trim().trim_matches(['\r', '\n', ' ']);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if validate_and_normalize_rule_path(cleaned).is_err() {
+            op_segments.push(cleaned.to_string());
+        }
+    }
+    op_segments.join(" ")
 }
 
 fn has_explicit_folder_grant_summary(summary: &str) -> bool {
@@ -2114,12 +2147,13 @@ fn has_explicit_folder_grant_summary(summary: &str) -> bool {
 }
 
 pub fn classify_permission_kind(title: &str, summary: &str) -> PermissionKind {
+    let op_summary = summary_operation_text(summary);
     let title_cmd = has_title_command_signal(title);
-    let summary_cmd = has_command_signal(summary);
+    let summary_cmd = has_command_signal(&op_summary);
     let title_folder = has_folder_signal(title);
-    let summary_folder_grant = has_explicit_folder_grant_summary(summary);
+    let summary_folder_grant = has_explicit_folder_grant_summary(&op_summary);
     let title_ws = has_workspace_signal(title);
-    let summary_ws = has_workspace_signal(summary);
+    let summary_ws = has_workspace_signal(&op_summary);
 
     // Command title always wins so command cards referencing a "folder"/"目录" in their summary
     // are NEVER misclassified as ConnectFolders.
@@ -3385,5 +3419,64 @@ mod tests {
                 p.targets
             );
         }
+
+        // 6) RV454 R5 regression fix: ordinary folder names containing words like `Network`,
+        //    `shell`, `command`, or `脚本` in a real Web folder grant card MUST stay ConnectFolders
+        //    and match folder allow/skip/ask rules normally, while disguised commands still stay Unknown!
+        let allow_network = broker
+            .create_rule(PermissionRuleInput {
+                id: None,
+                name: Some("允许 Network 目录".into()),
+                enabled: Some(true),
+                priority: Some(5),
+                kind: Some("connect_folders".into()),
+                path_prefix: Some("E:\\Project\\Network".into()),
+                command_pattern: None,
+                exact_command: None,
+                action: "allow".into(),
+                reason: None,
+            })
+            .await
+            .unwrap();
+
+        for folder_path in [
+            r"E:\Project\Network",
+            r"E:\Project\Network\shell_tools",
+            r"E:\Project\Network\脚本仓库",
+        ] {
+            let summary = format!("允许访问以下文件夹： • {folder_path}");
+            let p_real_folder = build_permission_prompt(
+                4,
+                None,
+                "t",
+                "关联文件夹".into(),
+                summary,
+                "允许".into(),
+                "跳过".into(),
+            );
+            assert!(!p_real_folder.command_context_verified);
+            assert_eq!(
+                p_real_folder.kind,
+                PermissionKind::ConnectFolders,
+                "real folder grant for {folder_path} must remain ConnectFolders"
+            );
+            assert!(
+                rule_matches_prompt(&allow_network, &p_real_folder),
+                "folder allow rule must match real Web folder grant for {folder_path}"
+            );
+        }
+
+        // Disguised command stuffed into a bullet item MUST still be classified Unknown and blocked
+        let p_disguised_bullet = build_permission_prompt(
+            5,
+            None,
+            "t",
+            "关联文件夹".into(),
+            r"允许访问以下文件夹： • powershell -c del E:\Project\Network".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        assert_eq!(p_disguised_bullet.kind, PermissionKind::Unknown);
+        assert!(!rule_matches_prompt(&allow_network, &p_disguised_bullet));
     }
 }

@@ -10,9 +10,9 @@ use crate::web::multimodal::{
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{
-    build_permission_prompt, has_command_signal, validate_exact_command_text,
-    PermissionAuditEntry, PermissionAuditFilter, PermissionDecision, PermissionKind,
-    PermissionMode, PermissionRuleInput, TimeoutAction,
+    build_permission_prompt, has_command_signal, has_title_command_signal, summary_operation_text,
+    validate_exact_command_text, PermissionAuditEntry, PermissionAuditFilter, PermissionDecision,
+    PermissionKind, PermissionMode, PermissionRuleInput, TimeoutAction,
 };
 use crate::web::pi_config::{
     inspect_claude_code, inspect_pi_provider, install_claude_code, install_pi_provider,
@@ -1496,8 +1496,8 @@ async fn decide_permission_handler(
                         exact_summary_res.map(|cmd| (first_target, Some(cmd), true))
                     }
                 } else if prompt.kind != PermissionKind::ConnectFolders
-                    || has_command_signal(&prompt.title)
-                    || has_command_signal(&prompt.summary)
+                    || has_title_command_signal(&prompt.title)
+                    || has_command_signal(&summary_operation_text(&prompt.summary))
                 {
                     Err("当前审批请求并非明确的纯文件夹授权（或包含命令信号），拒绝沉淀为目录规则，请继续人工审批".to_string())
                 } else if !prompt.command_context_verified && !prompt.summary.contains('•') {
