@@ -325,26 +325,42 @@ struct TabSlotCheckoutGuard {
     tab: CdpTab,
     tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
     submitted_prompt: Arc<AtomicBool>,
+    detached_session: Arc<AtomicBool>,
     armed: bool,
 }
 
 impl TabSlotCheckoutGuard {
-    fn new(slot_id: usize, tab: CdpTab, tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>) -> Self {
+    fn new(
+        slot_id: usize,
+        tab: CdpTab,
+        tab_slots: Arc<Mutex<Vec<ManagedTabSlot>>>,
+        initially_detached: bool,
+    ) -> Self {
         Self {
             slot_id,
             tab,
             tab_slots,
             submitted_prompt: Arc::new(AtomicBool::new(false)),
+            detached_session: Arc::new(AtomicBool::new(initially_detached)),
             armed: true,
         }
     }
 
+    fn mark_detached(&self) {
+        self.detached_session.store(true, Ordering::SeqCst);
+    }
+
     fn mark_submitted(&self) {
+        self.detached_session.store(true, Ordering::SeqCst);
         self.submitted_prompt.store(true, Ordering::SeqCst);
     }
 
     fn was_submitted(&self) -> bool {
         self.submitted_prompt.load(Ordering::SeqCst)
+    }
+
+    fn was_detached(&self) -> bool {
+        self.detached_session.load(Ordering::SeqCst)
     }
 
     fn disarm(&mut self) {
@@ -361,11 +377,17 @@ impl Drop for TabSlotCheckoutGuard {
         let tab = self.tab.clone();
         let tab_slots = Arc::clone(&self.tab_slots);
         let submitted = self.submitted_prompt.load(Ordering::SeqCst);
+        let detached = self.detached_session.load(Ordering::SeqCst);
 
         if !submitted {
             if let Ok(mut slots) = tab_slots.try_lock() {
                 if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                     s.in_use = false;
+                    if detached {
+                        s.current_session = None;
+                        s.current_url = None;
+                        s.is_blank = false;
+                    }
                     s.last_used = Instant::now();
                 }
                 return;
@@ -376,8 +398,10 @@ impl Drop for TabSlotCheckoutGuard {
             handle.spawn(async move {
                 let mut should_close = false;
                 if submitted {
+                    // Tight fallback budget (<= 350ms) so even after a 1400ms hard abort
+                    // total stop/close completes strictly within the 2000ms SLA.
                     let stopped =
-                        stop_generation_for_cancel(&tab, Duration::from_millis(800)).await;
+                        stop_generation_for_cancel(&tab, Duration::from_millis(350)).await;
                     if !stopped {
                         should_close = true;
                     }
@@ -392,8 +416,9 @@ impl Drop for TabSlotCheckoutGuard {
                     } else {
                         if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                             s.in_use = false;
-                            if submitted {
+                            if submitted || detached {
                                 s.current_session = None;
+                                s.current_url = None;
                                 s.is_blank = false;
                             }
                             s.last_used = Instant::now();
@@ -402,7 +427,7 @@ impl Drop for TabSlotCheckoutGuard {
                     }
                 };
                 if let Some(t) = removed_tab {
-                    t.close().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(150), t.close()).await;
                 }
             });
         }
@@ -852,6 +877,9 @@ impl WebPool {
                     // Priority 3: Reuse LRU idle tab of the same account by clicking in-page「新对话」!
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleSameAccount {
                         slot_id: s.id,
@@ -870,6 +898,9 @@ impl WebPool {
                     // Priority 5: At max_tabs cap, reuse LRU idle tab from another account in-place.
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
@@ -889,6 +920,9 @@ impl WebPool {
                 {
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleSameAccount {
                         slot_id: s.id,
@@ -905,6 +939,9 @@ impl WebPool {
                 {
                     let s = &mut slots[idx];
                     s.in_use = true;
+                    s.current_session = None;
+                    s.current_url = None;
+                    s.is_blank = false;
                     s.last_used = Instant::now();
                     PickAction::ReuseIdleOtherAccount {
                         slot_id: s.id,
@@ -922,8 +959,12 @@ impl WebPool {
                 tab,
                 prev_task_mode,
             } => {
-                let mut guard =
-                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    false,
+                );
                 if is_turn_cancelled(cancel) {
                     return Err(BridgeError::Cancelled(
                         "Client disconnected during tab checkout".into(),
@@ -962,8 +1003,12 @@ impl WebPool {
                 tab,
                 prev_task_mode,
             } => {
-                let mut guard =
-                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    false,
+                );
                 if is_turn_cancelled(cancel) {
                     return Err(BridgeError::Cancelled(
                         "Client disconnected during blank tab checkout".into(),
@@ -996,8 +1041,12 @@ impl WebPool {
                 self.open_new_slot(account, None, deadline, cancel).await
             }
             PickAction::ReuseIdleSameAccount { slot_id, tab } => {
-                let mut guard =
-                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    true,
+                );
                 if is_turn_cancelled(cancel) {
                     return Err(BridgeError::Cancelled(
                         "Client disconnected before reusing idle tab".into(),
@@ -1052,8 +1101,12 @@ impl WebPool {
                 }
             }
             PickAction::ReuseIdleOtherAccount { slot_id, tab } => {
-                let mut guard =
-                    TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+                let mut guard = TabSlotCheckoutGuard::new(
+                    slot_id,
+                    tab.clone(),
+                    Arc::clone(&self.tab_slots),
+                    true,
+                );
                 if is_turn_cancelled(cancel) {
                     return Err(BridgeError::Cancelled(
                         "Client disconnected before cross-account tab reuse".into(),
@@ -1135,7 +1188,12 @@ impl WebPool {
                 last_used: Instant::now(),
             });
         }
-        let guard = TabSlotCheckoutGuard::new(slot_id, tab.clone(), Arc::clone(&self.tab_slots));
+        let guard = TabSlotCheckoutGuard::new(
+            slot_id,
+            tab.clone(),
+            Arc::clone(&self.tab_slots),
+            true,
+        );
         Ok(CheckedOutSlot {
             slot_id,
             tab,
@@ -1177,6 +1235,7 @@ impl WebPool {
         session_key: Option<&str>,
         exec_res: &Result<TurnResponse, BridgeError>,
         submitted_prompt: bool,
+        detached_session: bool,
         stop_confirmed: bool,
     ) {
         match exec_res {
@@ -1205,6 +1264,7 @@ impl WebPool {
                 if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                     s.in_use = false;
                     s.current_session = None;
+                    s.current_url = None;
                     s.is_blank = false;
                     s.last_used = Instant::now();
                 }
@@ -1217,8 +1277,9 @@ impl WebPool {
                     let mut slots = self.tab_slots.lock().await;
                     if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                         s.in_use = false;
-                        if submitted_prompt {
+                        if submitted_prompt || detached_session {
                             s.current_session = None;
+                            s.current_url = None;
                             s.is_blank = false;
                         }
                         s.last_used = Instant::now();
@@ -1689,6 +1750,7 @@ impl WebPool {
             }
 
             if is_new_chat && self.temporary_chat_enabled() {
+                slot_guard.mark_detached();
                 let _ = ensure_temporary_chat(&tab, deadline, cancel).await?;
             }
 
@@ -1773,14 +1835,30 @@ impl WebPool {
             );
 
             slot_guard.mark_submitted();
-            submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold).await?;
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected during prompt submission; stopping tab {}",
+                        tab.target_id
+                    );
+                    stop_confirmed =
+                        stop_generation_for_cancel(&tab, Duration::from_millis(950)).await;
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during prompt submission".into(),
+                    ));
+                }
+                sub_res = submit_prompt(&tab, prompt_to_send, self.config.txt_upload_threshold) => {
+                    sub_res?;
+                }
+            }
             if is_turn_cancelled(cancel) {
                 info!(
                     "SSE client disconnected right after prompt submission; stopping tab {}",
                     tab.target_id
                 );
                 stop_confirmed =
-                    stop_generation_for_cancel(&tab, Duration::from_millis(1200)).await;
+                    stop_generation_for_cancel(&tab, Duration::from_millis(950)).await;
                 return Err(BridgeError::Cancelled(
                     "Client disconnected right after prompt submission".into(),
                 ));
@@ -1793,7 +1871,7 @@ impl WebPool {
                         tab.target_id
                     );
                     stop_confirmed =
-                        stop_generation_for_cancel(&tab, Duration::from_millis(1200)).await;
+                        stop_generation_for_cancel(&tab, Duration::from_millis(950)).await;
                     return Err(BridgeError::Cancelled(
                         "Client disconnected after prompt submission".into(),
                     ));
@@ -2095,6 +2173,7 @@ impl WebPool {
         .await;
 
         let submitted_prompt = slot_guard.was_submitted();
+        let detached_session = slot_guard.was_detached();
         slot_guard.disarm();
         self.checkin_tab_slot(
             slot_id,
@@ -2103,6 +2182,7 @@ impl WebPool {
             req.session_key.as_deref(),
             &exec_res,
             submitted_prompt,
+            detached_session,
             stop_confirmed,
         )
         .await;
@@ -4369,7 +4449,7 @@ async fn wait_for_reply_stream(
                 tab.target_id
             );
             *stop_confirmed =
-                stop_generation_for_cancel(tab, Duration::from_millis(1200)).await;
+                stop_generation_for_cancel(tab, Duration::from_millis(950)).await;
             return Err(BridgeError::Cancelled(
                 "SSE client disconnected mid-generation".into(),
             ));
@@ -5336,5 +5416,39 @@ mod pool_unit_tests {
         assert_eq!(pool.queued_requests.load(Ordering::Relaxed), 0);
         assert_eq!(pool.consecutive_errors.load(Ordering::Relaxed), 0);
         assert_eq!(pool.total_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn checkout_guard_clears_detached_session_binding_on_drop() {
+        let pool = WebPool::dummy_for_test();
+        let tab = CdpTab::dummy_for_test("tab-test-1");
+        {
+            let mut slots = pool.tab_slots.lock().await;
+            slots.push(ManagedTabSlot {
+                id: 1,
+                tab: tab.clone(),
+                account_id: "u0".into(),
+                current_session: Some("sess-old".into()),
+                current_url: Some("https://gemini.google.com/app/old".into()),
+                in_use: true,
+                is_blank: false,
+                task_mode_active: false,
+                last_used: Instant::now(),
+            });
+        }
+        {
+            let _guard = TabSlotCheckoutGuard::new(
+                1,
+                tab,
+                Arc::clone(&pool.tab_slots),
+                true,
+            );
+            // Dropped without disarming (simulates abort during page switch)
+        }
+        let slots = pool.tab_slots.lock().await;
+        assert_eq!(slots.len(), 1);
+        assert!(!slots[0].in_use);
+        assert!(slots[0].current_session.is_none());
+        assert!(slots[0].current_url.is_none());
     }
 }

@@ -828,6 +828,15 @@ pub struct CdpTab {
 }
 
 impl CdpTab {
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(target_id: &str) -> Self {
+        Self {
+            browser: CdpBrowser::dummy_for_test(),
+            target_id: target_id.to_string(),
+            session_id: "sess-cdp-test".to_string(),
+        }
+    }
+
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, BridgeError> {
         self.browser
             .send_command(Some(&self.session_id), method, params)

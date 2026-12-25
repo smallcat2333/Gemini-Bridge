@@ -57,6 +57,9 @@ struct MockCdpState {
     stop_clicked_count: usize,
     stop_appear_after_attempts: usize,
     stop_active_clicked: bool,
+    slow_submit_delay_ms: u64,
+    navigated_urls: Vec<String>,
+    closed_targets: usize,
     poll_count: usize,
     current_response_count: usize,
 }
@@ -110,11 +113,27 @@ async fn spawn_mock_cdp(state: Arc<Mutex<MockCdpState>>) -> (u16, tokio::task::J
                             }),
                             "Target.createTarget" => json!({ "targetId": "page-mock-1" }),
                             "Target.attachToTarget" => json!({ "sessionId": "session-mock-1" }),
+                            "Target.closeTarget" => {
+                                st.lock().unwrap().closed_targets += 1;
+                                json!({ "success": true })
+                            }
+                            "Page.navigate" => {
+                                if let Some(u) = req.pointer("/params/url").and_then(|v| v.as_str()) {
+                                    st.lock().unwrap().navigated_urls.push(u.to_string());
+                                }
+                                json!({ "frameId": "frame-1" })
+                            }
                             "Input.insertText" => {
-                                if let Some(t) = req.pointer("/params/text").and_then(|v| v.as_str()) {
+                                let delay_ms = {
                                     let mut g = st.lock().unwrap();
-                                    g.captured_prompts.push(t.to_string());
-                                    g.poll_count = 0;
+                                    if let Some(t) = req.pointer("/params/text").and_then(|v| v.as_str()) {
+                                        g.captured_prompts.push(t.to_string());
+                                        g.poll_count = 0;
+                                    }
+                                    g.slow_submit_delay_ms
+                                };
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                 }
                                 json!({})
                             }
@@ -2915,4 +2934,268 @@ async fn tt136_ac4_tolerant_json_url_in_string_tool_choice_violations_and_though
     assert_eq!(ant_combo_sse.status, 200);
     assert!(ant_combo_sse.body.contains("thinking_delta") && ant_combo_sse.body.contains("Need to inspect directory"));
     assert!(ant_combo_sse.body.contains("tool_use") && ant_combo_sse.body.contains("list_dir"));
+}
+
+#[tokio::test]
+async fn p1_r2_review_fixes_e2e_regression() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(None, cdp_port, 1).await;
+
+    // --- R2-P1.2: Cross-origin /health returns ONLY public liveness fields (no stats/paths/accounts) ---
+    let health = raw_http(
+        server.port,
+        "GET",
+        "/health",
+        &[("Origin", "https://evil.example")],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(health.status, 200);
+    assert_cors_headers(&health, "R2-P1.2 GET /health");
+    let hv: Value = serde_json::from_str(&health.body).unwrap();
+    assert_eq!(hv["status"], json!("ok"));
+    assert!(hv.get("ts").is_some());
+    assert!(hv.get("stats").is_none(), "/health leaked stats: {}", health.body);
+    assert!(hv.get("pi_integration").is_none(), "/health leaked pi_integration: {}", health.body);
+    assert!(hv.get("magpie_usage").is_none(), "/health leaked magpie_usage: {}", health.body);
+    assert!(hv.get("models").is_none(), "/health leaked models: {}", health.body);
+
+    // --- R2-P1.3: tool_choice=required (OpenAI) & type=any (Anthropic) reject undeclared tools (sync + SSE) ---
+    let oa_tools = json!([
+        {"type": "function", "function": {"name": "bash", "description": "Shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
+        {"type": "function", "function": {"name": "read", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+    ]);
+    let ant_tools = json!([
+        {"name": "bash", "description": "Shell", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        {"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}
+    ]);
+    let ghost_reply = "```json\n{\"tool_calls\":[{\"name\":\"undeclared_ghost_tool\",\"arguments\":{\"x\":1}}]}\n```";
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: ghost_reply.into(),
+        thought: String::new(),
+    });
+    let oa_req_sync = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "tools": oa_tools,
+                "tool_choice": "required",
+                "messages": [{"role": "user", "content": "Call a declared tool"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oa_req_sync.status, 502, "OpenAI required must reject undeclared tool: {}", oa_req_sync.body);
+    assert!(!oa_req_sync.body.contains("undeclared_ghost_tool"));
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: ghost_reply.into(),
+        thought: String::new(),
+    });
+    let oa_req_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": oa_tools,
+                "tool_choice": "required",
+                "messages": [{"role": "user", "content": "Call a declared tool SSE"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        oa_req_sse.status >= 400 || oa_req_sse.body.contains("\"error\""),
+        "OpenAI SSE required must error on undeclared tool: status={} body={}",
+        oa_req_sse.status,
+        oa_req_sse.body
+    );
+    assert!(!oa_req_sse.body.contains("undeclared_ghost_tool"));
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: ghost_reply.into(),
+        thought: String::new(),
+    });
+    let ant_any_sync = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "tools": ant_tools,
+                "tool_choice": {"type": "any"},
+                "messages": [{"role": "user", "content": "Call a declared tool"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ant_any_sync.status, 502, "Anthropic any must reject undeclared tool: {}", ant_any_sync.body);
+    assert!(!ant_any_sync.body.contains("undeclared_ghost_tool"));
+
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: ghost_reply.into(),
+        thought: String::new(),
+    });
+    let ant_any_sse = raw_http(
+        server.port,
+        "POST",
+        "/v1/messages",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 512,
+                "stream": true,
+                "tools": ant_tools,
+                "tool_choice": {"type": "any"},
+                "messages": [{"role": "user", "content": "Call a declared tool SSE"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        ant_any_sse.status >= 400 || ant_any_sse.body.contains("\"error\""),
+        "Anthropic SSE any must error on undeclared tool: status={} body={}",
+        ant_any_sse.status,
+        ant_any_sse.body
+    );
+    assert!(!ant_any_sse.body.contains("undeclared_ghost_tool"));
+
+    // --- R2-P1.1(A): Session A pinned -> Session B switches tab & cancels -> Session A must NOT blindly hit stale slot ---
+    state.lock().unwrap().set_mode(MockTurnMode::Instant {
+        text: "Session A turn 1 ok".into(),
+        thought: String::new(),
+    });
+    let sess_a_t1 = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "session_id": "sess-r2-A",
+                "messages": [{"role": "user", "content": "Hello from A turn 1"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sess_a_t1.status, 200);
+
+    // Now Session B reuses the idle tab and client disconnects during slow submit_prompt (tests BOTH stale session clear AND <=2s slow-submit stop!)
+    let stop_before = state.lock().unwrap().stop_clicked_count;
+    {
+        let mut g = state.lock().unwrap();
+        g.slow_submit_delay_ms = 2600;
+        g.navigated_urls.clear();
+        g.set_mode(MockTurnMode::HangBeforeFirstToken);
+    }
+    let sess_b_req = json!({
+        "model": "gemini-4-neon",
+        "stream": true,
+        "session_id": "sess-r2-B",
+        "messages": [{"role": "user", "content": "Slow submit from B"}]
+    })
+    .to_string();
+    let s_b = open_sse_stream(server.port, "/v1/chat/completions", &sess_b_req)
+        .await
+        .unwrap();
+    let wait_active = Instant::now();
+    while wait_active.elapsed() < Duration::from_secs(5) {
+        if get_stats(server.port).await["active_slots"].as_u64() == Some(1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(get_stats(server.port).await["active_slots"].as_u64(), Some(1));
+
+    // Disconnect Session B mid-submit_prompt and measure total time to stop + slot release
+    let disc_t = Instant::now();
+    drop(s_b);
+    let mut done_ms = None;
+    while disc_t.elapsed() < Duration::from_millis(2500) {
+        let st = get_stats(server.port).await;
+        let stopped_or_closed = {
+            let g = state.lock().unwrap();
+            g.stop_clicked_count > stop_before || g.closed_targets > 0
+        };
+        if st["active_slots"].as_u64() == Some(0) && stopped_or_closed {
+            done_ms = Some(disc_t.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let elapsed_stop = done_ms.expect("R2-P1.1: slow submit cancel must stop/close AND free slot within 2s");
+    assert!(
+        elapsed_stop <= 2000,
+        "R2-P1.1: slow submit cancel took {}ms (> 2000ms SLA)",
+        elapsed_stop
+    );
+
+    // Restore fast submit; Session A turn 2 must NOT falsely hit a stale slot without navigating back to its saved chat URL
+    {
+        let mut g = state.lock().unwrap();
+        g.slow_submit_delay_ms = 0;
+        g.navigated_urls.clear();
+        g.set_mode(MockTurnMode::Instant {
+            text: "Session A turn 2 ok".into(),
+            thought: String::new(),
+        });
+    }
+    let sess_a_t2 = raw_http(
+        server.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "model": "gemini-4-neon",
+                "session_id": "sess-r2-A",
+                "messages": [
+                    {"role": "user", "content": "Hello from A turn 1"},
+                    {"role": "assistant", "content": "Session A turn 1 ok"},
+                    {"role": "user", "content": "Follow-up for A turn 2"}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sess_a_t2.status, 200);
+    // Because Session A's tab binding was detached when Session B reused it, Session A must navigate back to its saved chat URL
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .navigated_urls
+            .iter()
+            .any(|u| u.contains("/app/mock-conv-1")),
+        "Session A turn 2 must navigate back to its saved chat URL instead of reusing detached slot blindly; navigated={:?}",
+        state.lock().unwrap().navigated_urls
+    );
 }

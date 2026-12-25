@@ -457,8 +457,14 @@ pub fn extract_tool_calls_with_choice(
 
     let mut deduped = deduplicate_tool_calls(parsed_calls);
 
-    if let ToolChoice::Specific(ref target_name) = directive.choice {
-        deduped.retain(|c| c.name == *target_name);
+    match &directive.choice {
+        ToolChoice::Specific(target_name) => {
+            deduped.retain(|c| c.name == *target_name);
+        }
+        ToolChoice::Required if !tools.is_empty() => {
+            deduped.retain(|c| tools.iter().any(|t| t.name == c.name));
+        }
+        _ => {}
     }
     if directive.disable_parallel && deduped.len() > 1 {
         deduped.truncate(1);
@@ -482,10 +488,11 @@ pub fn validate_tool_choice_result(
     match &directive.choice {
         ToolChoice::Auto | ToolChoice::None => Ok(()),
         ToolChoice::Required => {
-            if calls.is_empty() {
-                Err("tool_choice=required violated: model did not invoke any tool".to_string())
-            } else {
+            if calls.iter().any(|c| tools.iter().any(|t| t.name == c.name)) {
                 Ok(())
+            } else {
+                Err("tool_choice=required violated: model did not invoke any declared tool"
+                    .to_string())
             }
         }
         ToolChoice::Specific(target_name) => {
@@ -1081,6 +1088,25 @@ mod tests {
             extract_tool_calls_with_choice("Just plain text", &tools, 60, &req_dir);
         assert!(no_calls.is_empty());
         assert!(validate_tool_choice_result(&no_calls, &tools, &req_dir).is_err());
+
+        // required when model only emits an undeclared tool name -> dropped & validation error
+        let undeclared_only = r#"```json
+{"tool_calls":[{"name":"ghost_tool","arguments":{"x":1}}]}
+```"#;
+        let (_c_ghost, ghost_calls) =
+            extract_tool_calls_with_choice(undeclared_only, &tools, 60, &req_dir);
+        assert!(ghost_calls.is_empty(), "undeclared tool must not satisfy tool_choice=required");
+        assert!(validate_tool_choice_result(&ghost_calls, &tools, &req_dir).is_err());
+
+        // required when model mixes undeclared + declared tool -> keeps only declared tool
+        let mixed_undeclared = r#"```json
+{"tool_calls":[{"name":"ghost_tool","arguments":{"x":1}},{"name":"read","arguments":{"path":"Cargo.toml"}}]}
+```"#;
+        let (_c_mix, mix_calls) =
+            extract_tool_calls_with_choice(mixed_undeclared, &tools, 60, &req_dir);
+        assert_eq!(mix_calls.len(), 1);
+        assert_eq!(mix_calls[0].name, "read");
+        assert!(validate_tool_choice_result(&mix_calls, &tools, &req_dir).is_ok());
 
         // delta_prompt carries per-turn tool_choice switches
         let d_spec = decorate_delta_prompt_with_tool_choice("Continue".into(), &tools, &spec_dir);

@@ -103,7 +103,7 @@ impl GatewayState {
     }
 }
 
-const SSE_DISCONNECT_GRACE_MS: u64 = 1800;
+const SSE_DISCONNECT_GRACE_MS: u64 = 1400;
 const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 1;
 
 fn is_protocol_cors_path(path: &str) -> bool {
@@ -247,7 +247,7 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
 pub(crate) fn build_gateway_router(state: GatewayState) -> Router {
     Router::new()
         .route("/", get(console_page))
-        .route("/health", get(health_handler))
+        .route("/health", get(public_health_handler))
         .route("/api/status", get(health_handler))
         .route("/api/browser/open", post(open_browser_handler))
         .route("/api/accounts", get(list_accounts_handler).post(upsert_account_handler))
@@ -327,6 +327,13 @@ fn check_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Respons
         )
             .into_response())
     }
+}
+
+async fn public_health_handler() -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "ts": now_unix_ts()
+    }))
 }
 
 async fn health_handler(State(state): State<GatewayState>) -> impl IntoResponse {
@@ -4398,6 +4405,22 @@ mod tests {
         .await;
         assert!(proto_opt.starts_with("HTTP/1.1 204"));
         assert!(proto_opt.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+
+        // 7. Public /health allows cross-origin liveness checks WITHOUT leaking local management info
+        let health_resp = send_raw(format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(health_resp.starts_with("HTTP/1.1 200"));
+        assert!(health_resp.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        let health_json: Value =
+            serde_json::from_str(health_resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        assert_eq!(health_json["status"], json!("ok"));
+        assert!(health_json.get("stats").is_none());
+        assert!(health_json.get("pi_integration").is_none());
+        assert!(health_json.get("magpie_usage").is_none());
+        assert!(health_json.get("models").is_none());
 
         server.abort();
     }
