@@ -1602,22 +1602,37 @@ impl AccountManager {
                         }
                     }
 
+                    let mut banner_limited_set: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for (model_id, summary, hint, secs) in banner_limited_models {
+                        banner_limited_set.insert(model_id.clone());
                         let cd_secs = if secs > 0 { secs } else { default_cd };
                         let was_limited = acc
                             .exhausted_models
                             .get(&model_id)
                             .is_some_and(|e| e.until > now);
                         let eff_hint = hint.or_else(|| report.reset_hint.clone());
-                        acc.exhausted_models.insert(
-                            model_id.clone(),
-                            ExhaustedModelEntry {
-                                until: now + Duration::from_secs(cd_secs),
-                                until_ts: now_ts.saturating_add(cd_secs),
+                        let new_until = now + Duration::from_secs(cd_secs);
+                        let new_until_ts = now_ts.saturating_add(cd_secs);
+                        acc.exhausted_models
+                            .entry(model_id.clone())
+                            .and_modify(|existing| {
+                                if new_until > existing.until {
+                                    existing.until = new_until;
+                                    existing.until_ts = new_until_ts;
+                                }
+                                if eff_hint.is_some() {
+                                    existing.reset_hint = eff_hint.clone();
+                                }
+                            })
+                            .or_insert(ExhaustedModelEntry {
+                                until: new_until,
+                                until_ts: new_until_ts,
                                 reset_hint: eff_hint.clone(),
-                            },
-                        );
-                        acc.reset_hint = eff_hint.clone();
+                            });
+                        if eff_hint.is_some() {
+                            acc.reset_hint = eff_hint.clone();
+                        }
                         acc.last_error = Some(summary.clone());
                         if !was_limited {
                             pending_alerts.push((
@@ -1633,6 +1648,10 @@ impl AccountManager {
                             ));
                         }
                     }
+
+                    let has_unrestricted_available_model = report.models.iter().any(|m| {
+                        m.status == "available" && !banner_limited_set.contains(&m.model_id)
+                    });
 
                     if let Some((summary, hint, secs)) = account_wide_banner_hit {
                         let cd_secs = if secs > 0 { secs } else { default_cd };
@@ -1652,9 +1671,9 @@ impl AccountManager {
                                 acc.reset_hint.clone(),
                             ));
                         }
-                    } else if had_account_cd && has_available_model {
+                    } else if had_account_cd && has_unrestricted_available_model {
                         // Only clear unexpired account-wide cooldown when probe positively confirms
-                        // at least one available model in an expanded picker without limit banners.
+                        // at least one unrestricted available model in an expanded picker without limit banners.
                         acc.cooldown_until = None;
                         acc.cooldown_until_ts = None;
                         acc.last_error = None;
@@ -1669,7 +1688,8 @@ impl AccountManager {
                         ));
                     }
 
-                    // 2. Check per-model limit / recovery transitions (ignore `unknown` entries).
+                    // 2. Check per-model limit / recovery transitions (ignore `unknown` entries;
+                    //    never let a clickable menu item override or downgrade a banner limit in the same report).
                     for m in &report.models {
                         if m.model_id == "unknown"
                             || m.model_id == "gemini-web-auto"
@@ -1679,10 +1699,30 @@ impl AccountManager {
                         }
                         if m.status == "limited" || m.status == "disabled" {
                             let parsed = m.note.as_deref().and_then(detect_quota_exhaustion);
-                            let (hint, secs) = match parsed {
-                                Some((_, h, s)) => (h, if s > 0 { s } else { default_cd }),
-                                None => (m.note.clone(), default_cd),
+                            let (parsed_hint, secs, has_explicit_time) = match parsed {
+                                Some((_, h, s)) => (
+                                    h.clone(),
+                                    if s > 0 { s } else { default_cd },
+                                    h.is_some(),
+                                ),
+                                None => (m.note.clone(), default_cd, false),
                             };
+                            let new_until = now + Duration::from_secs(secs);
+                            let new_until_ts = now_ts.saturating_add(secs);
+                            if banner_limited_set.contains(&m.model_id) {
+                                // Already marked limited by a banner in this same report:
+                                // only extend cooldown or upgrade hint if menu note carries explicit timing.
+                                if let Some(existing) = acc.exhausted_models.get_mut(&m.model_id) {
+                                    if has_explicit_time && new_until > existing.until {
+                                        existing.until = new_until;
+                                        existing.until_ts = new_until_ts;
+                                    }
+                                    if existing.reset_hint.is_none() && parsed_hint.is_some() {
+                                        existing.reset_hint = parsed_hint;
+                                    }
+                                }
+                                continue;
+                            }
                             let was_limited = acc
                                 .exhausted_models
                                 .get(&m.model_id)
@@ -1690,9 +1730,9 @@ impl AccountManager {
                             acc.exhausted_models.insert(
                                 m.model_id.clone(),
                                 ExhaustedModelEntry {
-                                    until: now + Duration::from_secs(secs),
-                                    until_ts: now_ts.saturating_add(secs),
-                                    reset_hint: hint.clone(),
+                                    until: new_until,
+                                    until_ts: new_until_ts,
+                                    reset_hint: parsed_hint.clone(),
                                 },
                             );
                             if !was_limited {
@@ -1706,10 +1746,15 @@ impl AccountManager {
                                         "账号 {disp} 的模型 {} 巡检发现受限（冷却 {secs}s）",
                                         m.model_id
                                     ),
-                                    hint,
+                                    parsed_hint,
                                 ));
                             }
                         } else if m.status == "available" {
+                            if banner_limited_set.contains(&m.model_id) {
+                                // Contradictory evidence in same report: banner explicitly limits this model,
+                                // so keep the restriction and do not emit a bogus recovery alert.
+                                continue;
+                            }
                             if acc.exhausted_models.remove(&m.model_id).is_some() {
                                 pending_alerts.push((
                                     QuotaAlertLevel::Info,
@@ -2628,6 +2673,102 @@ mod tests {
             .select_for_request("gemini-4-helium", None, &[])
             .expect("healthy helium must remain selectable");
         assert_eq!(ok_helium.id, "u0");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_report_banner_limit_beats_clickable_menu_and_preserves_reset_hint() {
+        let dir = std::env::temp_dir().join(format!("gb_acc_conflict_{}", Uuid::new_v4().simple()));
+        let path = dir.join("accounts.json");
+        let mgr = AccountManager::load_or_init(Some(path.clone()), &[0], None, true, 600);
+
+        // Case A: Banner says Gemini Pro hit 2-hour limit, while picker menu STILL marks Pro clickable/available.
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Gemini Pro".into()),
+                logged_in: true,
+                models: vec![
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-neon".into(),
+                        label: "Pro".into(),
+                        status: "available".into(),
+                        note: None,
+                    },
+                    ModelQuotaEntry {
+                        model_id: "gemini-4-helium".into(),
+                        label: "Helium Fast".into(),
+                        status: "available".into(),
+                        note: None,
+                    },
+                ],
+                banners: vec![
+                    "You've reached your limit for Gemini Pro. Limit resets in 2 hours.".into(),
+                ],
+                reset_hint: Some("约 2 小时后重置".into()),
+                checked_at: now_unix_ts(),
+            },
+        );
+
+        let snap_a = mgr.list_snapshots().into_iter().next().unwrap();
+        assert_eq!(snap_a.status, AccountStatus::Cooldown);
+        assert_eq!(snap_a.exhausted_models, vec!["gemini-4-neon".to_string()]);
+        assert_eq!(snap_a.exhausted_model_details.len(), 1);
+        assert!(snap_a.exhausted_model_details[0].remaining_secs > 7000);
+        assert_eq!(
+            snap_a.exhausted_model_details[0].reset_hint.as_deref(),
+            Some("约 2 小时后重置")
+        );
+        // Must NOT emit a bogus Recovered alert in the same tick!
+        assert!(
+            mgr.list_alerts()
+                .iter()
+                .all(|a| a.kind != QuotaAlertKind::Recovered),
+            "conflicting clickable menu item must not emit Recovered alert"
+        );
+        assert!(mgr.select_for_request("gemini-4-neon", None, &[]).is_none());
+        assert!(mgr.select_for_request("gemini-4-helium", None, &[]).is_some());
+
+        // Case B: Banner gives explicit 3 hours (10800s), while menu item says limited WITHOUT any time hint.
+        // Must preserve 10800s and banner hint instead of downgrading to default_cd (600s).
+        mgr.update_quota_report(
+            "u0",
+            AccountQuotaReport {
+                account_id: "u0".into(),
+                authuser: 0,
+                email: Some("a@example.com".into()),
+                plan_tier: Some("Pro".into()),
+                active_model: Some("Gemini Pro".into()),
+                logged_in: true,
+                models: vec![ModelQuotaEntry {
+                    model_id: "gemini-4-neon".into(),
+                    label: "Pro".into(),
+                    status: "limited".into(),
+                    note: Some("已达上限".into()),
+                }],
+                banners: vec![
+                    "You've reached your limit for Gemini Pro. Limit resets in 3 hours.".into(),
+                ],
+                reset_hint: Some("约 3 小时后重置".into()),
+                checked_at: now_unix_ts(),
+            },
+        );
+
+        let snap_b = mgr.list_snapshots().into_iter().next().unwrap();
+        assert_eq!(snap_b.exhausted_model_details.len(), 1);
+        assert!(
+            snap_b.exhausted_model_details[0].remaining_secs > 10_000,
+            "menu entry without time hint must not downgrade banner's 3-hour cooldown"
+        );
+        assert_eq!(
+            snap_b.exhausted_model_details[0].reset_hint.as_deref(),
+            Some("约 3 小时后重置")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

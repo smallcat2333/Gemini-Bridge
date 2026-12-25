@@ -316,12 +316,34 @@ async function run() {
       switchTab('accounts', document.getElementById('navAccountsBtn'));
       await refreshStatus();
       await refreshAccounts();
-      // Switch to model_routing and save one route -> must preserve gemini-web-auto and *
+      // Switch to model_routing, edit a route + patrol controls, blur them, and let polling tick BEFORE saving (RV443 R2 P1 #2)
       await setSchedulingStrategy('model_routing');
       const mrVisible = document.getElementById('modelRoutingBox').style.display !== 'none';
       const neonSel = document.querySelector('#modelRouteGrid select[data-route-model="gemini-4-neon"]');
-      if (neonSel) neonSel.value = 'u0';
+      if (neonSel) {
+        neonSel.value = 'u0';
+        neonSel.dispatchEvent(new Event('change', { bubbles: true }));
+        neonSel.blur();
+      }
+      const intervalSel = document.getElementById('patrolIntervalSelect');
+      const idleChk = document.getElementById('patrolIdleOnlyCheck');
+      intervalSel.value = '300';
+      intervalSel.dispatchEvent(new Event('change', { bubbles: true }));
+      intervalSel.blur();
+      idleChk.checked = false;
+      idleChk.dispatchEvent(new Event('change', { bubbles: true }));
+      idleChk.blur();
+
+      // Explicitly simulate a background polling refresh while controls are blurred & unsaved
+      await refreshAccounts();
+      const survivedPoll = {
+        neonVal: document.querySelector('#modelRouteGrid select[data-route-model="gemini-4-neon"]')?.value,
+        intervalVal: document.getElementById('patrolIntervalSelect').value,
+        idleChecked: document.getElementById('patrolIdleOnlyCheck').checked,
+      };
+
       await saveModelRoutes();
+      await saveQuotaPatrolConfig();
       // Toggle patrol on
       await toggleQuotaPatrol();
       // Run patrol once
@@ -333,6 +355,7 @@ async function run() {
       const overflowDesktop = document.documentElement.scrollWidth > window.innerWidth + 2;
       return {
         mrVisible,
+        survivedPoll,
         patrolBtn: document.getElementById('patrolToggleBtn').textContent,
         kpiStrategy: document.getElementById('accKpiStrategy').textContent,
         alertItems,
@@ -341,6 +364,11 @@ async function run() {
       };
     })()`);
     assert.equal(harnessResult.mrVisible, true, 'modelRoutingBox should be visible under model_routing');
+    assert.equal(harnessResult.survivedPoll.neonVal, 'u0', 'unsaved model route edit must survive polling refresh after blur');
+    assert.equal(harnessResult.survivedPoll.intervalVal, '300', 'unsaved patrol interval edit must survive polling refresh after blur');
+    assert.equal(harnessResult.survivedPoll.idleChecked, false, 'unsaved patrol idle-only checkbox must survive polling refresh after blur');
+    assert.equal(mockState.patrol.interval_secs, 300, 'saved patrol interval must persist edited value 300');
+    assert.equal(mockState.patrol.only_when_idle, false, 'saved patrol only_when_idle must persist edited value false');
     assert.equal(mockState.model_routes['gemini-web-auto'], 'u0', 'saving one route must preserve gemini-web-auto default route');
     assert.equal(mockState.model_routes['*'], 'u1', 'saving one route must preserve wildcard * route');
     assert.equal(mockState.model_routes['gemini-4-carbon'], 'u1', 'saving one route must preserve existing carbon route');

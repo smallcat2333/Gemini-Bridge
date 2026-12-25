@@ -1448,7 +1448,7 @@
           </div>
           <div class="row" style="margin-bottom:8px;gap:8px;">
             <label class="muted" style="font-size:12px;" for="patrolIntervalSelect">巡检间隔</label>
-            <select id="patrolIntervalSelect" data-testid="patrol-interval-select" style="font-size:12px;">
+            <select id="patrolIntervalSelect" data-testid="patrol-interval-select" style="font-size:12px;" onchange="markPatrolConfigDirty()">
               <option value="300">每 5 分钟</option>
               <option value="600" selected>每 10 分钟</option>
               <option value="900">每 15 分钟</option>
@@ -1456,7 +1456,7 @@
               <option value="3600">每 60 分钟</option>
             </select>
             <label class="row muted" style="font-size:12px;gap:5px;cursor:pointer;">
-              <input id="patrolIdleOnlyCheck" data-testid="patrol-idle-only-check" type="checkbox" checked />
+              <input id="patrolIdleOnlyCheck" data-testid="patrol-idle-only-check" type="checkbox" checked onchange="markPatrolConfigDirty()" />
               仅空闲时执行
             </label>
           </div>
@@ -3149,6 +3149,32 @@ let lastModelRoutes = {};
 let lastPatrolStatus = null;
 let lastQuotaAlerts = [];
 let quotaAlertsExpanded = false;
+let modelRoutesDirty = false;
+let patrolConfigDirty = false;
+
+function markModelRoutesDirty() {
+  modelRoutesDirty = true;
+  const btn = document.getElementById('saveModelRoutesBtn');
+  if (btn) btn.textContent = '保存分流规则 *';
+}
+
+function clearModelRoutesDirty() {
+  modelRoutesDirty = false;
+  const btn = document.getElementById('saveModelRoutesBtn');
+  if (btn) btn.textContent = '保存分流规则';
+}
+
+function markPatrolConfigDirty() {
+  patrolConfigDirty = true;
+  const btn = document.getElementById('savePatrolBtn');
+  if (btn) btn.textContent = '保存巡检配置 *';
+}
+
+function clearPatrolConfigDirty() {
+  patrolConfigDirty = false;
+  const btn = document.getElementById('savePatrolBtn');
+  if (btn) btn.textContent = '保存巡检配置';
+}
 let lastSupportedModels = [
   { id: 'gemini-4-carbon', description: 'Gemini 4 Carbon / Ultra / Coding' },
   { id: 'gemini-4-neon', description: 'Gemini 4 Neon / Thinking / Pro' },
@@ -3333,7 +3359,7 @@ function renderStrategyPanel() {
     }
   }
   const activeEl = document.activeElement;
-  if (activeEl && grid.contains(activeEl)) return;
+  if (modelRoutesDirty || (activeEl && grid.contains(activeEl))) return;
   grid.innerHTML = baseModels.map(m => {
     const bound = (lastModelRoutes && lastModelRoutes[m.id]) || '';
     const displayLabel = m.id === 'gemini-web-auto'
@@ -3348,7 +3374,7 @@ function renderStrategyPanel() {
     return `
       <div class="model-route-row">
         <span class="mono">${esc(displayLabel)}</span>
-        <select data-route-model="${esc(m.id)}" style="font-size:12px;max-width:190px;">${opts}</select>
+        <select data-route-model="${esc(m.id)}" style="font-size:12px;max-width:190px;" onchange="markModelRoutesDirty()">${opts}</select>
       </div>
     `;
   }).join('');
@@ -3378,7 +3404,7 @@ function renderQuotaPatrolPanel(patrol) {
     toggleBtn.className = enabled ? 'ok' : 'secondary';
   }
   const sel = document.getElementById('patrolIntervalSelect');
-  if (sel && document.activeElement !== sel) {
+  if (sel && !patrolConfigDirty && document.activeElement !== sel) {
     const match = Array.from(sel.options).some(o => Number(o.value) === intervalSecs);
     if (!match) {
       const opt = document.createElement('option');
@@ -3389,7 +3415,7 @@ function renderQuotaPatrolPanel(patrol) {
     sel.value = String(intervalSecs);
   }
   const chk = document.getElementById('patrolIdleOnlyCheck');
-  if (chk && document.activeElement !== chk) {
+  if (chk && !patrolConfigDirty && document.activeElement !== chk) {
     chk.checked = Boolean(patrol.only_when_idle);
   }
   const meta = document.getElementById('patrolStatusMeta');
@@ -3504,6 +3530,7 @@ async function saveModelRoutes() {
     if (r.ok) {
       const d = JSON.parse(r.body || '{}');
       lastModelRoutes = (d.model_routes && typeof d.model_routes === 'object') ? d.model_routes : routes;
+      clearModelRoutesDirty();
       showToast('已保存按模型分流映射规则并持久化', 'ok');
       refreshAccounts();
     } else {
@@ -3524,6 +3551,7 @@ async function toggleQuotaPatrol() {
     });
     if (r.ok) {
       const d = JSON.parse(r.body || '{}');
+      clearPatrolConfigDirty();
       if (d.patrol) renderQuotaPatrolPanel(d.patrol);
       showToast(next ? `已开启低频主动限额巡检（每 ${Math.round(intervalSecs / 60)} 分钟）` : '已关闭主动限额巡检', 'ok');
       refreshStatus();
@@ -3545,6 +3573,7 @@ async function saveQuotaPatrolConfig() {
     });
     if (r.ok) {
       const d = JSON.parse(r.body || '{}');
+      clearPatrolConfigDirty();
       if (d.patrol) renderQuotaPatrolPanel(d.patrol);
       showToast('已保存主动限额巡检配置并持久化', 'ok');
       refreshStatus();
