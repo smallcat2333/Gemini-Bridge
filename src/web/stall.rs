@@ -407,6 +407,7 @@ impl DomProgressTracker {
 pub enum WaitStreamOutcome {
     Completed {
         content: String,
+        thoughts: Option<String>,
         ttft_ms: Option<u64>,
         audits: Vec<PermissionAuditEntry>,
         resumed_in_place: bool,
@@ -417,6 +418,7 @@ pub enum WaitStreamOutcome {
     },
     StalledMidStream {
         partial_text: String,
+        partial_thoughts: Option<String>,
         ttft_ms: Option<u64>,
         elapsed_secs: u64,
         audits: Vec<PermissionAuditEntry>,

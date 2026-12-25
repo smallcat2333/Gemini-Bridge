@@ -394,6 +394,16 @@ impl CdpBrowser {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(None)),
+            host_info: Arc::new(RwLock::new(CdpHostInfo::default())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            cdp_port: 0,
+        }
+    }
+
     pub fn host_info(&self) -> CdpHostInfo {
         self.host_info
             .read()

@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -110,6 +110,85 @@ impl Default for WebPoolConfig {
     }
 }
 
+/// Cooperative cancellation token propagated from SSE client disconnect into `WebPool`
+/// so queued/generating turns abort promptly and click Stop on the active Gemini Web tab.
+#[derive(Debug, Clone)]
+pub struct TurnCancelToken {
+    rx: watch::Receiver<bool>,
+}
+
+impl TurnCancelToken {
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        loop {
+            if self.rx.changed().await.is_err() {
+                return;
+            }
+            if *self.rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Sender half paired with [`TurnCancelToken`].
+#[derive(Debug)]
+pub struct TurnCancelHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl TurnCancelHandle {
+    pub fn new() -> (Self, TurnCancelToken) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, TurnCancelToken { rx })
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send_replace(true);
+    }
+}
+
+/// Optional streaming & cancellation channels attached to a single `WebPool` turn.
+#[derive(Default)]
+pub struct TurnStreamChannels {
+    pub delta_tx: Option<mpsc::UnboundedSender<String>>,
+    pub thought_tx: Option<mpsc::UnboundedSender<String>>,
+    pub meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
+    pub cancel: Option<TurnCancelToken>,
+}
+
+fn is_turn_cancelled(cancel: &Option<TurnCancelToken>) -> bool {
+    cancel.as_ref().is_some_and(TurnCancelToken::is_cancelled)
+}
+
+async fn wait_turn_cancelled(cancel: &mut Option<TurnCancelToken>) {
+    match cancel.as_mut() {
+        Some(tok) => tok.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+struct AtomicCounterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> AtomicCounterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for AtomicCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
     /// Logical client session key for 1:1 chat pinning & strict per-session serialization.
@@ -119,6 +198,8 @@ pub struct TurnRequest {
     pub model: String,
     /// Optional thinking effort (`low`, `medium`, `high`).
     pub thinking_level: Option<String>,
+    /// When true, extract `<model-thoughts>` DOM text into streaming thought deltas and `TurnResponse.thoughts`.
+    pub include_thoughts: bool,
     /// Full prompt (used on first turn of a session or if session must be recreated).
     pub full_prompt: String,
     /// Incremental prompt (used on subsequent turns of an already-pinned session).
@@ -135,6 +216,7 @@ pub struct TurnRequest {
 #[derive(Debug, Clone)]
 pub struct TurnResponse {
     pub content: String,
+    pub thoughts: Option<String>,
     pub chat_url: String,
     pub model_used: String,
     pub effort_used: Option<String>,
@@ -391,6 +473,44 @@ impl WebPool {
         pool.spawn_patrol_loop();
 
         Ok(pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Arc<Self> {
+        let config = WebPoolConfig::default();
+        let accounts = Arc::new(AccountManager::load_or_init(
+            None,
+            &[],
+            None,
+            false,
+            config.default_quota_cooldown_secs,
+        ));
+        Arc::new(Self {
+            config,
+            browser: CdpBrowser::dummy_for_test(),
+            app_url: "https://gemini.google.com/app".to_string(),
+            accounts,
+            permissions: Arc::new(PermissionBroker::new(PermissionMode::Bypass)),
+            default_thinking: RwLock::new(None),
+            temporary_chat: AtomicBool::new(false),
+            max_concurrency_capped: 1,
+            max_tabs: 1,
+            semaphore: Arc::new(Semaphore::new(1)),
+            sessions: Mutex::new(HashMap::new()),
+            tab_slots: Mutex::new(Vec::new()),
+            next_slot_id: AtomicUsize::new(1),
+            self_weak: OnceLock::new(),
+            last_send_at: Mutex::new(None),
+            cooldown_until: Mutex::new(None),
+            consecutive_errors: AtomicUsize::new(0),
+            active_slots: AtomicUsize::new(0),
+            queued_requests: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_errors: AtomicU64::new(0),
+            verified_task_turns: AtomicU64::new(0),
+            fallback_chat_turns: AtomicU64::new(0),
+            stall_recoveries: AtomicU64::new(0),
+        })
     }
 
     pub fn accounts_manager(&self) -> &Arc<AccountManager> {
@@ -932,7 +1052,10 @@ impl WebPool {
             }
             Err(_) => {
                 // Keep the tab in the pool if still alive so we don't churn tabs; close only if dead.
-                if tab_is_alive(tab).await {
+                let alive = tokio::time::timeout(Duration::from_millis(250), tab_is_alive(tab))
+                    .await
+                    .unwrap_or(false);
+                if alive {
                     let mut slots = self.tab_slots.lock().await;
                     if let Some(s) = slots.iter_mut().find(|s| s.id == slot_id) {
                         s.in_use = false;
@@ -1037,7 +1160,8 @@ impl WebPool {
 
     /// Execute one prompt turn synchronously with full 4-layer concurrency control.
     pub async fn execute_turn(&self, req: TurnRequest) -> Result<TurnResponse, BridgeError> {
-        self.execute_turn_with_stream(req, None).await
+        self.execute_turn_with_channels(req, TurnStreamChannels::default())
+            .await
     }
 
     /// Execute one prompt turn, optionally streaming live DOM text deltas over `delta_tx`.
@@ -1046,20 +1170,52 @@ impl WebPool {
         req: TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<TurnResponse, BridgeError> {
-        self.execute_turn_with_stream_and_meta(req, delta_tx, None).await
+        self.execute_turn_with_channels(
+            req,
+            TurnStreamChannels {
+                delta_tx,
+                ..TurnStreamChannels::default()
+            },
+        )
+        .await
     }
 
     /// Execute one prompt turn, emitting resolved `(served_model, served_effort)` over `meta_tx`
     /// right after submission (before text deltas) and live DOM text deltas over `delta_tx`.
+    #[allow(dead_code)]
     pub async fn execute_turn_with_stream_and_meta(
         &self,
         req: TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
         meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
     ) -> Result<TurnResponse, BridgeError> {
+        self.execute_turn_with_channels(
+            req,
+            TurnStreamChannels {
+                delta_tx,
+                meta_tx,
+                ..TurnStreamChannels::default()
+            },
+        )
+        .await
+    }
+
+    /// Execute one prompt turn with full streaming channels (`delta_tx`, optional `thought_tx`,
+    /// `meta_tx`) and cooperative client-disconnect cancellation (`cancel`).
+    pub async fn execute_turn_with_channels(
+        &self,
+        req: TurnRequest,
+        mut channels: TurnStreamChannels,
+    ) -> Result<TurnResponse, BridgeError> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(self.config.request_timeout_secs.max(10));
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        if is_turn_cancelled(&channels.cancel) {
+            return Err(BridgeError::Cancelled(
+                "Client disconnected before turn started".into(),
+            ));
+        }
 
         // Layer 2: Acquire per-session lock first (if pinned) so same-session requests serialize
         // without holding a global concurrency slot while waiting on their own session.
@@ -1077,58 +1233,73 @@ impl WebPool {
         let mut session_guard = match &session_mutex {
             Some(m) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                Some(
-                    tokio::time::timeout(remaining, m.lock())
-                        .await
-                        .map_err(|_| {
+                let guard = tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(&mut channels.cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected while waiting for per-session lock".into(),
+                        ));
+                    }
+                    lock_res = tokio::time::timeout(remaining, m.lock()) => {
+                        lock_res.map_err(|_| {
                             BridgeError::Timeout(
                                 "Timed out waiting for per-session serialization lock".into(),
                             )
-                        })?,
-                )
+                        })?
+                    }
+                };
+                Some(guard)
             }
             None => None,
         };
 
         // Layer 1: Acquire global concurrency slot from Semaphore.
-        self.queued_requests.fetch_add(1, Ordering::Relaxed);
-        let permit_res = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            self.semaphore.clone().acquire_owned(),
-        )
-        .await;
-        self.queued_requests.fetch_sub(1, Ordering::Relaxed);
-
-        let _permit = match permit_res {
-            Ok(Ok(p)) => p,
-            Ok(Err(_)) => {
-                return Err(BridgeError::DriverUnavailable(
-                    "Concurrency semaphore closed".into(),
-                ));
-            }
-            Err(_) => {
-                return Err(BridgeError::Timeout(
-                    "Timed out waiting in concurrency queue".into(),
-                ));
+        let _permit = {
+            let _queued_guard = AtomicCounterGuard::new(&self.queued_requests);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(&mut channels.cancel) => {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected while waiting in concurrency queue".into(),
+                    ));
+                }
+                permit_res = tokio::time::timeout(remaining, self.semaphore.clone().acquire_owned()) => {
+                    match permit_res {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(_)) => {
+                            return Err(BridgeError::DriverUnavailable(
+                                "Concurrency semaphore closed".into(),
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(BridgeError::Timeout(
+                                "Timed out waiting in concurrency queue".into(),
+                            ));
+                        }
+                    }
+                }
             }
         };
 
-        self.active_slots.fetch_add(1, Ordering::Relaxed);
-        let result = self
-            .run_in_slot(
+        let result = {
+            let _active_guard = AtomicCounterGuard::new(&self.active_slots);
+            self.run_in_slot(
                 &req,
                 session_guard.as_deref_mut(),
                 deadline,
                 started,
-                delta_tx,
-                meta_tx,
+                channels,
             )
-            .await;
-        self.active_slots.fetch_sub(1, Ordering::Relaxed);
+            .await
+        };
 
         match &result {
             Ok(_) => {
                 self.consecutive_errors.store(0, Ordering::Relaxed);
+            }
+            Err(BridgeError::Cancelled(_)) => {
+                // Client-initiated cancellation must not penalize server health or trigger cooldown.
             }
             Err(err) => {
                 self.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -1158,17 +1329,21 @@ impl WebPool {
         mut binding: Option<&mut SessionBinding>,
         deadline: Instant,
         started: Instant,
-        delta_tx: Option<mpsc::UnboundedSender<String>>,
-        meta_tx: Option<mpsc::UnboundedSender<(String, Option<String>)>>,
+        mut channels: TurnStreamChannels,
     ) -> Result<TurnResponse, BridgeError> {
         // Layer 4a: Honor adaptive error cooldown before dispatching.
-        self.wait_for_cooldown(deadline).await?;
+        self.wait_for_cooldown(deadline, &mut channels.cancel).await?;
 
         let mut tried_accounts: Vec<String> = Vec::new();
         let mut tries: usize = 0;
         let mut relayed_from: Option<String> = None;
 
         loop {
+            if is_turn_cancelled(&channels.cancel) {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected before account dispatch".into(),
+                ));
+            }
             let preferred = if tries == 0 {
                 req.account_id.as_deref()
             } else {
@@ -1200,8 +1375,10 @@ impl WebPool {
                     binding.as_deref_mut(),
                     deadline,
                     started,
-                    delta_tx.as_ref(),
-                    meta_tx.as_ref(),
+                    channels.delta_tx.as_ref(),
+                    channels.thought_tx.as_ref(),
+                    channels.meta_tx.as_ref(),
+                    &mut channels.cancel,
                     &mut emitted_any,
                 )
                 .await;
@@ -1217,6 +1394,9 @@ impl WebPool {
                         resp.output_tokens,
                     );
                     return Ok(resp);
+                }
+                Err(BridgeError::Cancelled(reason)) => {
+                    return Err(BridgeError::Cancelled(reason));
                 }
                 Err(BridgeError::QuotaExhausted {
                     account_id: _,
@@ -1285,7 +1465,9 @@ impl WebPool {
         deadline: Instant,
         started: Instant,
         delta_tx: Option<&mpsc::UnboundedSender<String>>,
+        thought_tx: Option<&mpsc::UnboundedSender<String>>,
         meta_tx: Option<&mpsc::UnboundedSender<(String, Option<String>)>>,
+        cancel: &mut Option<TurnCancelToken>,
         emitted_any: &mut bool,
     ) -> Result<TurnResponse, BridgeError> {
         // Layer 3: Checkout a reusable tab slot (max 3 tabs total), preferring in-page「新对话」SPA click.
@@ -1324,8 +1506,23 @@ impl WebPool {
         let host = self.browser.host_info();
 
         let exec_res = async {
+            if is_turn_cancelled(cancel) {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected before page preparation".into(),
+                ));
+            }
             if !composer_verified {
-                wait_for_composer(&tab, deadline).await?;
+                tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected while waiting for composer".into(),
+                        ));
+                    }
+                    res = wait_for_composer(&tab, deadline) => {
+                        res?;
+                    }
+                }
             }
 
             if is_new_chat && self.temporary_chat_enabled() {
@@ -1394,7 +1591,13 @@ impl WebPool {
             let prev_reply_count = count_model_responses(&tab).await.unwrap_or(0);
 
             // Layer 4b: Pacing stagger so concurrent tabs don't hit Send on the exact same millisecond.
-            self.wait_for_pacing(deadline).await?;
+            self.wait_for_pacing(deadline, cancel).await?;
+
+            if is_turn_cancelled(cancel) {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected before prompt submission".into(),
+                ));
+            }
 
             let effective_perm_mode = req
                 .permission_mode
@@ -1423,6 +1626,9 @@ impl WebPool {
                 started,
                 deadline,
                 delta_tx,
+                thought_tx,
+                req.include_thoughts,
+                cancel,
                 emitted_any,
                 &account.id,
                 &req.model,
@@ -1435,13 +1641,14 @@ impl WebPool {
             )
             .await?;
 
-            let (content, ttft_ms, permissions_handled) = match first_outcome {
+            let (content, thoughts, ttft_ms, permissions_handled) = match first_outcome {
                 WaitStreamOutcome::Completed {
                     content,
+                    thoughts,
                     ttft_ms,
                     audits,
                     ..
-                } => (content, ttft_ms, audits),
+                } => (content, thoughts, ttft_ms, audits),
                 WaitStreamOutcome::StalledPreOutput {
                     elapsed_secs,
                     mut audits,
@@ -1453,6 +1660,11 @@ impl WebPool {
                         tab.target_id
                     );
                     stop_generation(&tab).await;
+                    if is_turn_cancelled(cancel) {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during pre-output stall recovery".into(),
+                        ));
+                    }
                     if Instant::now() + Duration::from_secs(3) >= deadline {
                         return Err(BridgeError::Timeout(format!(
                             "Gemini Web response stalled with no DOM progress for {elapsed_secs}s before deadline"
@@ -1514,6 +1726,9 @@ impl WebPool {
                         started,
                         deadline,
                         delta_tx,
+                        thought_tx,
+                        req.include_thoughts,
+                        cancel,
                         emitted_any,
                         &account.id,
                         &req.model,
@@ -1528,12 +1743,13 @@ impl WebPool {
                     {
                         WaitStreamOutcome::Completed {
                             content,
+                            thoughts,
                             ttft_ms,
                             audits: retry_audits,
                             ..
                         } => {
                             audits.extend(retry_audits);
-                            (content, ttft_ms, audits)
+                            (content, thoughts, ttft_ms, audits)
                         }
                         _ => {
                             stop_generation(&tab).await;
@@ -1545,6 +1761,7 @@ impl WebPool {
                 }
                 WaitStreamOutcome::StalledMidStream {
                     partial_text,
+                    partial_thoughts,
                     ttft_ms: first_ttft,
                     elapsed_secs,
                     mut audits,
@@ -1557,6 +1774,11 @@ impl WebPool {
                         tab.target_id
                     );
                     stop_generation(&tab).await;
+                    if is_turn_cancelled(cancel) {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during mid-stream stall recovery".into(),
+                        ));
+                    }
                     if Instant::now() + Duration::from_secs(3) >= deadline {
                         return Err(BridgeError::Timeout(format!(
                             "Gemini Web response stalled mid-stream for {elapsed_secs}s before deadline"
@@ -1592,6 +1814,9 @@ impl WebPool {
                         started,
                         deadline,
                         delta_tx,
+                        thought_tx,
+                        req.include_thoughts,
+                        cancel,
                         emitted_any,
                         &account.id,
                         &req.model,
@@ -1606,6 +1831,7 @@ impl WebPool {
                     {
                         WaitStreamOutcome::Completed {
                             content: cont_text,
+                            thoughts: cont_thoughts,
                             ttft_ms: cont_ttft,
                             audits: retry_audits,
                             resumed_in_place,
@@ -1616,7 +1842,16 @@ impl WebPool {
                             } else {
                                 format!("{partial_text}{cont_text}")
                             };
-                            (merged, first_ttft.or(cont_ttft), audits)
+                            let merged_thoughts = match (partial_thoughts, cont_thoughts) {
+                                (Some(a), Some(b)) if resumed_in_place => {
+                                    if b.len() >= a.len() { Some(b) } else { Some(a) }
+                                }
+                                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            (merged, merged_thoughts, first_ttft.or(cont_ttft), audits)
                         }
                         _ => {
                             stop_generation(&tab).await;
@@ -1647,6 +1882,7 @@ impl WebPool {
 
             Ok(TurnResponse {
                 content,
+                thoughts,
                 chat_url,
                 model_used: final_served_model,
                 effort_used: final_served_effort,
@@ -2173,7 +2409,11 @@ impl WebPool {
         self.accounts.list_snapshots()
     }
 
-    async fn wait_for_cooldown(&self, deadline: Instant) -> Result<(), BridgeError> {
+    async fn wait_for_cooldown(
+        &self,
+        deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
+    ) -> Result<(), BridgeError> {
         let wait_dur = {
             let guard = self.cooldown_until.lock().await;
             guard.map(|until| until.saturating_duration_since(Instant::now()))
@@ -2185,18 +2425,38 @@ impl WebPool {
                     "Timed out while waiting for adaptive error cooldown".into(),
                 ));
             }
-            tokio::time::sleep(dur).await;
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    return Err(BridgeError::Cancelled(
+                        "Client disconnected during adaptive error cooldown".into(),
+                    ));
+                }
+                _ = tokio::time::sleep(dur) => {}
+            }
         }
         Ok(())
     }
 
-    async fn wait_for_pacing(&self, deadline: Instant) -> Result<(), BridgeError> {
+    async fn wait_for_pacing(
+        &self,
+        deadline: Instant,
+        cancel: &mut Option<TurnCancelToken>,
+    ) -> Result<(), BridgeError> {
         if self.config.min_interval_ms == 0 {
             return Ok(());
         }
         let jitter = random_jitter_ms(200, 700);
         let min_gap = Duration::from_millis(self.config.min_interval_ms + jitter);
-        let mut guard = self.last_send_at.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_turn_cancelled(cancel) => {
+                return Err(BridgeError::Cancelled(
+                    "Client disconnected while waiting for pacing lock".into(),
+                ));
+            }
+            g = self.last_send_at.lock() => g,
+        };
         if let Some(prev) = *guard {
             let elapsed = prev.elapsed();
             if elapsed < min_gap {
@@ -2206,7 +2466,15 @@ impl WebPool {
                         "Timed out while waiting for send pacing interval".into(),
                     ));
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    biased;
+                    _ = wait_turn_cancelled(cancel) => {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during pacing wait".into(),
+                        ));
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
         *guard = Some(Instant::now());
@@ -3788,7 +4056,10 @@ pub(crate) fn compute_stream_delta(emitted: &str, current: &str) -> Option<Strin
 }
 
 /// Event-driven DOM MutationObserver streamer & fast-settle completion detector.
-/// - Excludes `<model-thoughts>` containers so internal thinking never leaks into answer deltas.
+/// - Excludes `<model-thoughts>` containers from answer deltas, and optionally streams them
+///   separately via `thought_tx` / `thoughts` when `include_thoughts == true`.
+/// - Responds to `cancel` (or closed `delta_tx`) immediately, clicking Stop in-page within a
+///   bounded budget so SSE client disconnects reclaim concurrency & quota within 2 seconds.
 /// - Uses `setTimeout(..., 16)` rather than `requestAnimationFrame` so background tabs never stall.
 /// - Settles within ~140ms once the Stop button disappears (down from 1,050-1,400ms fixed polling).
 #[allow(clippy::too_many_arguments)]
@@ -3798,6 +4069,9 @@ async fn wait_for_reply_stream(
     turn_started: Instant,
     deadline: Instant,
     delta_tx: Option<&mpsc::UnboundedSender<String>>,
+    thought_tx: Option<&mpsc::UnboundedSender<String>>,
+    include_thoughts: bool,
+    cancel: &mut Option<TurnCancelToken>,
     emitted_any: &mut bool,
     account_id: &str,
     model: &str,
@@ -3811,6 +4085,8 @@ async fn wait_for_reply_stream(
     let mut saw_generating = false;
     let mut last_text = resume_in_place_prefix.unwrap_or("").to_string();
     let mut emitted_text = resume_in_place_prefix.unwrap_or("").to_string();
+    let mut last_thoughts = String::new();
+    let mut emitted_thoughts = String::new();
     let mut resumed_in_place = false;
     let resume_in_place_utf16 = resume_in_place_prefix
         .map(|s| s.encode_utf16().count())
@@ -3828,26 +4104,27 @@ async fn wait_for_reply_stream(
             ));
         }
 
-        if let Some(tx) = delta_tx {
-            if tx.is_closed() {
-                debug!("SSE client disconnected mid-generation; clicking Stop on tab {}", tab.target_id);
-                stop_generation(tab).await;
-                return Ok(WaitStreamOutcome::Completed {
-                    content: last_text,
-                    ttft_ms,
-                    audits: turn_audits,
-                    resumed_in_place,
-                });
-            }
+        if is_turn_cancelled(cancel) || delta_tx.is_some_and(|tx| tx.is_closed()) {
+            info!(
+                "SSE client disconnected mid-generation; clicking Stop on tab {}",
+                tab.target_id
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+            return Err(BridgeError::Cancelled(
+                "SSE client disconnected mid-generation".into(),
+            ));
         }
 
         let last_utf16_len = last_text.encode_utf16().count();
+        let last_thought_utf16_len = last_thoughts.encode_utf16().count();
         let settle_ms: u64 = if saw_generating { 140 } else { 240 };
 
         let step_script = format!(
             r#"(async () => {{
                 const prevCount = {prev_reply_count};
                 const lastLen = {last_utf16_len};
+                const lastThoughtLen = {last_thought_utf16_len};
+                const includeThoughts = {include_thoughts};
                 const settleMs = {settle_ms};
                 const allowInPlace = {allow_in_place};
                 const inPlaceBaseLen = {resume_in_place_utf16};
@@ -3938,6 +4215,7 @@ async fn wait_for_reply_stream(
                     let hasNew = count > prevCount;
                     let inPlace = false;
                     let text = '';
+                    let thoughtText = '';
                     let thoughtLen = 0;
                     let thinkingActive = false;
                     let waitingInput = false;
@@ -3962,9 +4240,19 @@ async fn wait_for_reply_stream(
                         const spin = last.querySelector('mat-progress-spinner, [aria-busy="true"], .thinking-indicator');
                         if (spin && spin.offsetParent !== null) thinkingActive = true;
 
+                        const thoughtParts = [];
                         last.querySelectorAll('model-thoughts, .thoughts-container, [data-test-id*="thought"]').forEach(t => {{
                             thoughtLen += (t.textContent || '').length;
+                            if (includeThoughts) {{
+                                const tc = t.cloneNode(true);
+                                tc.querySelectorAll('button, mat-icon, .mat-icon, svg, [role="button"], .thoughts-header, .thought-header').forEach(n => n.remove());
+                                const tTxt = (tc.innerText || tc.textContent || '').trim();
+                                if (tTxt.length > 0) thoughtParts.push(tTxt);
+                            }}
                         }});
+                        if (includeThoughts && thoughtParts.length > 0) {{
+                            thoughtText = thoughtParts.join('\n').trim();
+                        }}
 
                         pendingCard = inspectPermissionCard(last);
 
@@ -4008,7 +4296,7 @@ async fn wait_for_reply_stream(
 
                     const generating = Boolean((stopBtn && stopBtn.offsetParent !== null) || thinkingActive);
                     const alertText = (!hasNew || !generating) ? readAlerts() : '';
-                    return {{ generating, waitingInput, pendingCard, count, hasNew, inPlace, text, thoughtLen, statusSig, alertText }};
+                    return {{ generating, waitingInput, pendingCard, count, hasNew, inPlace, text, thoughtText, thoughtLen, statusSig, alertText }};
                 }};
 
                 const snap0 = readSnapshot();
@@ -4018,7 +4306,7 @@ async fn wait_for_reply_stream(
                 if (snap0.alertText.length > 0 && !snap0.hasNew) {{
                     return {{ ...snap0, settled: false }};
                 }}
-                if (snap0.hasNew && snap0.text.length > 0 && snap0.text.length !== lastLen) {{
+                if (snap0.hasNew && ((snap0.text.length > 0 && snap0.text.length !== lastLen) || (includeThoughts && snap0.thoughtText.length > 0 && snap0.thoughtText.length !== lastThoughtLen))) {{
                     return {{ ...snap0, settled: false }};
                 }}
 
@@ -4063,7 +4351,7 @@ async fn wait_for_reply_stream(
                         pending = false;
                         if (done) return;
                         const s = readSnapshot();
-                        if (s.pendingCard || (s.hasNew && s.text.length > 0 && s.text.length !== lastLen) || (s.hasNew && !s.generating && !s.waitingInput && s.text.length > 0)) {{
+                        if (s.pendingCard || (s.hasNew && ((s.text.length > 0 && s.text.length !== lastLen) || (includeThoughts && s.thoughtText.length > 0 && s.thoughtText.length !== lastThoughtLen))) || (s.hasNew && !s.generating && !s.waitingInput && s.text.length > 0)) {{
                             finish();
                         }}
                     }};
@@ -4079,7 +4367,20 @@ async fn wait_for_reply_stream(
             }})()"#
         );
 
-        let state = tab.eval_json(&step_script).await?;
+        let state = tokio::select! {
+            biased;
+            _ = wait_turn_cancelled(cancel) => {
+                info!(
+                    "SSE client disconnected during DOM wait; clicking Stop on tab {}",
+                    tab.target_id
+                );
+                let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+                return Err(BridgeError::Cancelled(
+                    "SSE client disconnected during DOM wait".into(),
+                ));
+            }
+            eval_res = tab.eval_json(&step_script) => eval_res?,
+        };
         let generating = state
             .get("generating")
             .and_then(|v| v.as_bool())
@@ -4112,6 +4413,11 @@ async fn wait_for_reply_stream(
             .unwrap_or(false);
         let text = state
             .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let thought_text = state
+            .get("thoughtText")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -4148,6 +4454,18 @@ async fn wait_for_reply_stream(
 
         if generating {
             saw_generating = true;
+        }
+
+        // Stream optional `<model-thoughts>` deltas before answer prose when requested.
+        if include_thoughts && has_new && !thought_text.is_empty() {
+            if let Some(ttx) = thought_tx {
+                if let Some(tdelta) = compute_stream_delta(&emitted_thoughts, &thought_text) {
+                    let _ = ttx.send(tdelta);
+                    *emitted_any = true;
+                    emitted_thoughts = thought_text.clone();
+                }
+            }
+            last_thoughts = thought_text.clone();
         }
 
         // Stream any prose already emitted BEFORE the permission card so TTFT stays fast.
@@ -4218,9 +4536,20 @@ async fn wait_for_reply_stream(
                 });
             }
 
-            let decision = permission_broker
-                .resolve(permission_mode, prompt.clone(), deadline)
-                .await?;
+            let decision = tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected during permission wait; clicking Stop on tab {}",
+                        tab.target_id
+                    );
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+                    return Err(BridgeError::Cancelled(
+                        "SSE client disconnected during permission confirmation".into(),
+                    ));
+                }
+                res = permission_broker.resolve(permission_mode, prompt.clone(), deadline) => res?,
+            };
 
             let click_method =
                 actuate_permission_card_click(tab, prev_reply_count, decision, card_val).await;
@@ -4274,6 +4603,15 @@ async fn wait_for_reply_stream(
         }
 
         if settled && has_new && !generating && !waiting_input && !text.is_empty() {
+            if include_thoughts && !thought_text.is_empty() {
+                if let Some(ttx) = thought_tx {
+                    if let Some(tdelta) = compute_stream_delta(&emitted_thoughts, &thought_text) {
+                        let _ = ttx.send(tdelta);
+                        *emitted_any = true;
+                    }
+                }
+                last_thoughts = thought_text;
+            }
             if let Some(tx) = delta_tx {
                 if let Some(delta) = compute_stream_delta(&emitted_text, &text) {
                     let _ = tx.send(delta);
@@ -4282,6 +4620,7 @@ async fn wait_for_reply_stream(
             }
             return Ok(WaitStreamOutcome::Completed {
                 content: text,
+                thoughts: (include_thoughts && !last_thoughts.is_empty()).then_some(last_thoughts),
                 ttft_ms,
                 audits: turn_audits,
                 resumed_in_place,
@@ -4311,6 +4650,8 @@ async fn wait_for_reply_stream(
             if has_output {
                 return Ok(WaitStreamOutcome::StalledMidStream {
                     partial_text: last_text,
+                    partial_thoughts: (include_thoughts && !last_thoughts.is_empty())
+                        .then_some(last_thoughts),
                     ttft_ms,
                     elapsed_secs,
                     audits: turn_audits,
@@ -4325,7 +4666,20 @@ async fn wait_for_reply_stream(
         // Brief 18ms coalesce yield while actively streaming tokens so rapid character
         // mutations batch smoothly without saturating the CDP WebSocket.
         if has_new && generating && !last_text.is_empty() {
-            tokio::time::sleep(Duration::from_millis(18)).await;
+            tokio::select! {
+                biased;
+                _ = wait_turn_cancelled(cancel) => {
+                    info!(
+                        "SSE client disconnected during stream coalesce; clicking Stop on tab {}",
+                        tab.target_id
+                    );
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), stop_generation(tab)).await;
+                    return Err(BridgeError::Cancelled(
+                        "SSE client disconnected mid-stream".into(),
+                    ));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(18)) => {}
+            }
         }
     }
 }
@@ -4644,5 +4998,77 @@ mod pool_unit_tests {
         assert_eq!(proto_enum_to_thinking_level(4), Some("medium"));
         assert_eq!(proto_enum_to_thinking_level(2), Some("high"));
         assert_eq!(proto_enum_to_thinking_level(0), None);
+    }
+
+    #[tokio::test]
+    async fn cancel_token_wakes_immediately_and_raii_counter_guard_never_leaks() {
+        let (handle, mut token) = TurnCancelHandle::new();
+        assert!(!token.is_cancelled());
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_task = Arc::clone(&counter);
+
+        let started = Instant::now();
+        let worker = tokio::spawn(async move {
+            let _guard = AtomicCounterGuard::new(&counter_task);
+            token.cancelled().await;
+            "stopped"
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        handle.cancel();
+        let out = tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("worker must wake promptly on cancel")
+            .expect("worker join ok");
+        assert_eq!(out, "stopped");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // Even a hard abort must decrement the RAII counter guard.
+        let counter_abort = Arc::clone(&counter);
+        let hung = tokio::spawn(async move {
+            let _guard = AtomicCounterGuard::new(&counter_abort);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        hung.abort();
+        let _ = hung.await;
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn execute_turn_returns_cancelled_immediately_when_pre_cancelled_without_error_streak() {
+        let pool = WebPool::dummy_for_test();
+        let (handle, token) = TurnCancelHandle::new();
+        handle.cancel();
+
+        let err = pool
+            .execute_turn_with_channels(
+                TurnRequest {
+                    session_key: Some("s1".into()),
+                    model: "gemini-web-auto".into(),
+                    thinking_level: None,
+                    include_thoughts: false,
+                    full_prompt: "hi".into(),
+                    delta_prompt: None,
+                    task_mode: None,
+                    permission_mode: None,
+                    account_id: None,
+                },
+                TurnStreamChannels {
+                    cancel: Some(token),
+                    ..TurnStreamChannels::default()
+                },
+            )
+            .await
+            .expect_err("pre-cancelled turn must fail with Cancelled");
+
+        assert!(matches!(err, BridgeError::Cancelled(_)));
+        assert_eq!(pool.active_slots.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.queued_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.consecutive_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total_errors.load(Ordering::Relaxed), 0);
     }
 }

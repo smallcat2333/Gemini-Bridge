@@ -389,6 +389,7 @@ async fn run_web_cdp_command(
                     session_key: session_key.clone(),
                     model: args.model.clone(),
                     thinking_level: None,
+                    include_thoughts: false,
                     full_prompt: current_prompt.clone(),
                     delta_prompt: Some(current_prompt.clone()),
                     task_mode: Some(task_mode),

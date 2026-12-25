@@ -81,4 +81,4 @@ cargo test
 
 | 编号 | 简述 | 阶段 | 描述 |
 | --- | --- | --- | --- |
-| Feat_261225_1 | 协议与工具调用深度兼容 | 需求 | 补齐 OpenAI tool_calls 历史保真、SSE 断连 2s 止损、count_tokens 与 CORS、tool_choice/JSON 容错及可选 thinking 透传 |
+| Feat_261225_1 | 协议与工具调用深度兼容 | 测试 | T1~T3 已完成并通过 cargo test（34/34），已提交并待独立测试验收 |

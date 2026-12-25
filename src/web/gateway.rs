@@ -2,17 +2,21 @@ use crate::error::BridgeError;
 use crate::protocol::now_unix_ts;
 use crate::web::accounts::AccountConfig;
 use crate::web::magpie_usage::{
-    infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
+    estimate_tokens, infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
 };
 use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
 use crate::web::pi_config::{inspect_pi_provider, install_pi_provider};
-use crate::web::pool::{TurnRequest, WebPool, SUPPORTED_MODELS};
-use crate::web::tool_bridge::{
-    build_tool_bridge_instructions, extract_tool_calls_with_specs, maybe_generate_local_title,
-    ParsedToolCall, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+use crate::web::pool::{
+    TurnCancelHandle, TurnRequest, TurnStreamChannels, WebPool, SUPPORTED_MODELS,
 };
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use crate::web::tool_bridge::{
+    build_tool_bridge_instructions_with_choice, extract_tool_calls_with_choice,
+    maybe_generate_local_title, parse_anthropic_tool_choice, parse_openai_tool_choice,
+    ParsedToolCall, ToolChoice, ToolChoiceDirective, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -26,9 +30,9 @@ use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 const MAX_TRACE_ENTRIES: usize = 80;
@@ -98,12 +102,55 @@ impl GatewayState {
     }
 }
 
-pub async fn run_gateway_server(
-    host: &str,
-    port: u16,
-    state: GatewayState,
-) -> Result<(), BridgeError> {
-    let app = Router::new()
+const SSE_DISCONNECT_GRACE_MS: u64 = 1800;
+const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 1;
+
+fn apply_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    let allow_headers = req_headers
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| HeaderValue::from_str(s).ok())
+        .unwrap_or_else(|| {
+            HeaderValue::from_static(
+                "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, x-session-id, x-session-affinity, x-gemini-mode, x-gemini-thinking, x-gemini-permission-mode, x-gemini-account, x-gemini-include-thoughts, x-thinking-level, x-reasoning-effort",
+            )
+        });
+    headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("x-request-id, x-gemini-served-model, x-gemini-served-effort"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
+}
+
+async fn cors_middleware(req: Request, next: Next) -> Response {
+    let req_headers = req.headers().clone();
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(&mut resp, &req_headers);
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    apply_cors_headers(&mut resp, &req_headers);
+    resp
+}
+
+pub(crate) fn build_gateway_router(state: GatewayState) -> Router {
+    Router::new()
         .route("/", get(console_page))
         .route("/health", get(health_handler))
         .route("/api/status", get(health_handler))
@@ -134,7 +181,18 @@ pub async fn run_gateway_server(
         .route("/chat/completions", post(openai_chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/messages", post(anthropic_messages))
-        .with_state(state);
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
+        .route("/messages/count_tokens", post(anthropic_count_tokens))
+        .layer(middleware::from_fn(cors_middleware))
+        .with_state(state)
+}
+
+pub async fn run_gateway_server(
+    host: &str,
+    port: u16,
+    state: GatewayState,
+) -> Result<(), BridgeError> {
+    let app = build_gateway_router(state);
 
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
@@ -757,10 +815,12 @@ enum TurnStreamItem {
         served_model: String,
         served_effort: Option<String>,
     },
+    ThoughtDelta(String),
     TextDelta(String),
     Completed {
         served_model: String,
         served_effort: Option<String>,
+        remaining_thoughts: String,
         remaining_text: String,
         tool_calls: Vec<ParsedToolCall>,
         input_tokens: u64,
@@ -793,9 +853,27 @@ fn error_http_status_code(err: &BridgeError) -> u16 {
     match err {
         BridgeError::QuotaExhausted { .. } | BridgeError::Blocked { .. } => 429,
         BridgeError::Timeout(_) => 504,
+        BridgeError::Cancelled(_) => 499,
         BridgeError::DriverUnavailable(_) => 503,
         BridgeError::LoginRequired(_) => 403,
         _ => 502,
+    }
+}
+
+/// Gracefully cancel an in-flight turn worker upon SSE client disconnect, allowing up to
+/// `grace_ms` for in-page Stop click + slot checkin before hard-aborting `turn_handle`.
+async fn cancel_and_reap_turn<T>(
+    cancel_handle: &TurnCancelHandle,
+    turn_handle: &mut tokio::task::JoinHandle<T>,
+    grace: Duration,
+) -> bool {
+    cancel_handle.cancel();
+    match tokio::time::timeout(grace, &mut *turn_handle).await {
+        Ok(_) => true,
+        Err(_) => {
+            turn_handle.abort();
+            false
+        }
     }
 }
 
@@ -807,14 +885,18 @@ fn spawn_streaming_turn(
     native_session: Option<String>,
     turn_req: TurnRequest,
     tool_specs: Vec<ToolSpec>,
+    tool_directive: ToolChoiceDirective,
     last_user_text: String,
     harness: String,
     user_agent: Option<String>,
 ) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
-    let has_tools = !tool_specs.is_empty();
+    let has_tools = !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None;
+    let include_thoughts = turn_req.include_thoughts;
     let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<String>();
+    let (thought_tx, mut thought_rx) = mpsc::unbounded_channel::<String>();
     let (meta_tx, mut meta_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+    let (cancel_handle, cancel_token) = TurnCancelHandle::new();
 
     let trace_model = turn_req.model.clone();
     let trace_session = turn_req.session_key.clone();
@@ -829,12 +911,21 @@ fn spawn_streaming_turn(
         let started = Instant::now();
         let pool = Arc::clone(&state.pool);
         let mut turn_handle = tokio::spawn(async move {
-            pool.execute_turn_with_stream_and_meta(turn_req, Some(raw_tx), Some(meta_tx))
-                .await
+            pool.execute_turn_with_channels(
+                turn_req,
+                TurnStreamChannels {
+                    delta_tx: Some(raw_tx),
+                    thought_tx: include_thoughts.then_some(thought_tx),
+                    meta_tx: Some(meta_tx),
+                    cancel: Some(cancel_token),
+                },
+            )
+            .await
         });
 
         let mut accumulated = String::new();
         let mut streamed_prose = String::new();
+        let mut streamed_thoughts = String::new();
         let mut hold_for_tool_fence = false;
         let mut emitted_any_plain = false;
 
@@ -893,10 +984,68 @@ fn spawn_streaming_turn(
         };
 
         let mut meta_closed = false;
+        let mut thought_closed = !include_thoughts;
         let mut raw_closed = false;
         let turn_res = loop {
             tokio::select! {
                 biased;
+                _ = item_tx.closed() => {
+                    warn!(
+                        protocol = protocol,
+                        session = ?trace_session,
+                        "SSE client disconnected; cancelling background turn_handle within {}ms",
+                        SSE_DISCONNECT_GRACE_MS
+                    );
+                    drop(raw_rx);
+                    drop(thought_rx);
+                    drop(meta_rx);
+                    let graceful = cancel_and_reap_turn(
+                        &cancel_handle,
+                        &mut turn_handle,
+                        Duration::from_millis(SSE_DISCONNECT_GRACE_MS),
+                    )
+                    .await;
+                    let dur = started.elapsed().as_millis() as u64;
+                    let active_display = state.pool.accounts_manager().active_target().display_name;
+                    let reason = if graceful {
+                        "SSE client disconnected (stopped cleanly)"
+                    } else {
+                        "SSE client disconnected (turn_handle aborted after grace timeout)"
+                    };
+                    state
+                        .push_trace(TraceEntry {
+                            id: format!("tr_{}", Uuid::new_v4().simple()),
+                            ts: now_unix_ts(),
+                            protocol: protocol.to_string(),
+                            model: trace_model.clone(),
+                            served_model: trace_model,
+                            effort: trace_effort,
+                            account: active_display,
+                            tries: 1,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            session_key: trace_session,
+                            stream: true,
+                            used_incremental: false,
+                            used_standby_tab: false,
+                            task_mode_active: false,
+                            permission_mode: trace_perm_mode.unwrap_or_else(|| {
+                                state.pool.permission_broker().current_mode().as_str().to_string()
+                            }),
+                            permissions_handled: Vec::new(),
+                            tool_calls_count: 0,
+                            ttft_ms: None,
+                            duration_ms: dur,
+                            status: "cancelled".to_string(),
+                            error: Some(reason.to_string()),
+                            input_preview: preview_text(&last_user_text, 120),
+                            output_preview: preview_text(&streamed_prose, 220),
+                            full_input: full_input_trace,
+                            full_output: cap_text(&accumulated, MAX_TRACE_BODY_CHARS),
+                        })
+                        .await;
+                    return;
+                }
                 maybe_meta = meta_rx.recv(), if !meta_closed => {
                     match maybe_meta {
                         Some((served_model, served_effort)) => {
@@ -907,6 +1056,18 @@ fn spawn_streaming_turn(
                         }
                         None => {
                             meta_closed = true;
+                        }
+                    }
+                }
+                maybe_thought = thought_rx.recv(), if !thought_closed => {
+                    match maybe_thought {
+                        Some(td) if !td.is_empty() => {
+                            streamed_thoughts.push_str(&td);
+                            let _ = item_tx.send(Ok(TurnStreamItem::ThoughtDelta(td)));
+                        }
+                        Some(_) => {}
+                        None => {
+                            thought_closed = true;
                         }
                     }
                 }
@@ -934,6 +1095,14 @@ fn spawn_streaming_turn(
                             served_effort,
                         }));
                     }
+                    if include_thoughts {
+                        while let Ok(td) = thought_rx.try_recv() {
+                            if !td.is_empty() {
+                                streamed_thoughts.push_str(&td);
+                                let _ = item_tx.send(Ok(TurnStreamItem::ThoughtDelta(td)));
+                            }
+                        }
+                    }
                     while let Ok(d) = raw_rx.try_recv() {
                         forward_delta(
                             d,
@@ -956,13 +1125,30 @@ fn spawn_streaming_turn(
             Ok(resp) => {
                 let raw_reply = resp.content.clone();
                 let (clean_text, calls) = if has_tools {
-                    extract_tool_calls_with_specs(
+                    extract_tool_calls_with_choice(
                         &resp.content,
                         &tool_specs,
                         DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+                        &tool_directive,
                     )
                 } else {
                     (resp.content.clone(), Vec::new())
+                };
+
+                let remaining_thoughts = if include_thoughts {
+                    match resp.thoughts.as_deref() {
+                        Some(full_th) if !full_th.is_empty() => {
+                            if streamed_thoughts.is_empty() {
+                                full_th.to_string()
+                            } else {
+                                crate::web::pool::compute_stream_delta(&streamed_thoughts, full_th)
+                                    .unwrap_or_default()
+                            }
+                        }
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
                 };
 
                 let remaining_text = if !has_tools {
@@ -1041,6 +1227,7 @@ fn spawn_streaming_turn(
                 let _ = item_tx.send(Ok(TurnStreamItem::Completed {
                     served_model,
                     served_effort: final_effort,
+                    remaining_thoughts,
                     remaining_text,
                     tool_calls: calls,
                     input_tokens: resp.input_tokens,
@@ -1124,9 +1311,17 @@ struct OpenAiChatRequest {
     #[serde(default)]
     tools: Vec<Value>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     thinking_level: Option<String>,
+    #[serde(default)]
+    include_thoughts: Option<bool>,
+    #[serde(default)]
+    include_reasoning: Option<bool>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -1148,6 +1343,10 @@ struct OpenAiMessage {
     name: Option<String>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    function_call: Option<Value>,
 }
 
 fn default_model() -> String {
@@ -1198,6 +1397,7 @@ async fn openai_chat_completions(
             &req.model,
             None,
             req.stream,
+            None,
             local_title,
             Vec::new(),
             0,
@@ -1205,7 +1405,9 @@ async fn openai_chat_completions(
         );
     }
 
-    let tool_specs = if state.tool_bridge_enabled {
+    let tool_directive =
+        parse_openai_tool_choice(req.tool_choice.as_ref(), req.parallel_tool_calls);
+    let tool_specs = if state.tool_bridge_enabled && tool_directive.choice != ToolChoice::None {
         parse_openai_tools(&req.tools)
     } else {
         Vec::new()
@@ -1217,7 +1419,8 @@ async fn openai_chat_completions(
         .filter(|m| m.role != "system" && m.role != "developer")
         .collect();
 
-    let full_prompt = build_openai_full_prompt(&tool_specs, &system_text, &non_sys_msgs);
+    let full_prompt =
+        build_openai_full_prompt_with_choice(&tool_specs, &tool_directive, &system_text, &non_sys_msgs);
     let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
 
     let delta_prompt = build_openai_delta_prompt(&non_sys_msgs);
@@ -1245,6 +1448,11 @@ async fn openai_chat_completions(
         req.thinking_level.as_deref().or(req.reasoning_effort.as_deref()),
         None,
     );
+    let include_thoughts = resolve_include_thoughts(
+        &headers,
+        req.include_thoughts.or(req.include_reasoning),
+        None,
+    );
     let effective_effort = resolved_thinking
         .clone()
         .or_else(|| state.pool.default_thinking_level());
@@ -1253,6 +1461,7 @@ async fn openai_chat_completions(
         session_key: session_key.clone(),
         model: req.model.clone(),
         thinking_level: resolved_thinking,
+        include_thoughts,
         full_prompt,
         delta_prompt,
         task_mode,
@@ -1268,6 +1477,7 @@ async fn openai_chat_completions(
             native_session,
             turn_req,
             tool_specs,
+            tool_directive,
             last_user_text,
             harness,
             user_agent,
@@ -1287,15 +1497,18 @@ async fn openai_chat_completions(
     match state.pool.execute_turn(turn_req).await {
         Ok(resp) => {
             let raw_reply = resp.content.clone();
-            let (clean_text, calls) = if !tool_specs.is_empty() {
-                extract_tool_calls_with_specs(
-                    &resp.content,
-                    &tool_specs,
-                    DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
-                )
-            } else {
-                (resp.content, Vec::new())
-            };
+            let (clean_text, calls) =
+                if !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None {
+                    extract_tool_calls_with_choice(
+                        &resp.content,
+                        &tool_specs,
+                        DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+                        &tool_directive,
+                    )
+                } else {
+                    (resp.content, Vec::new())
+                };
+            let thoughts = if include_thoughts { resp.thoughts } else { None };
             let stop_reason = if calls.is_empty() { "stop" } else { "tool_calls" };
             let final_effort = resp.effort_used.clone().or(effective_effort);
             let served_model = resp.model_used.clone();
@@ -1353,6 +1566,7 @@ async fn openai_chat_completions(
                 &served_model,
                 final_effort.as_deref(),
                 false,
+                thoughts,
                 clean_text,
                 calls,
                 resp.input_tokens,
@@ -1518,6 +1732,28 @@ fn build_openai_live_sse(
                     st.effort = served_effort;
                 }
             }
+            TurnStreamItem::ThoughtDelta(thought) => {
+                if thought.is_empty() {
+                    return;
+                }
+                let mut delta = json!({ "reasoning_content": thought });
+                if !st.sent_role {
+                    delta["role"] = Value::String("assistant".into());
+                    st.sent_role = true;
+                }
+                let chunk = json!({
+                    "id": st.id,
+                    "object": "chat.completion.chunk",
+                    "created": st.created,
+                    "model": st.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": Value::Null
+                    }]
+                });
+                st.pending.push_back(Event::default().data(chunk.to_string()));
+            }
             TurnStreamItem::TextDelta(txt) => {
                 if txt.is_empty() {
                     return;
@@ -1543,6 +1779,7 @@ fn build_openai_live_sse(
             TurnStreamItem::Completed {
                 served_model,
                 served_effort,
+                remaining_thoughts,
                 remaining_text,
                 tool_calls,
                 input_tokens,
@@ -1553,6 +1790,25 @@ fn build_openai_live_sse(
                 }
                 if served_effort.is_some() {
                     st.effort = served_effort;
+                }
+                if !remaining_thoughts.is_empty() {
+                    let mut t_delta = json!({ "reasoning_content": remaining_thoughts });
+                    if !st.sent_role {
+                        t_delta["role"] = Value::String("assistant".into());
+                        st.sent_role = true;
+                    }
+                    let chunk = json!({
+                        "id": st.id,
+                        "object": "chat.completion.chunk",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": t_delta,
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    st.pending.push_back(Event::default().data(chunk.to_string()));
                 }
                 let openai_calls = format_openai_tool_calls(&tool_calls);
                 if !remaining_text.is_empty() || !openai_calls.is_empty() || !st.sent_role {
@@ -1664,7 +1920,7 @@ fn build_openai_live_sse(
     });
 
     let resp = Sse::new(event_stream)
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS)))
         .into_response();
     attach_served_headers(resp, response_id, &hdr_model, hdr_effort.as_deref())
 }
@@ -1675,6 +1931,7 @@ fn build_openai_sync_or_static_response(
     model: &str,
     served_effort: Option<&str>,
     stream_mode: bool,
+    thoughts: Option<String>,
     text: String,
     tool_calls: Vec<ParsedToolCall>,
     input_tokens: u64,
@@ -1688,12 +1945,16 @@ fn build_openai_sync_or_static_response(
         "tool_calls"
     };
     let openai_calls = format_openai_tool_calls(&tool_calls);
+    let non_empty_thoughts = thoughts.filter(|t| !t.trim().is_empty());
 
     if !stream_mode {
         let mut message = json!({
             "role": "assistant",
             "content": if text.is_empty() && !openai_calls.is_empty() { Value::Null } else { Value::String(text) }
         });
+        if let Some(th) = non_empty_thoughts {
+            message["reasoning_content"] = Value::String(th);
+        }
         if !openai_calls.is_empty() {
             message["tool_calls"] = Value::Array(openai_calls);
         }
@@ -1722,6 +1983,9 @@ fn build_openai_sync_or_static_response(
 
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
     let mut delta = json!({ "role": "assistant" });
+    if let Some(th) = non_empty_thoughts {
+        delta["reasoning_content"] = Value::String(th);
+    }
     if !text.is_empty() {
         delta["content"] = Value::String(text);
     }
@@ -1778,6 +2042,8 @@ struct AnthropicRequest {
     #[serde(default)]
     tools: Vec<Value>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
     thinking: Option<Value>,
     #[serde(default)]
     output_config: Option<Value>,
@@ -1785,6 +2051,8 @@ struct AnthropicRequest {
     thinking_level: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    include_thoughts: Option<bool>,
     #[serde(default)]
     task_mode: Option<bool>,
     #[serde(default)]
@@ -1794,9 +2062,53 @@ struct AnthropicRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct AnthropicCountTokensRequest {
+    #[allow(dead_code)]
+    #[serde(default = "default_model")]
+    model: String,
+    #[serde(default)]
+    system: Value,
+    #[serde(default)]
+    messages: Vec<AnthropicMessage>,
+    #[serde(default)]
+    tools: Vec<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    thinking: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AnthropicMessage {
     role: String,
     content: Value,
+}
+
+async fn anthropic_count_tokens(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(req): Json<AnthropicCountTokensRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+
+    let system_text = extract_text_content(&req.system);
+    let tool_directive = parse_anthropic_tool_choice(req.tool_choice.as_ref());
+    let tool_specs = if tool_directive.choice != ToolChoice::None {
+        parse_anthropic_tools(&req.tools)
+    } else {
+        Vec::new()
+    };
+    let prompt_for_count = build_anthropic_full_prompt_with_choice(
+        &tool_specs,
+        &tool_directive,
+        &system_text,
+        &req.messages,
+    );
+    let input_tokens = estimate_tokens(&prompt_for_count);
+    Json(json!({ "input_tokens": input_tokens })).into_response()
 }
 
 async fn anthropic_messages(
@@ -1835,6 +2147,7 @@ async fn anthropic_messages(
             &req.model,
             None,
             req.stream,
+            None,
             local_title,
             Vec::new(),
             0,
@@ -1842,13 +2155,19 @@ async fn anthropic_messages(
         );
     }
 
-    let tool_specs = if state.tool_bridge_enabled {
+    let tool_directive = parse_anthropic_tool_choice(req.tool_choice.as_ref());
+    let tool_specs = if state.tool_bridge_enabled && tool_directive.choice != ToolChoice::None {
         parse_anthropic_tools(&req.tools)
     } else {
         Vec::new()
     };
 
-    let full_prompt = build_anthropic_full_prompt(&tool_specs, &system_text, &req.messages);
+    let full_prompt = build_anthropic_full_prompt_with_choice(
+        &tool_specs,
+        &tool_directive,
+        &system_text,
+        &req.messages,
+    );
     let full_input_trace = cap_text(&full_prompt, MAX_TRACE_BODY_CHARS);
 
     let delta_prompt = req.messages.last().map(|m| {
@@ -1891,6 +2210,8 @@ async fn anthropic_messages(
             .or(output_cfg_effort),
         req.thinking.as_ref(),
     );
+    let include_thoughts =
+        resolve_include_thoughts(&headers, req.include_thoughts, req.thinking.as_ref());
     let effective_effort = resolved_thinking
         .clone()
         .or_else(|| state.pool.default_thinking_level());
@@ -1900,6 +2221,7 @@ async fn anthropic_messages(
         session_key: session_key.clone(),
         model: req.model.clone(),
         thinking_level: resolved_thinking,
+        include_thoughts,
         full_prompt,
         delta_prompt,
         task_mode,
@@ -1915,6 +2237,7 @@ async fn anthropic_messages(
             native_session,
             turn_req,
             tool_specs,
+            tool_directive,
             last_user_text,
             harness,
             user_agent,
@@ -1938,15 +2261,18 @@ async fn anthropic_messages(
     match state.pool.execute_turn(turn_req).await {
         Ok(resp) => {
             let raw_reply = resp.content.clone();
-            let (clean_text, calls) = if !tool_specs.is_empty() {
-                extract_tool_calls_with_specs(
-                    &resp.content,
-                    &tool_specs,
-                    DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
-                )
-            } else {
-                (resp.content, Vec::new())
-            };
+            let (clean_text, calls) =
+                if !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None {
+                    extract_tool_calls_with_choice(
+                        &resp.content,
+                        &tool_specs,
+                        DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+                        &tool_directive,
+                    )
+                } else {
+                    (resp.content, Vec::new())
+                };
+            let thoughts = if include_thoughts { resp.thoughts } else { None };
             let stop_reason = if calls.is_empty() { "end_turn" } else { "tool_use" };
             let final_effort = resp.effort_used.clone().or(effective_effort);
             let served_model = resp.model_used.clone();
@@ -2004,6 +2330,7 @@ async fn anthropic_messages(
                 &served_model,
                 final_effort.as_deref(),
                 false,
+                thoughts,
                 clean_text,
                 calls,
                 resp.input_tokens,
@@ -2109,6 +2436,7 @@ fn build_anthropic_live_sse(
         pending: VecDeque<Event>,
         first: Option<TurnStreamItem>,
         started_msg: bool,
+        thinking_block_open: bool,
         text_block_open: bool,
         next_block_idx: usize,
         done: bool,
@@ -2136,6 +2464,34 @@ fn build_anthropic_live_sse(
                     })
                     .to_string(),
                 ));
+        }
+    };
+
+    let ensure_thinking_block_open = |st: &mut AnthropicSseState| {
+        if !st.thinking_block_open {
+            st.thinking_block_open = true;
+            let idx = st.next_block_idx;
+            st.pending
+                .push_back(Event::default().event("content_block_start").data(
+                    json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": { "type": "thinking", "thinking": "" }
+                    })
+                    .to_string(),
+                ));
+        }
+    };
+
+    let close_thinking_block_if_open = |st: &mut AnthropicSseState| {
+        if st.thinking_block_open {
+            let idx = st.next_block_idx;
+            st.pending
+                .push_back(Event::default().event("content_block_stop").data(
+                    json!({ "type": "content_block_stop", "index": idx }).to_string(),
+                ));
+            st.thinking_block_open = false;
+            st.next_block_idx += 1;
         }
     };
 
@@ -2177,10 +2533,27 @@ fn build_anthropic_live_sse(
         ensure_msg_started(st);
         match item {
             TurnStreamItem::Meta { .. } => {}
+            TurnStreamItem::ThoughtDelta(thought) => {
+                if thought.is_empty() || st.text_block_open {
+                    return;
+                }
+                ensure_thinking_block_open(st);
+                let idx = st.next_block_idx;
+                st.pending
+                    .push_back(Event::default().event("content_block_delta").data(
+                        json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": { "type": "thinking_delta", "thinking": thought }
+                        })
+                        .to_string(),
+                    ));
+            }
             TurnStreamItem::TextDelta(txt) => {
                 if txt.is_empty() {
                     return;
                 }
+                close_thinking_block_if_open(st);
                 ensure_text_block_open(st);
                 let idx = st.next_block_idx;
                 st.pending
@@ -2196,11 +2569,27 @@ fn build_anthropic_live_sse(
             TurnStreamItem::Completed {
                 served_model: _,
                 served_effort: _,
+                remaining_thoughts,
                 remaining_text,
                 tool_calls,
                 input_tokens: _,
                 output_tokens,
             } => {
+                if !remaining_thoughts.is_empty() && !st.text_block_open {
+                    ensure_thinking_block_open(st);
+                    let idx = st.next_block_idx;
+                    st.pending
+                        .push_back(Event::default().event("content_block_delta").data(
+                            json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": { "type": "thinking_delta", "thinking": remaining_thoughts }
+                            })
+                            .to_string(),
+                        ));
+                }
+                close_thinking_block_if_open(st);
+
                 if !remaining_text.is_empty() || (tool_calls.is_empty() && !st.text_block_open) {
                     ensure_text_block_open(st);
                     if !remaining_text.is_empty() {
@@ -2292,6 +2681,7 @@ fn build_anthropic_live_sse(
         pending: VecDeque::new(),
         first: queued_first,
         started_msg: false,
+        thinking_block_open: false,
         text_block_open: false,
         next_block_idx: 0,
         done: false,
@@ -2338,7 +2728,7 @@ fn build_anthropic_live_sse(
     });
 
     let resp = Sse::new(event_stream)
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS)))
         .into_response();
     attach_served_headers(resp, response_id, &hdr_model, hdr_effort.as_deref())
 }
@@ -2349,6 +2739,7 @@ fn build_anthropic_sync_or_static_response(
     model: &str,
     served_effort: Option<&str>,
     stream_mode: bool,
+    thoughts: Option<String>,
     text: String,
     tool_calls: Vec<ParsedToolCall>,
     input_tokens: u64,
@@ -2362,6 +2753,9 @@ fn build_anthropic_sync_or_static_response(
     };
 
     let mut content_blocks: Vec<Value> = Vec::new();
+    if let Some(th) = thoughts.filter(|s| !s.trim().is_empty()) {
+        content_blocks.push(json!({ "type": "thinking", "thinking": th }));
+    }
     if !text.is_empty() || tool_calls.is_empty() {
         content_blocks.push(json!({ "type": "text", "text": text }));
     }
@@ -2409,7 +2803,28 @@ fn build_anthropic_sync_or_static_response(
 
     for (idx, block) in content_blocks.iter().enumerate() {
         let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("text");
-        if block_type == "text" {
+        if block_type == "thinking" {
+            let th = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+            events.push(Ok(Event::default().event("content_block_start").data(
+                json!({
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                })
+                .to_string(),
+            )));
+            events.push(Ok(Event::default().event("content_block_delta").data(
+                json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": { "type": "thinking_delta", "thinking": th }
+                })
+                .to_string(),
+            )));
+            events.push(Ok(Event::default().event("content_block_stop").data(
+                json!({ "type": "content_block_stop", "index": idx }).to_string(),
+            )));
+        } else if block_type == "text" {
             let txt = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
             events.push(Ok(Event::default().event("content_block_start").data(
                 json!({
@@ -2549,6 +2964,40 @@ fn resolve_thinking_level(
     None
 }
 
+fn resolve_include_thoughts(
+    headers: &HeaderMap,
+    explicit: Option<bool>,
+    anthropic_thinking: Option<&Value>,
+) -> bool {
+    if let Some(flag) = explicit {
+        return flag;
+    }
+    if let Some(raw) = headers
+        .get("x-gemini-include-thoughts")
+        .and_then(|v| v.to_str().ok())
+    {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    if let Some(th) = anthropic_thinking {
+        if let Some(obj) = th.as_object() {
+            if let Some(kind) = obj.get("type").and_then(|v| v.as_str()) {
+                let low = kind.trim().to_ascii_lowercase();
+                if low == "enabled" || low == "adaptive" {
+                    return true;
+                }
+                if low == "disabled" {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn resolve_account_id(headers: &HeaderMap, explicit: Option<&str>) -> Option<String> {
     if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(id.to_string());
@@ -2620,9 +3069,14 @@ fn extract_text_content(val: &Value) -> String {
                         Some(format!("[Tool Result {id}]\n{inner}"))
                     }
                     "tool_use" => {
+                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
                         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                         let input = item.get("input").cloned().unwrap_or_else(|| json!({}));
-                        Some(format!("[Assistant Tool Call {name}] {input}"))
+                        if id.is_empty() {
+                            Some(format!("[Assistant Tool Call {name}] {input}"))
+                        } else {
+                            Some(format!("[Assistant Tool Call {name} ({id})] {input}"))
+                        }
                     }
                     _ => item.get("text").and_then(|v| v.as_str()).map(String::from),
                 }
@@ -2636,14 +3090,32 @@ fn extract_text_content(val: &Value) -> String {
 /// Build cold-start OpenAI prompt. When there is only a single `user` message (even with `system`
 /// or `tools` headers), omit the `[USER]` role wrapper so Gemini Web never misclassifies it as
 /// prompt-injection role spoofing.
+#[allow(dead_code)]
 fn build_openai_full_prompt(
     tool_specs: &[ToolSpec],
     system_text: &str,
     non_sys_msgs: &[&OpenAiMessage],
 ) -> String {
+    build_openai_full_prompt_with_choice(
+        tool_specs,
+        &ToolChoiceDirective::default(),
+        system_text,
+        non_sys_msgs,
+    )
+}
+
+fn build_openai_full_prompt_with_choice(
+    tool_specs: &[ToolSpec],
+    tool_directive: &ToolChoiceDirective,
+    system_text: &str,
+    non_sys_msgs: &[&OpenAiMessage],
+) -> String {
     let mut p = String::new();
-    if !tool_specs.is_empty() {
-        p.push_str(&build_tool_bridge_instructions(tool_specs));
+    if !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None {
+        p.push_str(&build_tool_bridge_instructions_with_choice(
+            tool_specs,
+            tool_directive,
+        ));
     }
     if !system_text.is_empty() {
         p.push_str(&format!("=== SYSTEM ===\n{system_text}\n=== END SYSTEM ===\n\n"));
@@ -2659,14 +3131,32 @@ fn build_openai_full_prompt(
 }
 
 /// Build cold-start Anthropic prompt, omitting `[USER]` on single-turn user requests.
+#[allow(dead_code)]
 fn build_anthropic_full_prompt(
     tool_specs: &[ToolSpec],
     system_text: &str,
     messages: &[AnthropicMessage],
 ) -> String {
+    build_anthropic_full_prompt_with_choice(
+        tool_specs,
+        &ToolChoiceDirective::default(),
+        system_text,
+        messages,
+    )
+}
+
+fn build_anthropic_full_prompt_with_choice(
+    tool_specs: &[ToolSpec],
+    tool_directive: &ToolChoiceDirective,
+    system_text: &str,
+    messages: &[AnthropicMessage],
+) -> String {
     let mut p = String::new();
-    if !tool_specs.is_empty() {
-        p.push_str(&build_tool_bridge_instructions(tool_specs));
+    if !tool_specs.is_empty() && tool_directive.choice != ToolChoice::None {
+        p.push_str(&build_tool_bridge_instructions_with_choice(
+            tool_specs,
+            tool_directive,
+        ));
     }
     if !system_text.is_empty() {
         p.push_str(&format!("=== CONTEXT ===\n{system_text}\n=== END CONTEXT ===\n\n"));
@@ -2682,6 +3172,34 @@ fn build_anthropic_full_prompt(
     p
 }
 
+fn format_openai_tool_call_item(tc: &Value) -> Option<String> {
+    let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let func = tc.get("function").filter(|v| v.is_object()).unwrap_or(tc);
+    let name = func.get("name").and_then(|v| v.as_str())?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args_str = match func.get("arguments").or_else(|| func.get("input")) {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "{}".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Some(other) if !other.is_null() => {
+            serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string())
+        }
+        _ => "{}".to_string(),
+    };
+    if id.is_empty() {
+        Some(format!("[Assistant Tool Call {name}] {args_str}"))
+    } else {
+        Some(format!("[Assistant Tool Call {name} ({id})] {args_str}"))
+    }
+}
+
 fn format_openai_message(msg: &OpenAiMessage) -> String {
     let text = extract_text_content(&msg.content);
     match msg.role.as_str() {
@@ -2691,6 +3209,27 @@ fn format_openai_message(msg: &OpenAiMessage) -> String {
             msg.tool_call_id.as_deref().unwrap_or(""),
             text
         ),
+        "assistant" => {
+            let mut parts: Vec<String> = Vec::new();
+            if !text.trim().is_empty() {
+                parts.push(text);
+            }
+            if let Some(calls) = &msg.tool_calls {
+                for tc in calls {
+                    if let Some(formatted) = format_openai_tool_call_item(tc) {
+                        parts.push(formatted);
+                    }
+                }
+            }
+            if let Some(fc) = &msg.function_call {
+                if fc.is_object() {
+                    if let Some(formatted) = format_openai_tool_call_item(fc) {
+                        parts.push(formatted);
+                    }
+                }
+            }
+            format!("[ASSISTANT]\n{}\n\n", parts.join("\n"))
+        }
         other => format!("[{}]\n{}\n\n", other.to_uppercase(), text),
     }
 }
@@ -2749,6 +3288,9 @@ fn map_bridge_error_http(err: BridgeError) -> Response {
             StatusCode::TOO_MANY_REQUESTS
         }
         BridgeError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        BridgeError::Cancelled(_) => {
+            StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST)
+        }
         BridgeError::DriverUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         BridgeError::LoginRequired(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::BAD_GATEWAY,
@@ -2806,6 +3348,8 @@ mod tests {
             content: Value::String("Reply with exactly: SSE_OK".to_string()),
             name: None,
             tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
         };
         let plain = build_openai_full_prompt(&[], "", &[&msg]);
         assert_eq!(plain, "Reply with exactly: SSE_OK");
@@ -2832,18 +3376,24 @@ mod tests {
             content: Value::String("Hi".to_string()),
             name: None,
             tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
         };
         let a1 = OpenAiMessage {
             role: "assistant".to_string(),
             content: Value::String("Hello!".to_string()),
             name: None,
             tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
         };
         let u2 = OpenAiMessage {
             role: "user".to_string(),
             content: Value::String("Next question".to_string()),
             name: None,
             tool_call_id: None,
+            tool_calls: None,
+            function_call: None,
         };
         let msgs = vec![&u1, &a1, &u2];
         let full = build_openai_full_prompt(&[], "", &msgs);
@@ -2950,5 +3500,421 @@ mod tests {
         let (fp_key, fp_native) = resolve_session_identity(&empty, None, None, "sys", Some("hi"));
         assert!(fp_key.as_deref().unwrap().starts_with("fp_"));
         assert!(fp_native.is_none());
+    }
+
+    #[test]
+    fn openai_message_preserves_tool_calls_and_function_call_in_full_prompt() {
+        let raw_req = json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                { "role": "system", "content": "You are a coding assistant." },
+                { "role": "user", "content": "Inspect Cargo.toml" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_read_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": "{\"path\":\"Cargo.toml\"}"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "name": "read",
+                    "tool_call_id": "call_read_1",
+                    "content": "[package]\nname = \"gemini-bridge\""
+                },
+                {
+                    "role": "assistant",
+                    "content": "Checking git status too.",
+                    "function_call": {
+                        "name": "bash",
+                        "arguments": "{\"command\":\"git status\"}"
+                    }
+                }
+            ]
+        });
+
+        let parsed: OpenAiChatRequest =
+            serde_json::from_value(raw_req).expect("OpenAiChatRequest should deserialize tool_calls");
+        let non_sys: Vec<&OpenAiMessage> = parsed
+            .messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .collect();
+        let full = build_openai_full_prompt(&[], "You are a coding assistant.", &non_sys);
+        assert!(
+            full.contains("[Assistant Tool Call read (call_read_1)] {\"path\":\"Cargo.toml\"}"),
+            "expected assistant tool_calls preserved in full_prompt, got:\n{full}"
+        );
+        assert!(full.contains("[Tool Result read (call_read_1)]"));
+        assert!(full.contains("Checking git status too."));
+        assert!(full.contains("[Assistant Tool Call bash] {\"command\":\"git status\"}"));
+    }
+
+    #[test]
+    fn resolves_include_thoughts_opt_in_correctly() {
+        let empty = HeaderMap::new();
+        assert!(!resolve_include_thoughts(&empty, None, None));
+        assert!(resolve_include_thoughts(&empty, Some(true), None));
+        assert!(!resolve_include_thoughts(
+            &empty,
+            Some(false),
+            Some(&json!({"type": "enabled", "budget_tokens": 8000}))
+        ));
+        assert!(resolve_include_thoughts(
+            &empty,
+            None,
+            Some(&json!({"type": "enabled", "budget_tokens": 4000}))
+        ));
+        assert!(resolve_include_thoughts(
+            &empty,
+            None,
+            Some(&json!({"type": "adaptive"}))
+        ));
+        assert!(!resolve_include_thoughts(
+            &empty,
+            None,
+            Some(&json!({"type": "disabled"}))
+        ));
+
+        let mut hdr = HeaderMap::new();
+        hdr.insert("x-gemini-include-thoughts", "true".parse().unwrap());
+        assert!(resolve_include_thoughts(&hdr, None, None));
+        hdr.insert("x-gemini-include-thoughts", "0".parse().unwrap());
+        assert!(!resolve_include_thoughts(
+            &hdr,
+            None,
+            Some(&json!({"type": "enabled"}))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_disconnect_cancels_and_aborts_background_turn_within_2s() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case 1: graceful stop within grace period (simulates clicking Stop on page)
+        let stop_clicked = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_clicked);
+        let (cancel_handle, mut cancel_token) = TurnCancelHandle::new();
+        let mut graceful_worker = tokio::spawn(async move {
+            cancel_token.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            stop_flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let graceful = cancel_and_reap_turn(
+            &cancel_handle,
+            &mut graceful_worker,
+            Duration::from_millis(SSE_DISCONNECT_GRACE_MS),
+        )
+        .await;
+        assert!(graceful);
+        assert!(stop_clicked.load(Ordering::SeqCst));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // Case 2: hung worker ignoring cancel gets hard-aborted within 2s SLA
+        let (cancel_handle2, _cancel_token2) = TurnCancelHandle::new();
+        let mut hung_worker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let t1 = Instant::now();
+        let graceful2 = cancel_and_reap_turn(
+            &cancel_handle2,
+            &mut hung_worker,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(!graceful2);
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(hung_worker.is_finished());
+
+        // Case 3: Real TCP client disconnect mid-SSE drops `item_rx` and cancels background worker within 2s
+        let (cancel_done_tx, cancel_done_rx) = tokio::sync::oneshot::channel::<Duration>();
+        let cancel_done_tx = Arc::new(Mutex::new(Some(cancel_done_tx)));
+        let route_tx = Arc::clone(&cancel_done_tx);
+        let sse_app = Router::new().route(
+            "/test-sse",
+            get(move || {
+                let done_tx = Arc::clone(&route_tx);
+                async move {
+                    let (item_tx, item_rx) =
+                        mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
+                    let (c_handle, mut c_token) = TurnCancelHandle::new();
+                    tokio::spawn(async move {
+                        let mut worker = tokio::spawn(async move {
+                            c_token.cancelled().await;
+                        });
+                        item_tx.closed().await;
+                        let dt0 = Instant::now();
+                        let _ = cancel_and_reap_turn(
+                            &c_handle,
+                            &mut worker,
+                            Duration::from_millis(SSE_DISCONNECT_GRACE_MS),
+                        )
+                        .await;
+                        if let Some(tx) = done_tx.lock().await.take() {
+                            let _ = tx.send(dt0.elapsed());
+                        }
+                    });
+                    build_openai_live_sse(
+                        "chatcmpl-disc",
+                        "gemini-4-neon",
+                        None,
+                        TurnStreamItem::TextDelta("first".into()),
+                        item_rx,
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, sse_app).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /test-sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first_buf = [0u8; 512];
+        let n = client.read(&mut first_buf).await.unwrap();
+        assert!(n > 0);
+        // Simulate abrupt client disconnect
+        let disc_at = Instant::now();
+        drop(client);
+
+        let _reap_dur = tokio::time::timeout(Duration::from_secs(2), cancel_done_rx)
+            .await
+            .expect("SSE disconnect must trigger cancel within 2s")
+            .expect("cancel signal sent");
+        assert!(disc_at.elapsed() < Duration::from_secs(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_and_live_sse_responses_emit_optional_thoughts_for_openai_and_anthropic() {
+        use axum::body::to_bytes;
+
+        // OpenAI sync with thoughts
+        let oa_sync = build_openai_sync_or_static_response(
+            "chatcmpl-1",
+            "gemini-4-neon",
+            Some("high"),
+            false,
+            Some("Step 1: analyze".into()),
+            "Final answer".into(),
+            Vec::new(),
+            10,
+            5,
+        );
+        let oa_bytes = to_bytes(oa_sync.into_body(), usize::MAX).await.unwrap();
+        let oa_json: Value = serde_json::from_slice(&oa_bytes).unwrap();
+        assert_eq!(
+            oa_json["choices"][0]["message"]["reasoning_content"],
+            json!("Step 1: analyze")
+        );
+        assert_eq!(oa_json["choices"][0]["message"]["content"], json!("Final answer"));
+
+        // OpenAI sync without thoughts omits reasoning_content
+        let oa_plain = build_openai_sync_or_static_response(
+            "chatcmpl-2",
+            "gemini-4-neon",
+            None,
+            false,
+            None,
+            "Plain".into(),
+            Vec::new(),
+            10,
+            5,
+        );
+        let oa_plain_bytes = to_bytes(oa_plain.into_body(), usize::MAX).await.unwrap();
+        let oa_plain_json: Value = serde_json::from_slice(&oa_plain_bytes).unwrap();
+        assert!(oa_plain_json["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+
+        // Anthropic sync with thoughts puts thinking block before text block
+        let anth_sync = build_anthropic_sync_or_static_response(
+            "msg_1",
+            "gemini-4-neon",
+            Some("high"),
+            false,
+            Some("Deep thought".into()),
+            "Concise reply".into(),
+            Vec::new(),
+            10,
+            5,
+        );
+        let anth_bytes = to_bytes(anth_sync.into_body(), usize::MAX).await.unwrap();
+        let anth_json: Value = serde_json::from_slice(&anth_bytes).unwrap();
+        assert_eq!(anth_json["content"][0]["type"], json!("thinking"));
+        assert_eq!(anth_json["content"][0]["thinking"], json!("Deep thought"));
+        assert_eq!(anth_json["content"][1]["type"], json!("text"));
+        assert_eq!(anth_json["content"][1]["text"], json!("Concise reply"));
+
+        // Anthropic live SSE streams thinking block (index 0) then text block (index 1)
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Ok(TurnStreamItem::ThoughtDelta("Part A ".into()))).unwrap();
+        tx.send(Ok(TurnStreamItem::TextDelta("Hello".into()))).unwrap();
+        tx.send(Ok(TurnStreamItem::Completed {
+            served_model: "gemini-4-neon".into(),
+            served_effort: Some("high".into()),
+            remaining_thoughts: String::new(),
+            remaining_text: " world".into(),
+            tool_calls: Vec::new(),
+            input_tokens: 12,
+            output_tokens: 8,
+        }))
+        .unwrap();
+        drop(tx);
+        let sse_resp = build_anthropic_live_sse(
+            "msg_live_1",
+            "gemini-4-neon",
+            Some("high"),
+            TurnStreamItem::Meta {
+                served_model: "gemini-4-neon".into(),
+                served_effort: Some("high".into()),
+            },
+            rx,
+        );
+        let sse_text = String::from_utf8(
+            to_bytes(sse_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sse_text.contains("\"type\":\"thinking\""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"type\":\"thinking_delta\""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"thinking\":\"Part A \""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"type\":\"text_delta\""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"text\":\"Hello\""), "sse_text:\n{sse_text}");
+        assert!(sse_text.contains("\"text\":\" world\""), "sse_text:\n{sse_text}");
+
+        // OpenAI live SSE streams reasoning_content delta then content delta
+        let (otx, orx) = mpsc::unbounded_channel();
+        otx.send(Ok(TurnStreamItem::ThoughtDelta("Thinking...".into())))
+            .unwrap();
+        otx.send(Ok(TurnStreamItem::TextDelta("Answer".into())))
+            .unwrap();
+        otx.send(Ok(TurnStreamItem::Completed {
+            served_model: "gemini-4-neon".into(),
+            served_effort: None,
+            remaining_thoughts: String::new(),
+            remaining_text: String::new(),
+            tool_calls: Vec::new(),
+            input_tokens: 5,
+            output_tokens: 3,
+        }))
+        .unwrap();
+        drop(otx);
+        let oa_sse = build_openai_live_sse(
+            "chatcmpl_live_1",
+            "gemini-4-neon",
+            None,
+            TurnStreamItem::Meta {
+                served_model: "gemini-4-neon".into(),
+                served_effort: None,
+            },
+            orx,
+        );
+        let oa_sse_text = String::from_utf8(
+            to_bytes(oa_sse.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(oa_sse_text.contains("\"reasoning_content\":\"Thinking...\""));
+        assert!(oa_sse_text.contains("\"content\":\"Answer\""));
+        assert!(oa_sse_text.contains("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn http_router_serves_count_tokens_and_cors_preflight_and_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pool = WebPool::dummy_for_test();
+        let usage = Arc::new(MagpieUsageWriter::new(false, None));
+        let state = GatewayState::new(pool, usage, true, Some("test-secret".into()));
+        let app = build_gateway_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let send_raw = |raw_req: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+                .await
+                .expect("HTTP response should finish within 5s")
+                .unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        };
+
+        // 1. OPTIONS preflight on /v1/messages/count_tokens returns 204 + CORS headers
+        let preflight = send_raw(
+            "OPTIONS /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: x-api-key, content-type, anthropic-version\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        let preflight_low = preflight.to_ascii_lowercase();
+        assert!(preflight.starts_with("HTTP/1.1 204"), "unexpected preflight:\n{preflight}");
+        assert!(preflight_low.contains("access-control-allow-origin: *"));
+        assert!(preflight_low.contains("access-control-allow-methods:"));
+        assert!(preflight_low.contains("access-control-allow-headers: x-api-key, content-type, anthropic-version"));
+
+        // 2. Unauthorized POST /v1/messages/count_tokens returns 401 AND still carries CORS headers
+        let body = r#"{"model":"gemini-4-neon","system":"Be brief.","messages":[{"role":"user","content":"Hello world"}]}"#;
+        let unauth = send_raw(format!(
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ))
+        .await;
+        assert!(unauth.starts_with("HTTP/1.1 401"), "unexpected unauth:\n{unauth}");
+        assert!(unauth.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+
+        // 3. Authorized POST /v1/messages/count_tokens returns 200 with positive input_tokens + CORS
+        let ok_resp = send_raw(format!(
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: test-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ))
+        .await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200"), "unexpected ok:\n{ok_resp}");
+        assert!(ok_resp.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        let json_part = ok_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: Value = serde_json::from_str(json_part).expect("count_tokens JSON");
+        let tokens = parsed["input_tokens"].as_u64().unwrap_or(0);
+        assert!(tokens > 0, "expected positive input_tokens, got {parsed}");
+
+        // 4. Adding tools increases estimated input_tokens
+        let body_with_tools = r#"{"model":"gemini-4-neon","system":"Be brief.","messages":[{"role":"user","content":"Hello world"}],"tools":[{"name":"bash","description":"Execute shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}]}"#;
+        let ok_tools = send_raw(format!(
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_with_tools.len(),
+            body_with_tools
+        ))
+        .await;
+        let json_tools: Value =
+            serde_json::from_str(ok_tools.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        assert!(json_tools["input_tokens"].as_u64().unwrap_or(0) > tokens);
+
+        server.abort();
     }
 }
