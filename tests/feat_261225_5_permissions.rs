@@ -560,6 +560,20 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
         "人工核验通过 SafeWorkspace2"
     );
 
+    // Verify limit truncates returned items while preserving true pre-limit filtered count
+    let (st, audit_limit_body) = raw_http(
+        gw.port,
+        "GET",
+        "/api/permissions/audit?source=rule&kind=connect_folders&limit=1",
+        &[auth_bearer],
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let audit_lim_val: Value = serde_json::from_str(&audit_limit_body).unwrap();
+    assert_eq!(audit_lim_val["filtered"], 2);
+    assert_eq!(audit_lim_val["items"].as_array().unwrap().len(), 1);
+
     // 8. AC1: Reconnect /api/events with Last-Event-ID receives snapshot & missed events
     drop(sse_reader);
     let (st_reconn, mut sse_reconn) = open_sse_stream(

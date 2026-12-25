@@ -1165,7 +1165,10 @@ impl PermissionBroker {
         self.list_audit_sync()
     }
 
-    pub fn query_audit(&self, filter: &PermissionAuditFilter) -> (usize, Vec<PermissionAuditEntry>) {
+    pub fn query_audit(
+        &self,
+        filter: &PermissionAuditFilter,
+    ) -> (usize, usize, Vec<PermissionAuditEntry>) {
         let all = self.list_audit_sync();
         let total = all.len();
         let dec_f = filter
@@ -1246,10 +1249,11 @@ impl PermissionBroker {
             })
             .collect();
 
+        let filtered = items.len();
         if let Some(limit) = filter.limit.filter(|&n| n > 0) {
             items.truncate(limit);
         }
-        (total, items)
+        (total, filtered, items)
     }
 
     async fn persist_audit_snapshot(&self, snapshot: Vec<PermissionAuditEntry>, rev: u64) {
@@ -1971,5 +1975,49 @@ mod tests {
 
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.event, "permission_pending");
+    }
+
+    #[tokio::test]
+    async fn query_audit_returns_pre_limit_filtered_count() {
+        let broker = PermissionBroker::new_in_memory(PermissionMode::Project);
+        for (idx, (src, kind)) in [
+            ("rule", "connect_folders"),
+            ("rule", "connect_folders"),
+            ("rule", "connect_folders"),
+            ("manual", "run_command"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            broker
+                .record_audit(PermissionAuditEntry {
+                    id: format!("audit_{idx}"),
+                    ts: now_unix_ts(),
+                    session_key: None,
+                    mode: "project".into(),
+                    decision: "allow".into(),
+                    kind: kind.into(),
+                    title: "test".into(),
+                    summary: format!("item {idx}"),
+                    targets: Vec::new(),
+                    click_method: "simulated".into(),
+                    decision_source: src.into(),
+                    reason: "ok".into(),
+                    matched_rule_id: None,
+                    matched_rule_name: None,
+                    duration_ms: Some(1),
+                })
+                .await;
+        }
+
+        let (total, filtered, items) = broker.query_audit(&PermissionAuditFilter {
+            source: Some("rule".into()),
+            kind: Some("connect_folders".into()),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(total, 4);
+        assert_eq!(filtered, 3);
+        assert_eq!(items.len(), 2);
     }
 }

@@ -997,8 +997,7 @@ async fn list_permission_audit_handler(
         query: query.q,
         limit: query.limit,
     };
-    let (total, items) = state.pool.permission_broker().query_audit(&filter);
-    let filtered = items.len();
+    let (total, filtered, items) = state.pool.permission_broker().query_audit(&filter);
     Json(json!({
         "ok": true,
         "status": "ok",
