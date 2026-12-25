@@ -1,6 +1,6 @@
 use crate::error::BridgeError;
 use crate::protocol::now_unix_ts;
-use crate::web::accounts::AccountConfig;
+use crate::web::accounts::{AccountConfig, SchedulingStrategy};
 use crate::web::magpie_usage::{
     estimate_tokens, infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
 };
@@ -270,8 +270,18 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
         .route("/api/accounts/add-login", post(add_account_login_handler))
         .route("/api/accounts/reset-quota", post(reset_quota_handler))
         .route("/api/accounts/relay", post(set_relay_handler))
+        .route(
+            "/api/accounts/strategy",
+            get(get_strategy_handler).post(set_strategy_handler),
+        )
         .route("/api/quota", get(get_quota_handler))
         .route("/api/quota/check", post(check_quota_handler))
+        .route(
+            "/api/quota/patrol",
+            get(get_quota_patrol_handler).post(set_quota_patrol_handler),
+        )
+        .route("/api/quota/patrol/run", post(run_quota_patrol_handler))
+        .route("/api/quota/alerts/ack", post(ack_quota_alerts_handler))
         .route("/api/permissions", get(list_permissions_handler))
         .route("/api/permissions/mode", post(set_permission_mode_handler))
         .route("/api/permissions/:id/decision", post(decide_permission_handler))
@@ -401,12 +411,19 @@ async fn list_accounts_handler(
     let mgr = state.pool.accounts_manager();
     let active = mgr.active_target();
     let accounts = mgr.list_snapshots();
+    let patrol = state.pool.quota_patrol_status();
+    let alerts = mgr.list_alerts();
     Json(json!({
         "accounts": accounts,
         "active_account_id": active.id,
         "active_account_display": active.display_name,
         "auto_relay": mgr.auto_relay_enabled(),
         "relay_count": mgr.relay_count(),
+        "strategy": mgr.strategy(),
+        "model_routes": mgr.model_routes(),
+        "patrol": patrol,
+        "alerts": alerts,
+        "supported_models": SUPPORTED_MODELS.iter().map(|(id, desc)| json!({"id": id, "description": desc})).collect::<Vec<_>>(),
         "config_path": mgr.config_path(),
         "ts": now_unix_ts()
     }))
@@ -590,6 +607,190 @@ async fn set_relay_handler(
     Json(json!({ "status": "ok", "auto_relay": body.enabled })).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct SetStrategyBody {
+    strategy: String,
+    #[serde(default)]
+    auto_relay: Option<bool>,
+    #[serde(default)]
+    model_routes: Option<std::collections::HashMap<String, String>>,
+}
+
+async fn get_strategy_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let mgr = state.pool.accounts_manager();
+    Json(json!({
+        "status": "ok",
+        "strategy": mgr.strategy(),
+        "auto_relay": mgr.auto_relay_enabled(),
+        "model_routes": mgr.model_routes(),
+        "available_strategies": ["relay", "model_routing", "load_balance"],
+        "supported_models": SUPPORTED_MODELS.iter().map(|(id, desc)| json!({"id": id, "description": desc})).collect::<Vec<_>>(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+async fn set_strategy_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetStrategyBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let Some(parsed) = SchedulingStrategy::from_str_opt(&body.strategy) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": format!("不支持的调度策略 '{}'（可选 relay | model_routing | load_balance）", body.strategy)
+                }
+            })),
+        )
+            .into_response();
+    };
+    match state.pool.accounts_manager().update_scheduling(
+        parsed,
+        body.auto_relay,
+        body.model_routes,
+    ) {
+        Ok((strategy, auto_relay, model_routes)) => Json(json!({
+            "status": "ok",
+            "strategy": strategy,
+            "auto_relay": auto_relay,
+            "model_routes": model_routes,
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": err.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_quota_patrol_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let mgr = state.pool.accounts_manager();
+    Json(json!({
+        "status": "ok",
+        "patrol": state.pool.quota_patrol_status(),
+        "alerts": mgr.list_alerts(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SetQuotaPatrolBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    interval_secs: Option<u64>,
+    #[serde(default)]
+    only_when_idle: Option<bool>,
+}
+
+async fn set_quota_patrol_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetQuotaPatrolBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.update_quota_patrol_config(
+        body.enabled,
+        body.interval_secs,
+        body.only_when_idle,
+    ) {
+        Ok(patrol) => Json(json!({
+            "status": "ok",
+            "patrol": patrol,
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": err.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RunQuotaPatrolBody {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn run_quota_patrol_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<RunQuotaPatrolBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let force = body.map(|b| b.0.force).unwrap_or(false);
+    let summary = state.pool.run_quota_patrol_once(force).await;
+    let mgr = state.pool.accounts_manager();
+    Json(json!({
+        "status": "ok",
+        "outcome": summary.outcome,
+        "checked_accounts": summary.checked_accounts,
+        "reused_tabs": summary.reused_tabs,
+        "skipped_accounts": summary.skipped_accounts,
+        "reports": summary.reports,
+        "patrol": state.pool.quota_patrol_status(),
+        "alerts": mgr.list_alerts(),
+        "accounts": mgr.list_snapshots(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AckQuotaAlertsBody {
+    #[serde(default)]
+    alert_id: Option<String>,
+}
+
+async fn ack_quota_alerts_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<Json<AckQuotaAlertsBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let target = body
+        .and_then(|b| b.0.alert_id)
+        .filter(|s| !s.trim().is_empty());
+    let mgr = state.pool.accounts_manager();
+    let acknowledged_count = mgr.ack_alerts(target.as_deref());
+    Json(json!({
+        "status": "ok",
+        "acknowledged_count": acknowledged_count,
+        "patrol": state.pool.quota_patrol_status(),
+        "alerts": mgr.list_alerts(),
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
 async fn get_quota_handler(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -603,6 +804,10 @@ async fn get_quota_handler(
         "active_account_id": mgr.active_target().id,
         "auto_relay": mgr.auto_relay_enabled(),
         "relay_count": mgr.relay_count(),
+        "strategy": mgr.strategy(),
+        "model_routes": mgr.model_routes(),
+        "patrol": state.pool.quota_patrol_status(),
+        "alerts": mgr.list_alerts(),
         "accounts": mgr.list_snapshots(),
         "ts": now_unix_ts()
     }))
@@ -631,6 +836,8 @@ async fn check_quota_handler(
             Ok(report) => Json(json!({
                 "status": "ok",
                 "reports": [report],
+                "patrol": state.pool.quota_patrol_status(),
+                "alerts": state.pool.accounts_manager().list_alerts(),
                 "accounts": state.pool.accounts_manager().list_snapshots(),
                 "ts": now_unix_ts()
             }))
@@ -642,6 +849,8 @@ async fn check_quota_handler(
         Json(json!({
             "status": "ok",
             "reports": reports,
+            "patrol": state.pool.quota_patrol_status(),
+            "alerts": state.pool.accounts_manager().list_alerts(),
             "accounts": state.pool.accounts_manager().list_snapshots(),
             "ts": now_unix_ts()
         }))
@@ -5817,5 +6026,209 @@ mod tests {
         assert!(health_json.get("models").is_none());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_account_strategy_patrol_alerts_and_auth_api_work_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("gb_gw_p4_{}", Uuid::new_v4().simple()));
+        let accounts_path = dir.join("accounts.json");
+
+        let mut pool_cfg = crate::web::pool::WebPoolConfig::default();
+        pool_cfg.accounts_path = Some(accounts_path.clone());
+        pool_cfg.initial_authusers = vec![0, 1];
+        let pool = WebPool::new_offline_for_test(pool_cfg);
+        let magpie = Arc::new(MagpieUsageWriter::new(false, None));
+        let state = GatewayState::new(
+            Arc::clone(&pool),
+            magpie,
+            true,
+            Some("secret-p4-key".to_string()),
+        );
+        let app = build_gateway_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn send_http(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            auth: Option<&str>,
+            body: Option<&str>,
+        ) -> (String, Value) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let payload = body.unwrap_or("");
+            let auth_hdr = match auth {
+                Some(h) => format!("{h}\r\n"),
+                None => String::new(),
+            };
+            let content_hdr = if body.is_some() {
+                format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    payload.len()
+                )
+            } else {
+                String::new()
+            };
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_hdr}{content_hdr}Connection: close\r\n\r\n{payload}",
+                addr.port()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+                .await
+                .expect("HTTP response within 5s")
+                .unwrap();
+            let raw = String::from_utf8_lossy(&buf).to_string();
+            let status_line = raw.lines().next().unwrap_or("").to_string();
+            let json_body: Value = raw
+                .split("\r\n\r\n")
+                .nth(1)
+                .and_then(|b| serde_json::from_str(b).ok())
+                .unwrap_or(Value::Null);
+            (status_line, json_body)
+        }
+
+        // 1. Auth enforcement: all new endpoints reject missing / wrong API key with 401
+        for (m, p, b) in [
+            ("GET", "/api/accounts/strategy", None),
+            ("POST", "/api/accounts/strategy", Some(r#"{"strategy":"load_balance"}"#)),
+            ("GET", "/api/quota/patrol", None),
+            ("POST", "/api/quota/patrol", Some(r#"{"enabled":true}"#)),
+            ("POST", "/api/quota/patrol/run", Some(r#"{}"#)),
+            ("POST", "/api/quota/alerts/ack", Some(r#"{}"#)),
+        ] {
+            let (st_no, _) = send_http(addr, m, p, None, b).await;
+            assert!(st_no.starts_with("HTTP/1.1 401"), "{m} {p} without key -> {st_no}");
+            let (st_bad, _) = send_http(addr, m, p, Some("Authorization: Bearer wrong"), b).await;
+            assert!(st_bad.starts_with("HTTP/1.1 401"), "{m} {p} wrong key -> {st_bad}");
+        }
+
+        let bearer = Some("Authorization: Bearer secret-p4-key");
+        let xkey = Some("x-api-key: secret-p4-key");
+
+        // 2. Strategy validation & switching
+        let (st_bad_strat, _) = send_http(
+            addr,
+            "POST",
+            "/api/accounts/strategy",
+            bearer,
+            Some(r#"{"strategy":"invalid_mode"}"#),
+        )
+        .await;
+        assert!(st_bad_strat.starts_with("HTTP/1.1 400"));
+
+        let (st_bad_route, _) = send_http(
+            addr,
+            "POST",
+            "/api/accounts/strategy",
+            bearer,
+            Some(r#"{"strategy":"model_routing","model_routes":{"gemini-4-carbon":"u99"}}"#),
+        )
+        .await;
+        assert!(st_bad_route.starts_with("HTTP/1.1 400"));
+
+        let (st_mr, mr_json) = send_http(
+            addr,
+            "POST",
+            "/api/accounts/strategy",
+            xkey,
+            Some(r#"{"strategy":"model_routing","auto_relay":true,"model_routes":{"gemini-4-carbon":"u1"}}"#),
+        )
+        .await;
+        assert!(st_mr.starts_with("HTTP/1.1 200"));
+        assert_eq!(mr_json["strategy"], json!("model_routing"));
+        assert_eq!(mr_json["model_routes"]["gemini-4-carbon"], json!("u1"));
+
+        // 3. Patrol config validation, update & silent run
+        let (st_bad_int, _) = send_http(
+            addr,
+            "POST",
+            "/api/quota/patrol",
+            bearer,
+            Some(r#"{"enabled":true,"interval_secs":15}"#),
+        )
+        .await;
+        assert!(st_bad_int.starts_with("HTTP/1.1 400"));
+
+        let (st_patrol, patrol_json) = send_http(
+            addr,
+            "POST",
+            "/api/quota/patrol",
+            bearer,
+            Some(r#"{"enabled":true,"interval_secs":300,"only_when_idle":true}"#),
+        )
+        .await;
+        assert!(st_patrol.starts_with("HTTP/1.1 200"));
+        assert_eq!(patrol_json["patrol"]["enabled"], json!(true));
+        assert_eq!(patrol_json["patrol"]["interval_secs"], json!(300));
+
+        // Silent patrol run with no idle tabs in headed offline mode skips cleanly without flashing
+        let (st_run, run_json) =
+            send_http(addr, "POST", "/api/quota/patrol/run", xkey, Some(r#"{}"#)).await;
+        assert!(st_run.starts_with("HTTP/1.1 200"));
+        assert_eq!(run_json["outcome"], json!("skipped_no_idle_tab"));
+
+        // 4. Exhaustion alerts & ack + /api/accounts + /api/status reflection
+        let _ = pool.accounts_manager().mark_quota_exhausted(
+            "u0",
+            "gemini-4-carbon",
+            "limit reached",
+            Some("预计 19:00 重置".into()),
+            1800,
+        );
+        let (st_acc, acc_json) = send_http(addr, "GET", "/api/accounts", bearer, None).await;
+        assert!(st_acc.starts_with("HTTP/1.1 200"));
+        assert_eq!(acc_json["strategy"], json!("model_routing"));
+        assert_eq!(acc_json["patrol"]["enabled"], json!(true));
+        assert!(acc_json["alerts"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let (st_ack, ack_json) =
+            send_http(addr, "POST", "/api/quota/alerts/ack", bearer, Some(r#"{}"#)).await;
+        assert!(st_ack.starts_with("HTTP/1.1 200"));
+        assert!(ack_json["acknowledged_count"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(ack_json["patrol"]["unacknowledged_alert_count"], json!(0));
+
+        let (st_status, status_json) = send_http(addr, "GET", "/api/status", None, None).await;
+        assert!(st_status.starts_with("HTTP/1.1 200"));
+        assert_eq!(status_json["stats"]["scheduling_strategy"], json!("model_routing"));
+        assert_eq!(status_json["stats"]["patrol_enabled"], json!(true));
+        assert_eq!(status_json["stats"]["patrol_interval_secs"], json!(300));
+        assert_eq!(status_json["stats"]["quota_alert_count"], json!(0));
+
+        server.abort();
+
+        // 5. Simulate restart and verify persisted strategy, patrol & exhausted_models survive
+        let mut restart_cfg = crate::web::pool::WebPoolConfig::default();
+        restart_cfg.accounts_path = Some(accounts_path.clone());
+        let restarted = WebPool::new_offline_for_test(restart_cfg);
+        assert_eq!(
+            restarted.accounts_manager().strategy(),
+            SchedulingStrategy::ModelRouting
+        );
+        assert_eq!(
+            restarted
+                .accounts_manager()
+                .model_routes()
+                .get("gemini-4-carbon")
+                .map(String::as_str),
+            Some("u1")
+        );
+        assert!(restarted.accounts_manager().patrol_config().enabled);
+        let u0_snap = restarted
+            .accounts_manager()
+            .list_snapshots()
+            .into_iter()
+            .find(|a| a.id == "u0")
+            .unwrap();
+        assert_eq!(u0_snap.exhausted_models, vec!["gemini-4-carbon".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -144,6 +144,26 @@ fn parse_authuser_list(raw: Option<&str>) -> Vec<u32> {
 
 async fn serve_command(args: ServeArgs) -> Result<(), BridgeError> {
     let initial_authusers = parse_authuser_list(args.accounts.as_deref());
+    let scheduling_strategy_override = match args.scheduling_strategy.as_deref() {
+        Some(raw) => Some(
+            web::accounts::SchedulingStrategy::from_str_opt(raw).ok_or_else(|| {
+                BridgeError::Other(anyhow::anyhow!(
+                    "不支持的调度策略 '{raw}'（可选 relay | model_routing | load_balance）"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let quota_patrol_override = args.quota_patrol_interval.map(|secs| {
+        web::accounts::QuotaPatrolConfig {
+            enabled: true,
+            interval_secs: secs.clamp(
+                web::accounts::MIN_PATROL_INTERVAL_SECS,
+                web::accounts::MAX_PATROL_INTERVAL_SECS,
+            ),
+            only_when_idle: true,
+        }
+    });
     let pool_cfg = WebPoolConfig {
         cdp_port: args.cdp_port,
         chrome_path: args.chrome_path,
@@ -164,6 +184,9 @@ async fn serve_command(args: ServeArgs) -> Result<(), BridgeError> {
         accounts_path: None,
         initial_authusers,
         auto_relay: !args.no_relay,
+        auto_relay_override: args.no_relay.then_some(false),
+        scheduling_strategy_override,
+        quota_patrol_override,
         default_quota_cooldown_secs: args.quota_cooldown_secs,
         temporary_chat: !args.no_temp_chat,
     };

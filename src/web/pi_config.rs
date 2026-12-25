@@ -42,7 +42,7 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Write bytes to a unique sibling temporary file, fsync, and atomically replace `path`.
 /// Never truncates `path` in place; cleans up the temporary file on any error.
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.is_dir() {
         return Err(format!("目标路径 {} 是目录，无法覆盖写入", path.display()));
     }

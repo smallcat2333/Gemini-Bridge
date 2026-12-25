@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Feat_261225_4 原型 · 多账号智能调度与限额巡检</title>
+<style>
+  :root {
+    --bg: #14161c;
+    --panel: #1b1e26;
+    --panel-2: #222631;
+    --border: rgba(187, 201, 224, .18);
+    --text: #eceef4;
+    --muted: #969eae;
+    --accent: #9bc7f5;
+    --accent-bd: #6babe7;
+    --ok: #71d7a0;
+    --warn: #edc16d;
+    --err: #ff9a94;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+  }
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 18px;
+    background: #171a22;
+    border-bottom: 1px solid var(--border);
+  }
+  .proto-title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
+  .proto-tag {
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: rgba(155, 199, 245, .14);
+    color: var(--accent);
+    border: 1px solid rgba(155, 199, 245, .32);
+  }
+  .seg-group {
+    display: inline-flex;
+    background: rgba(0, 0, 0, .28);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color .15s ease, color .15s ease;
+  }
+  .seg-btn.active {
+    background: rgba(155, 199, 245, .2);
+    color: var(--text);
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 16px 18px 28px; }
+  .compare-note {
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(155, 199, 245, .07);
+    border: 1px solid rgba(155, 199, 245, .22);
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .compare-note strong { color: var(--text); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .card, .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .card .label { color: var(--muted); font-size: 13px; }
+  .card .val { font-size: 18px; font-weight: 600; margin-top: 4px; color: var(--text); }
+  .card .hint { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .panel { margin-bottom: 14px; }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .panel-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+  .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  button.btn {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13px;
+    transition: background-color .15s ease, border-color .15s ease;
+  }
+  button.btn:hover { border-color: var(--accent-bd); }
+  button.btn.primary {
+    background: rgba(155, 199, 245, .18);
+    border-color: rgba(155, 199, 245, .48);
+    color: #eef6ff;
+  }
+  button.btn.ok {
+    background: rgba(113, 215, 160, .14);
+    border-color: rgba(113, 215, 160, .42);
+    color: #c8f7dc;
+  }
+  button.btn.warn {
+    background: rgba(237, 193, 109, .14);
+    border-color: rgba(237, 193, 109, .42);
+    color: #fce2aa;
+  }
+  select, input[type="number"], input[type="text"] {
+    background: #14171f;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 13px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+  }
+  .badge.ok { color: var(--ok); background: rgba(113, 215, 160, .12); border-color: rgba(113, 215, 160, .34); }
+  .badge.warn { color: var(--warn); background: rgba(237, 193, 109, .12); border-color: rgba(237, 193, 109, .34); }
+  .badge.err { color: var(--err); background: rgba(255, 154, 148, .12); border-color: rgba(255, 154, 148, .34); }
+  .badge.info { color: var(--accent); background: rgba(155, 199, 245, .12); border-color: rgba(155, 199, 245, .34); }
+  .alert-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: rgba(237, 193, 109, .08);
+    border: 1px solid rgba(237, 193, 109, .34);
+  }
+  .alert-bar.all-clear {
+    background: rgba(113, 215, 160, .07);
+    border-color: rgba(113, 215, 160, .28);
+  }
+  .alert-list { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .alert-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, .22);
+    font-size: 13px;
+  }
+  .control-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  .route-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .route-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, .22);
+  }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 10px 9px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    font-size: 13px;
+  }
+  th { color: var(--muted); font-weight: 500; }
+  .layout-b {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(300px, .95fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .acc-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .drawer-tabs { display: flex; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .hidden { display: none !important; }
+  @media (max-width: 920px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .control-grid, .layout-b, .acc-cards, .route-grid { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+  <header class="proto-bar">
+    <div class="proto-title">
+      <span>多账号智能调度与限额巡检</span>
+      <span class="proto-tag">原型 · 示例数据</span>
+    </div>
+    <div class="seg-group" role="tablist" aria-label="布局方案切换">
+      <button class="seg-btn active" id="btnModeA" onclick="switchVariant('A')">方案 A：控制双栏 + 表格内联（推荐）</button>
+      <button class="seg-btn" id="btnModeB" onclick="switchVariant('B')">方案 B：卡片矩阵 + 侧栏抽屉</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="compare-note" id="compareNote"></div>
+    <section id="viewA"></section>
+    <section id="viewB" class="hidden"></section>
+  </main>
+
+  <script>
+    const MODELS = ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-helium', 'gemini-4-hydrogen'];
+    const STRATEGY_META = {
+      relay: { label: '顺序接力', desc: '优先使用当前活跃账号，遇限额或登录失效时按优先级 A → B → C 接力切换。' },
+      model_routing: { label: '按模型分流', desc: '按下方模型映射表将不同模型路由到指定账号，目标账号受限时可按接力开关回退。' },
+      load_balance: { label: '负载均衡', desc: '在对该模型可用的健康账号中，优先调度给当前并发最少、负载最轻的账号。' },
+    };
+
+    const state = {
+      variant: 'A',
+      drawerTab: 'strategy',
+      alertsExpanded: true,
+      strategy: 'model_routing',
+      autoRelay: true,
+      modelRoutes: {
+        'gemini-4-carbon': 'u0',
+        'gemini-4-neon': 'u1',
+        'gemini-4-helium': 'u2',
+        'gemini-4-hydrogen': '',
+      },
+      patrol: {
+        enabled: true,
+        intervalSecs: 600,
+        onlyWhenIdle: true,
+        lastRun: '17:42:10',
+        nextRun: '17:52:10',
+        lastOutcome: '完成（复用 2 个空闲热标签页，0 闪烁）',
+      },
+      accounts: [
+        {
+          id: 'u0', label: '账号 A (主力 Ultra)', authuser: 0, priority: 0, active: true,
+          email: 'alice.pro@gmail.com', plan: 'AI Ultra', status: 'cooldown', inFlight: 1,
+          cooldownSecs: 0, requests: 128, errors: 2,
+          exhausted: [{ model: 'gemini-4-carbon', rem: '42m', hint: '预计 18:30 重置' }],
+        },
+        {
+          id: 'u1', label: '账号 B (工作 Pro)', authuser: 1, priority: 1, active: false,
+          email: 'bob.work@gmail.com', plan: 'AI Pro', status: 'ready', inFlight: 0,
+          cooldownSecs: 0, requests: 64, errors: 0,
+          exhausted: [],
+        },
+        {
+          id: 'u2', label: '账号 C (备用号)', authuser: 2, priority: 2, active: false,
+          email: 'charlie.bak@gmail.com', plan: 'Standard', status: 'exhausted', inFlight: 0,
+          cooldownSecs: 1420, requests: 41, errors: 5,
+          exhausted: [{ model: 'gemini-4-neon', rem: '23m', hint: '约 25 分钟后重置' }],
+        },
+      ],
+      alerts: [
+        { id: 'a1', level: 'err', kind: '配额耗尽', acc: 'u2', msg: '账号 C 触发账号级冷却（剩余 23m），已自动避开调度', ts: '17:42:10', ack: false },
+        { id: 'a2', level: 'warn', kind: '模型受限', acc: 'u0', msg: '账号 A 的 gemini-4-carbon 已达上限（预计 18:30 重置），其他模型仍可用', ts: '17:38:04', ack: false },
+        { id: 'a3', level: 'ok', kind: '配额恢复', acc: 'u1', msg: '账号 B 经主动巡检确认已恢复就绪状态', ts: '17:20:00', ack: true },
+      ],
+    };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function statusBadge(st) {
+      if (st === 'ready') return '<span class="badge ok">就绪</span>';
+      if (st === 'cooldown') return '<span class="badge warn">部分受限</span>';
+      if (st === 'exhausted') return '<span class="badge err">冷却耗尽</span>';
+      return '<span class="badge err">需登录</span>';
+    }
+    function unackCount() { return state.alerts.filter(a => !a.ack).length; }
+
+    function renderStrategyControls() {
+      const segs = ['relay', 'model_routing', 'load_balance'].map(k =>
+        `<button class="seg-btn ${state.strategy === k ? 'active' : ''}" onclick="setStrategy('${k}')">${STRATEGY_META[k].label}</button>`
+      ).join('');
+      const routeHtml = state.strategy === 'model_routing' ? `
+        <div class="route-grid">
+          ${MODELS.map(m => `
+            <div class="route-row">
+              <span class="mono">${esc(m)}</span>
+              <select onchange="setRoute('${esc(m)}', this.value)">
+                <option value="">默认 / 按优先级</option>
+                ${state.accounts.map(a => `<option value="${esc(a.id)}" ${state.modelRoutes[m] === a.id ? 'selected' : ''}>${esc(a.id)} · ${esc(a.label)}</option>`).join('')}
+              </select>
+            </div>
+          `).join('')}
+        </div>` : '';
+      return `
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">调度策略</h2>
+            <div class="muted">${esc(STRATEGY_META[state.strategy].desc)}</div>
+          </div>
+          <button class="btn ${state.autoRelay ? 'ok' : ''}" onclick="toggleRelay()">受限自动接力：${state.autoRelay ? '开' : '关'}</button>
+        </div>
+        <div class="seg-group" role="tablist">${segs}</div>
+        ${routeHtml}
+      `;
+    }
+
+    function renderPatrolControls() {
+      return `
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">低频主动限额巡检</h2>
+            <div class="muted">复用空闲热标签页静默探测，避免弹窗闪烁并捕获耗尽与恢复事件</div>
+          </div>
+          <button class="btn ${state.patrol.enabled ? 'ok' : ''}" onclick="togglePatrol()">主动巡检：${state.patrol.enabled ? '已开启' : '已关闭'}</button>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label class="muted">巡检间隔</label>
+          <select onchange="setPatrolInterval(Number(this.value))">
+            ${[300, 600, 900, 1800, 3600].map(sec => `<option value="${sec}" ${state.patrol.intervalSecs === sec ? 'selected' : ''}>每 ${sec / 60} 分钟</option>`).join('')}
+          </select>
+          <label class="row muted" style="gap:5px;cursor:pointer;">
+            <input type="checkbox" ${state.patrol.onlyWhenIdle ? 'checked' : ''} onchange="toggleIdleOnly(this.checked)" />
+            仅空闲时执行
+          </label>
+          <button class="btn primary" onclick="runPatrolSim()">立即巡检一次</button>
+        </div>
+        <div class="muted">上次巡检：${esc(state.patrol.lastRun)} · ${esc(state.patrol.lastOutcome)} · 下次预计：${state.patrol.enabled ? esc(state.patrol.nextRun) : '已暂停'}</div>
+      `;
+    }
+
+    function renderAlertBar() {
+      const unread = unackCount();
+      return `
+        <div class="alert-bar ${unread === 0 ? 'all-clear' : ''}">
+          <div class="row" style="justify-content:space-between;">
+            <div class="row">
+              <span class="badge ${unread > 0 ? 'warn' : 'ok'}">${unread > 0 ? `${unread} 条未读告警` : '配额告警已全部处理'}</span>
+              <span>${esc(state.alerts[0]?.msg || '所有账号配额状态正常')}</span>
+            </div>
+            <div class="row">
+              <button class="btn" onclick="toggleAlertsExpand()">${state.alertsExpanded ? '收起明细' : '展开明细'}</button>
+              ${unread > 0 ? '<button class="btn ok" onclick="ackAllAlerts()">全部已读</button>' : ''}
+            </div>
+          </div>
+          ${state.alertsExpanded ? `<div class="alert-list">${state.alerts.map(a => `
+            <div class="alert-item">
+              <div class="row">
+                <span class="badge ${a.level}">${esc(a.kind)}</span>
+                <span class="mono muted">${esc(a.acc)}</span>
+                <span>${esc(a.msg)}</span>
+              </div>
+              <span class="muted">${esc(a.ts)}${a.ack ? ' · 已读' : ''}</span>
+            </div>
+          `).join('')}</div>` : ''}
+        </div>
+      `;
+    }
+
+    function renderVariantA() {
+      const ready = state.accounts.filter(a => a.status === 'ready').length;
+      document.getElementById('viewA').innerHTML = `
+        <div class="kpi-grid">
+          <div class="card"><div class="label">当前调度策略</div><div class="val">${esc(STRATEGY_META[state.strategy].label)}</div><div class="hint">活跃槽位：${esc(state.accounts.find(a => a.active)?.id || 'u0')}</div></div>
+          <div class="card"><div class="label">就绪 / 总账号</div><div class="val">${ready} / ${state.accounts.length}</div><div class="hint">冷却或受限 ${state.accounts.length - ready} 个</div></div>
+          <div class="card"><div class="label">主动限额巡检</div><div class="val">${state.patrol.enabled ? `每 ${state.patrol.intervalSecs / 60} 分钟` : '已关闭'}</div><div class="hint">${state.patrol.onlyWhenIdle ? '仅空闲复用热标签页' : '允许定时后台探测'}</div></div>
+          <div class="card"><div class="label">未读配额告警</div><div class="val">${unackCount()}</div><div class="hint">记录耗尽、受限与恢复事件</div></div>
+        </div>
+        ${renderAlertBar()}
+        <div class="control-grid">
+          <div class="panel">${renderStrategyControls()}</div>
+          <div class="panel">${renderPatrolControls()}</div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">账号状态与受限模型明细</h2>
+            <button class="btn" onclick="resetAllSim()">重置全部冷却</button>
+          </div>
+          <table>
+            <thead>
+              <tr><th>账号 / 槽位</th><th>邮箱与订阅</th><th>状态与冷却</th><th>请求 / 并发</th><th>受限模型明细</th><th>操作</th></tr>
+            </thead>
+            <tbody>
+              ${state.accounts.map(a => `
+                <tr>
+                  <td><strong>${esc(a.label)}</strong> ${a.active ? '<span class="badge ok">当前</span>' : ''}<div class="mono muted">${esc(a.id)} · u/${a.authuser} · P${a.priority}</div></td>
+                  <td><div class="mono">${esc(a.email)}</div><div class="muted">${esc(a.plan)}</div></td>
+                  <td>${statusBadge(a.status)}${a.cooldownSecs > 0 ? `<div class="muted">账号冷却剩余 ${Math.ceil(a.cooldownSecs / 60)}m</div>` : ''}</td>
+                  <td>${a.requests} 次 / ${a.errors} 错<div class="muted">当前并发 ${a.inFlight}</div></td>
+                  <td>${a.exhausted.length ? a.exhausted.map(x => `<span class="badge err">${esc(x.model)} · 剩 ${esc(x.rem)}</span> <span class="muted">${esc(x.hint)}</span>`).join('<br>') : '<span class="muted">全部模型可用</span>'}</td>
+                  <td><button class="btn" onclick="resetOneSim('${esc(a.id)}')">重置冷却</button></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderVariantB() {
+      const drawerContent = state.drawerTab === 'strategy'
+        ? renderStrategyControls()
+        : state.drawerTab === 'patrol'
+          ? renderPatrolControls()
+          : renderAlertBar();
+      document.getElementById('viewB').innerHTML = `
+        <div class="layout-b">
+          <div class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">账号状态卡片矩阵</h2>
+              <span class="badge info">当前策略：${esc(STRATEGY_META[state.strategy].label)}</span>
+            </div>
+            <div class="acc-cards">
+              ${state.accounts.map(a => `
+                <div class="card">
+                  <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+                    <strong>${esc(a.label)}</strong>
+                    ${statusBadge(a.status)}
+                  </div>
+                  <div class="mono muted">${esc(a.email)} · ${esc(a.plan)}</div>
+                  <div class="muted" style="margin:8px 0;">请求 ${a.requests} 次 · 并发 ${a.inFlight}${a.cooldownSecs > 0 ? ` · 账号冷却 ${Math.ceil(a.cooldownSecs / 60)}m` : ''}</div>
+                  <div>${a.exhausted.length ? a.exhausted.map(x => `<span class="badge err">${esc(x.model)} (${esc(x.rem)})</span>`).join(' ') : '<span class="badge ok">全模型就绪</span>'}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div class="panel">
+            <div class="drawer-tabs">
+              <button class="seg-btn ${state.drawerTab === 'strategy' ? 'active' : ''}" onclick="setDrawerTab('strategy')">调度策略</button>
+              <button class="seg-btn ${state.drawerTab === 'patrol' ? 'active' : ''}" onclick="setDrawerTab('patrol')">主动巡检</button>
+              <button class="seg-btn ${state.drawerTab === 'alerts' ? 'active' : ''}" onclick="setDrawerTab('alerts')">告警 (${unackCount()})</button>
+            </div>
+            ${drawerContent}
+          </div>
+        </div>
+      `;
+    }
+
+    function render() {
+      document.getElementById('btnModeA').classList.toggle('active', state.variant === 'A');
+      document.getElementById('btnModeB').classList.toggle('active', state.variant === 'B');
+      document.getElementById('viewA').classList.toggle('hidden', state.variant !== 'A');
+      document.getElementById('viewB').classList.toggle('hidden', state.variant !== 'B');
+      document.getElementById('compareNote').innerHTML = state.variant === 'A'
+        ? '<strong>方案 A（已采用 · 推荐）</strong>：与现有桌面控制台多账号表格完全衔接，告警摘要置顶可见，调度策略与主动巡检并列直达，多账号横向比对冷却与受限模型更高效。'
+        : '<strong>方案 B（备选对照）</strong>：左卡右抽屉分栏，适合 2~3 个账号时聚焦单卡状态，但策略、巡检与告警需要切页签查看且多账号横向对比效率低于方案 A。';
+      renderVariantA();
+      renderVariantB();
+    }
+
+    function switchVariant(v) { state.variant = v; render(); }
+    function setDrawerTab(t) { state.drawerTab = t; render(); }
+    function setStrategy(s) { state.strategy = s; render(); }
+    function setRoute(m, acc) { state.modelRoutes[m] = acc; render(); }
+    function toggleRelay() { state.autoRelay = !state.autoRelay; render(); }
+    function togglePatrol() { state.patrol.enabled = !state.patrol.enabled; render(); }
+    function setPatrolInterval(sec) { state.patrol.intervalSecs = sec; render(); }
+    function toggleIdleOnly(v) { state.patrol.onlyWhenIdle = v; render(); }
+    function toggleAlertsExpand() { state.alertsExpanded = !state.alertsExpanded; render(); }
+    function ackAllAlerts() { state.alerts.forEach(a => { a.ack = true; }); render(); }
+    function runPatrolSim() {
+      state.patrol.lastRun = new Date().toLocaleTimeString();
+      state.patrol.lastOutcome = '模拟巡检完成（复用 2 个空闲热标签页，检测 u2 恢复就绪）';
+      const u2 = state.accounts.find(a => a.id === 'u2');
+      if (u2) { u2.status = 'ready'; u2.cooldownSecs = 0; u2.exhausted = []; }
+      state.alerts.unshift({ id: 'sim-' + Date.now(), level: 'ok', kind: '配额恢复', acc: 'u2', msg: '账号 C 经主动巡检确认配额已恢复可用', ts: state.patrol.lastRun, ack: false });
+      render();
+    }
+    function resetOneSim(id) {
+      const a = state.accounts.find(x => x.id === id);
+      if (a) { a.status = 'ready'; a.cooldownSecs = 0; a.exhausted = []; }
+      render();
+    }
+    function resetAllSim() { state.accounts.forEach(a => { a.status = 'ready'; a.cooldownSecs = 0; a.exhausted = []; }); render(); }
+    render();
+  </script>
+</body>
+</html>

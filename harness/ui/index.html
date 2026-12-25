@@ -865,6 +865,102 @@
   tr.row-selected td {
     background: rgba(155, 199, 245, 0.12) !important;
   }
+  .badge.warn {
+    background: rgba(237, 193, 109, 0.14);
+    color: #fde68a;
+    border: 1px solid rgba(237, 193, 109, 0.42);
+  }
+  .acc-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .quota-alert-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 11px 14px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: rgba(237, 193, 109, 0.09);
+    border: 1px solid rgba(237, 193, 109, 0.36);
+  }
+  .quota-alert-bar.all-clear {
+    background: rgba(113, 215, 160, 0.07);
+    border-color: rgba(113, 215, 160, 0.28);
+  }
+  .quota-alert-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .quota-alert-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, 0.24);
+    font-size: 12px;
+  }
+  .acc-control-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  .acc-control-grid > .panel {
+    min-width: 0;
+  }
+  .model-route-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .model-route-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow: hidden;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .model-route-row .mono {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .model-route-row select {
+    flex: 0 1 200px;
+    min-width: 0;
+    width: 185px;
+    max-width: 52%;
+    box-sizing: border-box;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  @media (max-width: 1080px) {
+    .acc-control-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 960px) {
+    .acc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
 
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -1297,23 +1393,105 @@
       </div>
     </section>
 
-    <!-- TAB 4.5: Multi-Account Relay & Quota + Magpie HUD -->
+    <!-- TAB 4.5: Multi-Account Smart Scheduling, Quota Patrol & Magpie HUD -->
     <section id="tab-accounts" class="tab">
-      <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);margin-bottom:14px;">
-        <div class="card"><div class="label">当前活跃账号</div><div class="val" id="accKpiActive" style="font-size:15px;">-</div><div class="hint" id="accKpiActiveSub">等待网关同步</div></div>
-        <div class="card"><div class="label">可用 / 总账号</div><div class="val" id="accKpiCount">-</div><div class="hint">按优先级 A → B → C 排班</div></div>
-        <div class="card"><div class="label">自动接力次数</div><div class="val" id="accKpiRelays">0</div><div class="hint" id="accKpiRelayState">A 用完自动切 B</div></div>
-        <div class="card"><div class="label">Magpie HUD 同步</div><div class="val" id="accKpiMagpie">-</div><div class="hint" id="accKpiMagpieSub">FC 用量账本直写</div></div>
+      <div class="acc-kpi-grid">
+        <div class="card" data-testid="acc-kpi-strategy">
+          <div class="label">调度策略 & 活跃账号</div>
+          <div class="val" id="accKpiStrategy" style="font-size:15px;">顺序接力</div>
+          <div class="hint" id="accKpiActiveSub"><span id="accKpiActive">-</span> · 等待网关同步</div>
+        </div>
+        <div class="card">
+          <div class="label">可用 / 总账号</div>
+          <div class="val" id="accKpiCount">-</div>
+          <div class="hint" id="accKpiCountSub">按优先级 A → B → C 排班</div>
+        </div>
+        <div class="card">
+          <div class="label">自动接力次数</div>
+          <div class="val" id="accKpiRelays">0</div>
+          <div class="hint" id="accKpiRelayState">A 用完自动切 B</div>
+        </div>
+        <div class="card" data-testid="acc-kpi-patrol">
+          <div class="label">主动限额巡检</div>
+          <div class="val" id="accKpiPatrol" style="font-size:15px;">已关闭</div>
+          <div class="hint" id="accKpiPatrolSub">未读告警 0 条</div>
+        </div>
+      </div>
+
+      <div id="quotaAlertBar" data-testid="quota-alert-bar" class="quota-alert-bar all-clear">
+        <div class="row" style="justify-content:space-between;">
+          <div class="row" style="gap:8px;">
+            <span class="badge pass" id="quotaAlertBadge">配额状态正常</span>
+            <span id="quotaAlertHeadline" style="font-size:12.5px;">暂无未读配额耗尽或受限告警</span>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button class="secondary" id="toggleAlertListBtn" type="button" style="padding:4px 9px;font-size:11.5px;display:none;" onclick="toggleQuotaAlertList()">展开明细</button>
+            <button class="ok" id="ackAllAlertsBtn" data-testid="ack-all-alerts-btn" type="button" style="padding:4px 9px;font-size:11.5px;display:none;" onclick="ackQuotaAlerts(null)">全部已读</button>
+          </div>
+        </div>
+        <div id="quotaAlertList" data-testid="quota-alert-list" class="quota-alert-list" style="display:none;"></div>
+      </div>
+
+      <div class="acc-control-grid" id="accControlGrid">
+        <div class="panel" id="schedulingStrategyPanel" style="margin-bottom:0;">
+          <div class="panel-head" style="margin-bottom:8px;">
+            <div>
+              <h2 class="panel-title">多账号智能调度策略</h2>
+              <div class="muted" id="strategyDesc" style="font-size:12px;margin-top:2px;">优先使用当前活跃账号，遇限额时按优先级自动接力切换</div>
+            </div>
+            <button class="secondary" id="relayToggleBtn" onclick="toggleAutoRelay()">自动接力: 开</button>
+          </div>
+          <div class="seg-tabs" id="strategySegmented" data-testid="strategy-segmented" role="tablist" aria-label="多账号调度策略">
+            <button class="seg-btn active" type="button" data-strategy="relay" onclick="setSchedulingStrategy('relay')">顺序接力</button>
+            <button class="seg-btn" type="button" data-strategy="model_routing" onclick="setSchedulingStrategy('model_routing')">按模型分流</button>
+            <button class="seg-btn" type="button" data-strategy="load_balance" onclick="setSchedulingStrategy('load_balance')">负载均衡</button>
+          </div>
+          <div id="modelRoutingBox" data-testid="model-routing-box" style="display:none;">
+            <div class="model-route-grid" id="modelRouteGrid"></div>
+            <div class="row" style="margin-top:9px;justify-content:space-between;">
+              <span class="muted" style="font-size:11.5px;">未指定的模型自动使用当前活跃账号或按优先级回退</span>
+              <button class="ok" id="saveModelRoutesBtn" data-testid="save-model-routes-btn" type="button" style="padding:4px 10px;font-size:12px;" onclick="saveModelRoutes()">保存分流规则</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="quotaPatrolPanel" style="margin-bottom:0;">
+          <div class="panel-head" style="margin-bottom:8px;">
+            <div>
+              <h2 class="panel-title">低频主动限额巡检</h2>
+              <div class="muted" style="font-size:12px;margin-top:2px;">复用空闲热标签页静默探测，避免闪烁并自动发现耗尽与恢复</div>
+            </div>
+            <button class="secondary" id="patrolToggleBtn" data-testid="patrol-toggle-btn" type="button" onclick="toggleQuotaPatrol()">主动巡检: 关</button>
+          </div>
+          <div class="row" style="margin-bottom:8px;gap:8px;">
+            <label class="muted" style="font-size:12px;" for="patrolIntervalSelect">巡检间隔</label>
+            <select id="patrolIntervalSelect" data-testid="patrol-interval-select" style="font-size:12px;" onchange="markPatrolConfigDirty()">
+              <option value="300">每 5 分钟</option>
+              <option value="600" selected>每 10 分钟</option>
+              <option value="900">每 15 分钟</option>
+              <option value="1800">每 30 分钟</option>
+              <option value="3600">每 60 分钟</option>
+            </select>
+            <label class="row muted" style="font-size:12px;gap:5px;cursor:pointer;">
+              <input id="patrolIdleOnlyCheck" data-testid="patrol-idle-only-check" type="checkbox" checked onchange="markPatrolConfigDirty()" />
+              仅空闲时执行
+            </label>
+          </div>
+          <div class="row" style="gap:8px;margin-bottom:8px;">
+            <button class="secondary" id="savePatrolBtn" data-testid="save-patrol-btn" type="button" style="padding:4px 10px;font-size:12px;" onclick="saveQuotaPatrolConfig()">保存巡检配置</button>
+            <button class="ok" id="runPatrolNowBtn" data-testid="run-patrol-now-btn" type="button" style="padding:4px 10px;font-size:12px;" onclick="runQuotaPatrolNow()">立即巡检一次</button>
+          </div>
+          <div class="muted" id="patrolStatusMeta" data-testid="patrol-status-meta" style="font-size:11.5px;line-height:1.5;">上次巡检：尚未执行 · 下次预计：已暂停</div>
+        </div>
       </div>
 
       <div class="panel">
         <div class="panel-head">
           <div>
-            <h2 class="panel-title">多账号切换 & 限额探测（A → B 自动接力）</h2>
-            <div class="muted" style="font-size:12px;margin-top:2px;">基于 Chrome 多账号槽位 <code>/u/0/app</code>、<code>/u/1/app</code>… 实时检测限额弹窗并自动切换至下一个可用账号重试</div>
+            <h2 class="panel-title">多账号池与限额状态明细</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">基于同一 Chrome Profile 槽位 <code>/u/0/app</code>、<code>/u/1/app</code>… 原子持久化冷却时间与受限模型，重启自动恢复</div>
           </div>
           <div class="row">
-            <button class="secondary" id="relayToggleBtn" onclick="toggleAutoRelay()">自动接力: 开</button>
             <button class="secondary" id="discoverAccBtn" onclick="discoverAccounts()">扫描已登录账号</button>
             <button class="ok" id="checkAllQuotaBtn" onclick="checkAllQuota()">查全部限额</button>
             <button class="secondary" onclick="openAddAccountLogin()">登录新账号</button>
@@ -2072,7 +2250,14 @@ async function refreshStatus() {
       setBumpText('navAccCount', `${s.ready_accounts ?? s.account_count}/${s.account_count}`);
       const accName = s.active_account_display || s.active_account_id || '-';
       const accPill = document.getElementById('accPill');
-      if (accPill) accPill.textContent = `账号: ${accName.length > 22 ? accName.slice(0, 22) + '…' : accName}`;
+      const alertCnt = Number(s.quota_alert_count || 0);
+      if (accPill) {
+        const shortName = accName.length > 20 ? accName.slice(0, 20) + '…' : accName;
+        accPill.textContent = alertCnt > 0 ? `账号: ${shortName} · ⚠${alertCnt}` : `账号: ${shortName}`;
+        accPill.classList.toggle('state-auth-warn', alertCnt > 0);
+        const stratName = STRATEGY_LABELS[s.scheduling_strategy] || s.scheduling_strategy || '顺序接力';
+        accPill.title = `当前活跃账号: ${accName} | 策略: ${stratName} | 未读配额告警: ${alertCnt} 条（点击管理多账号与限额）`;
+      }
     }
     if (d.magpie_usage) {
       lastMagpieStatus = d.magpie_usage;
@@ -2976,6 +3161,65 @@ async function clearTraces() {
 // ============================================================================
 let lastAutoRelay = true;
 let lastMagpieStatus = null;
+let lastSchedulingStrategy = 'relay';
+let lastModelRoutes = {};
+let lastPatrolStatus = null;
+let lastQuotaAlerts = [];
+let quotaAlertsExpanded = false;
+let modelRoutesDirty = false;
+let patrolConfigDirty = false;
+
+function markModelRoutesDirty() {
+  modelRoutesDirty = true;
+  const btn = document.getElementById('saveModelRoutesBtn');
+  if (btn) btn.textContent = '保存分流规则 *';
+}
+
+function clearModelRoutesDirty() {
+  modelRoutesDirty = false;
+  const btn = document.getElementById('saveModelRoutesBtn');
+  if (btn) btn.textContent = '保存分流规则';
+}
+
+function markPatrolConfigDirty() {
+  patrolConfigDirty = true;
+  const btn = document.getElementById('savePatrolBtn');
+  if (btn) btn.textContent = '保存巡检配置 *';
+}
+
+function clearPatrolConfigDirty() {
+  patrolConfigDirty = false;
+  const btn = document.getElementById('savePatrolBtn');
+  if (btn) btn.textContent = '保存巡检配置';
+}
+let lastSupportedModels = [
+  { id: 'gemini-4-carbon', description: 'Gemini 4 Carbon / Ultra / Coding' },
+  { id: 'gemini-4-neon', description: 'Gemini 4 Neon / Thinking / Pro' },
+  { id: 'gemini-4-helium', description: 'Gemini 4 Helium / Fast' },
+  { id: 'gemini-4-hydrogen', description: 'Gemini 4 Hydrogen' },
+  { id: 'gemini-web-auto', description: 'Keep current Gemini Web model selection' },
+];
+
+const STRATEGY_LABELS = {
+  relay: '顺序接力',
+  model_routing: '按模型分流',
+  load_balance: '负载均衡',
+};
+
+const STRATEGY_DESCS = {
+  relay: '优先使用当前活跃账号，遇限额或登录失效时按优先级顺序 A → B → C 自动接力切换。',
+  model_routing: '按下方模型路由表将不同模型定向分发至指定账号，目标账号受限时可按自动接力回退。',
+  load_balance: '在对该模型可用的健康账号中，按当前并发最少与近期调度最轻原则自动分摊流量。',
+};
+
+const PATROL_OUTCOME_LABELS = {
+  ok: '正常完成',
+  skipped_busy: '检测到活跃请求已礼让跳过',
+  skipped_no_idle_tab: '无空闲热标签页（防闪烁已跳过）',
+  partial_error: '部分账号探测失败',
+  error: '巡检探测异常',
+  already_running: '已有巡检任务执行中',
+};
 
 function renderMagpieInfo(m) {
   const box = document.getElementById('magpieInfoBox');
@@ -2997,7 +3241,7 @@ function renderMagpieInfo(m) {
 function formatAccountStatusBadge(st) {
   if (st === 'ready') return '<span class="badge pass">可用</span>';
   if (st === 'exhausted') return '<span class="badge fail">限额用尽</span>';
-  if (st === 'cooldown') return '<span class="badge running">冷却中</span>';
+  if (st === 'cooldown') return '<span class="badge warn">部分受限</span>';
   if (st === 'login_required') return '<span class="badge fail">需登录</span>';
   if (st === 'disabled') return '<span class="badge idle">已禁用</span>';
   return `<span class="badge idle">${esc(st || '-')}</span>`;
@@ -3025,6 +3269,9 @@ function formatModelQuotaBadge(m) {
   if (st === 'upgrade_required') {
     return `<span class="badge idle" style="margin:2px 4px 2px 0;" title="${esc(tip)}">${esc(name)} · 需升级</span>`;
   }
+  if (st === 'unknown') {
+    return `<span class="badge idle" style="margin:2px 4px 2px 0;" title="${esc(tip)}">${esc(name)} · 待确认</span>`;
+  }
   return `<span class="badge fail" style="margin:2px 4px 2px 0;" title="${esc(tip)}">✗ ${esc(name)} · 限额</span>`;
 }
 
@@ -3051,7 +3298,9 @@ function renderQuotaDetailPanel(accounts, focusId = null) {
           const st = m.status || 'available';
           const badge = st === 'available'
             ? '<span class="badge pass">可用</span>'
-            : (st === 'upgrade_required' ? '<span class="badge idle">需升级</span>' : '<span class="badge fail">已达限额</span>');
+            : (st === 'upgrade_required'
+              ? '<span class="badge idle">需升级</span>'
+              : (st === 'unknown' ? '<span class="badge idle">待确认</span>' : '<span class="badge fail">已达限额</span>'));
           return `<div style="padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);">` +
             `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong>${esc(name)}</strong>${badge}</div>` +
             `<div class="mono muted" style="font-size:11px;margin-top:2px;">${esc(m.model_id || '')}</div>` +
@@ -3082,27 +3331,391 @@ function renderQuotaDetailPanel(accounts, focusId = null) {
   `<div class="muted" style="font-size:11.5px;">注：Google Gemini 网页端不公开精确剩余次数百分比，仅在某模型接近/达到上限时在模型菜单与页面横幅下发限制提示；触发限额后网关将自动按优先级接力切换至下一可用账号。</div>`;
 }
 
+function formatAlertKindBadge(alert) {
+  const kind = alert.kind || '';
+  if (kind === 'exhausted') return '<span class="badge fail">配额耗尽</span>';
+  if (kind === 'model_limited') return '<span class="badge warn">模型受限</span>';
+  if (kind === 'recovered') return '<span class="badge pass">配额恢复</span>';
+  if (kind === 'login_required') return '<span class="badge fail">需重新登录</span>';
+  return '<span class="badge idle">巡检提示</span>';
+}
+
+function buildModelRouteOptionsSig() {
+  return (lastAccountsSnapshot || [])
+    .map(a => `${a.id}\u0000${a.label || a.email || a.id}`)
+    .join('\n');
+}
+
+function buildModelRouteOptionsHtml(selectedAccId) {
+  return [
+    `<option value="">默认 / 按优先级</option>`,
+    ...(lastAccountsSnapshot || []).map(a =>
+      `<option value="${esc(a.id)}" ${selectedAccId === a.id ? 'selected' : ''}>${esc(a.id)} · ${esc(a.label || a.email || a.id)}</option>`
+    ),
+  ].join('');
+}
+
+function reconcileModelRouteSelectOptions(grid) {
+  const sig = buildModelRouteOptionsSig();
+  const validIds = new Set((lastAccountsSnapshot || []).map(a => a.id));
+  grid.querySelectorAll('select[data-route-model]').forEach(sel => {
+    if (sel.dataset.optionsSig === sig) return;
+    const prevVal = (sel.value || '').trim();
+    const nextVal = (prevVal && validIds.has(prevVal)) ? prevVal : '';
+    sel.innerHTML = buildModelRouteOptionsHtml(nextVal);
+    sel.value = nextVal;
+    sel.dataset.optionsSig = sig;
+  });
+}
+
+function renderStrategyPanel() {
+  const strat = lastSchedulingStrategy || 'relay';
+  const seg = document.getElementById('strategySegmented');
+  if (seg) {
+    seg.querySelectorAll('.seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.strategy === strat);
+    });
+  }
+  const desc = document.getElementById('strategyDesc');
+  if (desc) desc.textContent = STRATEGY_DESCS[strat] || STRATEGY_DESCS.relay;
+  const kpiStrat = document.getElementById('accKpiStrategy');
+  if (kpiStrat) kpiStrat.textContent = STRATEGY_LABELS[strat] || strat;
+
+  const box = document.getElementById('modelRoutingBox');
+  const grid = document.getElementById('modelRouteGrid');
+  if (!box || !grid) return;
+  if (strat !== 'model_routing') {
+    box.style.display = 'none';
+    return;
+  }
+  box.style.display = 'block';
+  const baseModels = (lastSupportedModels || []).slice();
+  const seenIds = new Set(baseModels.map(m => m.id));
+  if (!seenIds.has('gemini-web-auto')) {
+    baseModels.push({ id: 'gemini-web-auto', description: '默认模型 (gemini-web-auto)' });
+    seenIds.add('gemini-web-auto');
+  }
+  if (lastModelRoutes && typeof lastModelRoutes === 'object') {
+    for (const k of Object.keys(lastModelRoutes)) {
+      if (!seenIds.has(k)) {
+        baseModels.push({ id: k, description: k === '*' ? '全局默认通配 (*)' : k });
+        seenIds.add(k);
+      }
+    }
+  }
+  const activeEl = document.activeElement;
+  const hasRenderedSelects = Boolean(grid.querySelector('select[data-route-model]'));
+  if (hasRenderedSelects && (modelRoutesDirty || (activeEl && grid.contains(activeEl)))) {
+    // Preserve unsaved route edits while keeping dropdown options synchronized with live accounts
+    // (e.g. removing deleted accounts so Save never submits stale account IDs).
+    reconcileModelRouteSelectOptions(grid);
+    return;
+  }
+  const optionsSig = buildModelRouteOptionsSig();
+  const validIds = new Set((lastAccountsSnapshot || []).map(a => a.id));
+  grid.innerHTML = baseModels.map(m => {
+    const rawBound = (lastModelRoutes && lastModelRoutes[m.id]) || '';
+    const bound = (rawBound && (!validIds.size || validIds.has(rawBound))) ? rawBound : '';
+    const displayLabel = m.id === 'gemini-web-auto'
+      ? 'gemini-web-auto (默认)'
+      : (m.id === '*' ? '* (全局通配)' : m.id);
+    const opts = buildModelRouteOptionsHtml(bound);
+    return `
+      <div class="model-route-row">
+        <span class="mono" title="${esc(displayLabel)}">${esc(displayLabel)}</span>
+        <select data-route-model="${esc(m.id)}" style="font-size:12px;" onchange="markModelRoutesDirty()">${opts}</select>
+      </div>
+    `;
+  }).join('');
+  grid.querySelectorAll('select[data-route-model]').forEach(sel => {
+    sel.dataset.optionsSig = optionsSig;
+  });
+}
+
+function renderQuotaPatrolPanel(patrol) {
+  if (!patrol) return;
+  lastPatrolStatus = patrol;
+  const enabled = Boolean(patrol.enabled);
+  const intervalSecs = Number(patrol.interval_secs || 600);
+  const unread = Number(patrol.unacknowledged_alert_count || 0);
+
+  const kpi = document.getElementById('accKpiPatrol');
+  const kpiSub = document.getElementById('accKpiPatrolSub');
+  if (kpi) {
+    kpi.textContent = enabled
+      ? (intervalSecs >= 60 ? `每 ${Math.round(intervalSecs / 60)} 分钟` : `每 ${intervalSecs} 秒`)
+      : '已关闭';
+  }
+  if (kpiSub) {
+    kpiSub.textContent = `未读告警 ${unread} 条${patrol.running ? ' · 巡检中…' : ''}`;
+  }
+
+  const toggleBtn = document.getElementById('patrolToggleBtn');
+  if (toggleBtn) {
+    toggleBtn.textContent = `主动巡检: ${enabled ? '开' : '关'}`;
+    toggleBtn.className = enabled ? 'ok' : 'secondary';
+  }
+  const sel = document.getElementById('patrolIntervalSelect');
+  if (sel && !patrolConfigDirty && document.activeElement !== sel) {
+    const match = Array.from(sel.options).some(o => Number(o.value) === intervalSecs);
+    if (!match) {
+      const opt = document.createElement('option');
+      opt.value = String(intervalSecs);
+      opt.textContent = `自定义 (${intervalSecs} 秒)`;
+      sel.appendChild(opt);
+    }
+    sel.value = String(intervalSecs);
+  }
+  const chk = document.getElementById('patrolIdleOnlyCheck');
+  if (chk && !patrolConfigDirty && document.activeElement !== chk) {
+    chk.checked = Boolean(patrol.only_when_idle);
+  }
+  const meta = document.getElementById('patrolStatusMeta');
+  if (meta) {
+    const lastTime = patrol.last_run_ts ? new Date(patrol.last_run_ts * 1000).toLocaleTimeString() : '尚未执行';
+    const nextTime = enabled && patrol.next_run_ts ? new Date(patrol.next_run_ts * 1000).toLocaleTimeString() : '已暂停';
+    const outcome = patrol.last_outcome ? (PATROL_OUTCOME_LABELS[patrol.last_outcome] || patrol.last_outcome) : '待运行';
+    const reuseNote = patrol.last_run_ts
+      ? `（${outcome} · 检查 ${patrol.last_checked_accounts ?? 0} 账号 / 复用 ${patrol.last_reused_tabs ?? 0} 热页）`
+      : '';
+    meta.textContent = `上次巡检：${lastTime}${reuseNote} · 累计 ${patrol.runs_total ?? 0} 次 · 下次预计：${nextTime}`;
+  }
+}
+
+function renderQuotaAlerts(alerts) {
+  lastQuotaAlerts = Array.isArray(alerts) ? alerts : [];
+  const unreadList = lastQuotaAlerts.filter(a => !a.acknowledged);
+  const unread = unreadList.length;
+
+  const bar = document.getElementById('quotaAlertBar');
+  const badge = document.getElementById('quotaAlertBadge');
+  const headline = document.getElementById('quotaAlertHeadline');
+  const toggleBtn = document.getElementById('toggleAlertListBtn');
+  const ackBtn = document.getElementById('ackAllAlertsBtn');
+  const listEl = document.getElementById('quotaAlertList');
+  if (!bar || !badge || !headline || !listEl) return;
+
+  bar.classList.toggle('all-clear', unread === 0);
+  if (unread > 0) {
+    badge.className = 'badge warn';
+    badge.textContent = `${unread} 条未读告警`;
+    headline.textContent = unreadList[0].message || '检测到账号配额状态变化';
+  } else if (lastQuotaAlerts.length > 0) {
+    badge.className = 'badge pass';
+    badge.textContent = '告警已全部处理';
+    headline.textContent = `最近记录：${lastQuotaAlerts[0].message}`;
+  } else {
+    badge.className = 'badge pass';
+    badge.textContent = '配额状态正常';
+    headline.textContent = '暂无未读配额耗尽或受限告警';
+  }
+
+  if (toggleBtn) {
+    toggleBtn.style.display = lastQuotaAlerts.length > 0 ? '' : 'none';
+    toggleBtn.textContent = quotaAlertsExpanded ? '收起明细' : `展开明细 (${lastQuotaAlerts.length})`;
+  }
+  if (ackBtn) {
+    ackBtn.style.display = unread > 0 ? '' : 'none';
+  }
+
+  if (!quotaAlertsExpanded || !lastQuotaAlerts.length) {
+    listEl.style.display = 'none';
+    listEl.innerHTML = '';
+    return;
+  }
+  listEl.style.display = 'flex';
+  listEl.innerHTML = lastQuotaAlerts.slice(0, 12).map(a => {
+    const tsStr = a.ts ? new Date(a.ts * 1000).toLocaleTimeString() : '-';
+    return `
+      <div class="quota-alert-item">
+        <div class="row" style="gap:6px;">
+          ${formatAlertKindBadge(a)}
+          <span class="mono muted">${esc(a.account_id)}</span>
+          ${a.model ? `<span class="badge idle mono">${esc(a.model)}</span>` : ''}
+          <span>${esc(a.message)}</span>
+        </div>
+        <span class="mono muted" style="font-size:11px;white-space:nowrap;">${esc(tsStr)}${a.acknowledged ? ' · 已读' : ''}</span>
+      </div>
+    `;
+  }).join('');
+}
+
+function toggleQuotaAlertList() {
+  quotaAlertsExpanded = !quotaAlertsExpanded;
+  renderQuotaAlerts(lastQuotaAlerts);
+}
+
+async function setSchedulingStrategy(strategy) {
+  try {
+    const r = await gwFetch('POST', '/api/accounts/strategy', { strategy });
+    if (r.ok) {
+      lastSchedulingStrategy = strategy;
+      renderStrategyPanel();
+      showToast(`已切换调度策略为「${STRATEGY_LABELS[strategy] || strategy}」并持久化`, 'ok');
+      refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('切换调度策略失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('切换调度策略失败: ' + e, 'err'); }
+}
+
+async function saveModelRoutes() {
+  const grid = document.getElementById('modelRouteGrid');
+  const validAccountIds = new Set((lastAccountsSnapshot || []).map(a => a.id));
+  // Preserve any existing valid routes (e.g. default `gemini-web-auto`, wildcard `*`, or API-configured keys)
+  // that may not be currently rendered, only updating or clearing visible route controls and filtering deleted accounts.
+  const routes = {};
+  for (const [k, v] of Object.entries(lastModelRoutes || {})) {
+    if (v && (!validAccountIds.size || validAccountIds.has(v))) {
+      routes[k] = v;
+    }
+  }
+  if (grid) {
+    grid.querySelectorAll('select[data-route-model]').forEach(sel => {
+      const modelId = sel.dataset.routeModel;
+      const accId = (sel.value || '').trim();
+      if (!modelId) return;
+      if (accId && (!validAccountIds.size || validAccountIds.has(accId))) routes[modelId] = accId;
+      else delete routes[modelId];
+    });
+  }
+  try {
+    const r = await gwFetch('POST', '/api/accounts/strategy', {
+      strategy: 'model_routing',
+      model_routes: routes,
+    });
+    if (r.ok) {
+      const d = JSON.parse(r.body || '{}');
+      lastModelRoutes = (d.model_routes && typeof d.model_routes === 'object') ? d.model_routes : routes;
+      clearModelRoutesDirty();
+      showToast('已保存按模型分流映射规则并持久化', 'ok');
+      refreshAccounts();
+    } else {
+      showToast('保存分流规则失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('保存分流规则失败: ' + e, 'err'); }
+}
+
+async function toggleQuotaPatrol() {
+  const next = !(lastPatrolStatus && lastPatrolStatus.enabled);
+  const intervalSecs = Number(document.getElementById('patrolIntervalSelect')?.value || 600);
+  const onlyWhenIdle = Boolean(document.getElementById('patrolIdleOnlyCheck')?.checked ?? true);
+  try {
+    const r = await gwFetch('POST', '/api/quota/patrol', {
+      enabled: next,
+      interval_secs: intervalSecs,
+      only_when_idle: onlyWhenIdle,
+    });
+    if (r.ok) {
+      const d = JSON.parse(r.body || '{}');
+      clearPatrolConfigDirty();
+      if (d.patrol) renderQuotaPatrolPanel(d.patrol);
+      showToast(next ? `已开启低频主动限额巡检（每 ${Math.round(intervalSecs / 60)} 分钟）` : '已关闭主动限额巡检', 'ok');
+      refreshStatus();
+    } else {
+      showToast('更新巡检开关失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('更新巡检开关失败: ' + e, 'err'); }
+}
+
+async function saveQuotaPatrolConfig() {
+  const enabled = Boolean(lastPatrolStatus && lastPatrolStatus.enabled);
+  const intervalSecs = Number(document.getElementById('patrolIntervalSelect')?.value || 600);
+  const onlyWhenIdle = Boolean(document.getElementById('patrolIdleOnlyCheck')?.checked ?? true);
+  try {
+    const r = await gwFetch('POST', '/api/quota/patrol', {
+      enabled,
+      interval_secs: intervalSecs,
+      only_when_idle: onlyWhenIdle,
+    });
+    if (r.ok) {
+      const d = JSON.parse(r.body || '{}');
+      clearPatrolConfigDirty();
+      if (d.patrol) renderQuotaPatrolPanel(d.patrol);
+      showToast('已保存主动限额巡检配置并持久化', 'ok');
+      refreshStatus();
+    } else {
+      showToast('保存巡检配置失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('保存巡检配置失败: ' + e, 'err'); }
+}
+
+async function runQuotaPatrolNow() {
+  const btn = document.getElementById('runPatrolNowBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '巡检中...'; }
+  try {
+    const r = await gwFetch('POST', '/api/quota/patrol/run', { force: false });
+    if (r.ok) {
+      const d = JSON.parse(r.body || '{}');
+      const label = PATROL_OUTCOME_LABELS[d.outcome] || d.outcome || '完成';
+      showToast(`主动巡检结果：${label}（检查 ${d.checked_accounts ?? 0} 个账号，复用 ${d.reused_tabs ?? 0} 个热页）`, d.outcome === 'ok' ? 'ok' : 'warn');
+      await refreshAccounts();
+      refreshStatus();
+    } else {
+      showToast('触发巡检失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('触发巡检失败: ' + e, 'err'); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '立即巡检一次'; } }
+}
+
+async function ackQuotaAlerts(alertId) {
+  try {
+    const r = await gwFetch('POST', '/api/quota/alerts/ack', alertId ? { alert_id: alertId } : {});
+    if (r.ok) {
+      const d = JSON.parse(r.body || '{}');
+      if (d.patrol) renderQuotaPatrolPanel(d.patrol);
+      if (d.alerts) renderQuotaAlerts(d.alerts);
+      showToast('已确认配额告警', 'ok');
+      refreshStatus();
+    } else {
+      showToast('确认告警失败: ' + r.body, 'err');
+    }
+  } catch (e) { showToast('确认告警失败: ' + e, 'err'); }
+}
+
+let refreshingAccountsInFlight = false;
+
 async function refreshAccounts() {
+  if (refreshingAccountsInFlight) return;
+  refreshingAccountsInFlight = true;
   try {
     const r = await gwFetch('GET', '/api/accounts');
     const d = JSON.parse(r.body);
     const list = d.accounts || [];
     lastAccountsSnapshot = list;
     lastAutoRelay = Boolean(d.auto_relay);
+    if (d.strategy) lastSchedulingStrategy = d.strategy;
+    if (d.model_routes && typeof d.model_routes === 'object') lastModelRoutes = d.model_routes;
+    if (Array.isArray(d.supported_models) && d.supported_models.length) lastSupportedModels = d.supported_models;
+
     const readyCount = list.filter(a => a.enabled && a.status === 'ready').length;
+    const limitedCount = list.filter(a => a.enabled && (a.status === 'cooldown' || a.status === 'exhausted')).length;
     const activeAcc = list.find(a => a.active) || list[0];
 
     setBumpText('navAccCount', `${readyCount}/${list.length}`);
     const kpiActive = document.getElementById('accKpiActive');
     const kpiActiveSub = document.getElementById('accKpiActiveSub');
     if (kpiActive) kpiActive.textContent = activeAcc ? (activeAcc.email || activeAcc.label) : '-';
-    if (kpiActiveSub) kpiActiveSub.textContent = activeAcc ? `${activeAcc.id} · u/${activeAcc.authuser}${activeAcc.plan_tier ? ' · ' + activeAcc.plan_tier : ''}` : '无账号';
+    if (kpiActiveSub) {
+      kpiActiveSub.innerHTML = activeAcc
+        ? `<span id="accKpiActive">${esc(activeAcc.email || activeAcc.label)}</span> · ${esc(activeAcc.id)} · u/${activeAcc.authuser}${activeAcc.plan_tier ? ' · ' + esc(activeAcc.plan_tier) : ''}`
+        : '<span id="accKpiActive">-</span> · 无账号';
+    }
     setBumpText('accKpiCount', `${readyCount} / ${list.length}`);
+    const kpiCountSub = document.getElementById('accKpiCountSub');
+    if (kpiCountSub) {
+      kpiCountSub.textContent = limitedCount > 0 ? `当前 ${limitedCount} 个账号处于冷却或部分受限` : '全部已启用账号均处于可用态';
+    }
     setBumpText('accKpiRelays', d.relay_count ?? 0);
     const kpiRelayState = document.getElementById('accKpiRelayState');
-    if (kpiRelayState) kpiRelayState.textContent = lastAutoRelay ? '已开启：A 用完自动切 B' : '已关闭：仅使用当前账号';
+    if (kpiRelayState) kpiRelayState.textContent = lastAutoRelay ? '已开启：受限时自动切至可用账号' : '已关闭：受限时直接返回错误';
     const relayBtn = document.getElementById('relayToggleBtn');
     if (relayBtn) relayBtn.textContent = `自动接力: ${lastAutoRelay ? '开' : '关'}`;
+
+    renderStrategyPanel();
+    if (d.patrol) renderQuotaPatrolPanel(d.patrol);
+    renderQuotaAlerts(d.alerts || []);
     if (lastMagpieStatus) renderMagpieInfo(lastMagpieStatus);
 
     const body = document.getElementById('accountsBody');
@@ -3123,8 +3736,15 @@ async function refreshAccounts() {
       const bannersHtml = (report && report.banners && report.banners.length)
         ? `<div class="muted" style="font-size:11.5px;margin-top:3px;color:#fcd34d;">${esc(report.banners[0].slice(0, 110))}</div>`
         : '';
-      const exhaustedHtml = (a.exhausted_models && a.exhausted_models.length)
-        ? `<div style="font-size:11.5px;color:#fca5a5;margin-top:2px;">受限模型: ${esc(a.exhausted_models.join(', '))}</div>`
+      const exhaustedDetails = Array.isArray(a.exhausted_model_details) && a.exhausted_model_details.length
+        ? a.exhausted_model_details
+        : (Array.isArray(a.exhausted_models) ? a.exhausted_models.map(m => ({ model_id: m, remaining_secs: 0, reset_hint: null })) : []);
+      const exhaustedHtml = exhaustedDetails.length
+        ? `<div style="margin-top:3px;display:flex;flex-wrap:wrap;gap:4px;">${exhaustedDetails.map(d => {
+            const rem = d.remaining_secs > 0 ? ` · 剩 ${formatDurationShort(d.remaining_secs)}` : '';
+            const tip = d.reset_hint ? ` title="${esc(d.reset_hint)}"` : '';
+            return `<span class="badge fail"${tip}>受限: ${esc(d.model_id)}${esc(rem)}</span>`;
+          }).join('')}</div>`
         : '';
       const hintHtml = a.reset_hint
         ? `<div class="muted" style="font-size:11.5px;margin-top:2px;">恢复提示: ${esc(a.reset_hint)}</div>`
@@ -3135,12 +3755,23 @@ async function refreshAccounts() {
       const quotaCell = (modelsHtml || probedMetaHtml || bannersHtml || exhaustedHtml || hintHtml || errHtml)
         ? `${modelsHtml}${exhaustedHtml}${bannersHtml}${hintHtml}${errHtml}${probedMetaHtml}`
         : '<span class="muted">尚未探测（点击「查限额」）</span>';
-      const cdStr = a.cooldown_remaining_secs > 0 ? `<div class="mono muted" style="font-size:11.5px;margin-top:3px;">剩余 ${formatDurationShort(a.cooldown_remaining_secs)}</div>` : '';
+      const untilTime = a.cooldown_until_ts ? ` (${new Date(a.cooldown_until_ts * 1000).toLocaleTimeString()})` : '';
+      const cdStr = a.cooldown_remaining_secs > 0
+        ? `<div class="mono muted" style="font-size:11.5px;margin-top:3px;">剩余 ${formatDurationShort(a.cooldown_remaining_secs)}${esc(untilTime)}</div>`
+        : '';
+      const routedModels = Object.entries(lastModelRoutes || {})
+        .filter(([, accId]) => accId === a.id)
+        .map(([m]) => m);
+      const routeTag = (lastSchedulingStrategy === 'model_routing' && routedModels.length)
+        ? `<div style="margin-top:3px;">${routedModels.map(m => `<span class="badge idle mono" style="font-size:10.5px;margin-right:3px;">路由: ${esc(m)}</span>`).join('')}</div>`
+        : '';
+      const inFlightTag = a.in_flight > 0 ? ` <span class="badge running">并发 ${a.in_flight}</span>` : '';
       return `
         <tr style="${a.active ? 'background:rgba(59,130,246,0.08);' : ''}">
           <td>
-            <div><strong>${esc(a.label)}</strong> ${a.active ? '<span class="badge pass">当前</span>' : ''}</div>
+            <div><strong>${esc(a.label)}</strong> ${a.active ? '<span class="badge pass">当前</span>' : ''}${inFlightTag}</div>
             <div class="mono muted" style="font-size:11.5px;">${esc(a.id)} · u/${a.authuser} · P${a.priority}</div>
+            ${routeTag}
           </td>
           <td>
             <div class="mono" style="font-size:12px;">${esc(a.email || '未探测')}</div>
@@ -3165,6 +3796,9 @@ async function refreshAccounts() {
     }).join('');
     renderQuotaDetailPanel(list, focusedQuotaAccountId);
   } catch (_) {}
+  finally {
+    refreshingAccountsInFlight = false;
+  }
 }
 
 async function toggleAutoRelay() {
@@ -3223,7 +3857,7 @@ async function deleteAccount(id) {
     const r = await gwFetch('DELETE', '/api/accounts/' + encodeURIComponent(id));
     if (r.ok) {
       showToast(`已移除账号 ${id}`, 'ok');
-      refreshAccounts();
+      await refreshAccounts();
       refreshStatus();
     } else {
       showToast('删除失败: ' + r.body, 'err');
@@ -4279,10 +4913,18 @@ async function toggleMinimizeToTray() {
   );
 }
 
+function isAccountsTabActive() {
+  const el = document.getElementById('tab-accounts');
+  return Boolean(el && el.classList.contains('active'));
+}
+
 function startStatusPolling() {
   if (statusPollTimer) return;
   statusPollTimer = setInterval(() => {
-    if (!document.hidden) refreshStatus();
+    if (!document.hidden) {
+      refreshStatus();
+      if (isAccountsTabActive()) refreshAccounts();
+    }
   }, 2500);
 }
 
@@ -4355,6 +4997,7 @@ async function init() {
   await listen('window-restored-from-tray', () => {
     startStatusPolling();
     refreshStatus();
+    if (isAccountsTabActive()) refreshAccounts();
   });
   await listen('window-hidden-to-tray', () => {
     stopStatusPolling();
@@ -4365,6 +5008,7 @@ async function init() {
     } else {
       startStatusPolling();
       refreshStatus();
+      if (isAccountsTabActive()) refreshAccounts();
     }
   });
   await listen('cli-event', (ev) => {
