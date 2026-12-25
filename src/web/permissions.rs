@@ -359,11 +359,37 @@ pub fn default_permission_audit_path() -> PathBuf {
     std::env::temp_dir().join("gemini-bridge-permission-audit.json")
 }
 
+/// Check whether a raw string contains shell command-chaining, redirection, or subshell syntax
+/// that must never appear inside a clean directory path or folder-grant target.
+pub fn contains_shell_injection_syntax(raw: &str) -> bool {
+    raw.contains("&&")
+        || raw.contains("||")
+        || raw.contains('|')
+        || raw.contains(';')
+        || raw.contains('`')
+        || raw.contains("$(")
+        || raw.contains('<')
+        || raw.contains('>')
+}
+
+/// Strip a single matching pair of outer quotes (`"..."` or `'...'`) if present.
+fn strip_matching_outer_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
 /// Validate and normalize an external directory/file prefix for permission rules.
-/// Rejects empty strings, control chars, `..` traversal, UNC/device prefixes (`\\`, `//`, `\\?\`, `\\.\`),
-/// drive-relative paths (`C:foo`), and relative paths.
+/// Rejects empty strings, control chars, Windows illegal path chars (`" < > | * ?`),
+/// shell chaining/subshell syntax (`&&`, `;`, `` ` ``, `$(`), `..` traversal,
+/// UNC/device prefixes (`\\`, `//`, `\\?\`, `\\.\`), drive-relative paths (`C:foo`),
+/// and relative paths.
 pub fn validate_and_normalize_rule_path(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    let trimmed = strip_matching_outer_quotes(raw.trim()).trim();
     if trimmed.is_empty() {
         return Err("目录路径不能为空".to_string());
     }
@@ -372,6 +398,15 @@ pub fn validate_and_normalize_rule_path(raw: &str) -> Result<String, String> {
         .any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{7f}')
     {
         return Err("目录路径包含非法控制字符或空字节".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '"' | '<' | '>' | '|' | '*' | '?'))
+    {
+        return Err("目录路径包含 Windows 非法字符（\" < > | * ?）".to_string());
+    }
+    if contains_shell_injection_syntax(trimmed) {
+        return Err("目录路径包含非法命令连接或子 Shell 语法（&& / ; / ` / $(）".to_string());
     }
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return Err("目录路径禁止使用 UNC 网络路径或 Windows 设备路径（如 \\\\?\\、\\\\.\\）".to_string());
@@ -987,19 +1022,24 @@ pub fn rule_matches_prompt(rule: &PermissionRule, prompt: &PermissionPrompt) -> 
         }
     }
     if let Some(ref prefix) = rule.path_prefix {
-        // Defense-in-depth for unverified real Web DOM cards: a directory-only allow rule
-        // (without command_pattern) must NEVER auto-allow a card that carries command signals
-        // in its operation description or is not an unambiguous ConnectFolders prompt.
-        // Verified bullet-list path items (e.g. `• E:\Project\Network`) are excluded from
-        // keyword scanning so ordinary directory names never disable folder rules.
-        if rule.action == PermissionRuleAction::Allow
-            && rule.command_pattern.is_none()
-            && !prompt.command_context_verified
-            && (prompt.kind != PermissionKind::ConnectFolders
-                || has_title_command_signal(&prompt.title)
-                || has_command_signal(&summary_operation_text(&prompt.summary)))
-        {
-            return false;
+        // Defense-in-depth for directory-only allow rules (without command_pattern):
+        // 1) For any `connect_folders` request (whether real Web DOM or explicit/simulated),
+        //    never auto-allow if title/operation text contains command signals, shell injection
+        //    syntax, or disguised command annotations inside folder items.
+        // 2) For unverified real Web DOM cards, non-ConnectFolders cards must never auto-allow
+        //    via directory-only rules.
+        if rule.action == PermissionRuleAction::Allow && rule.command_pattern.is_none() {
+            if prompt.kind == PermissionKind::ConnectFolders {
+                let op_text = summary_operation_text(&prompt.summary);
+                if has_title_command_signal(&prompt.title)
+                    || has_command_signal(&op_text)
+                    || contains_shell_injection_syntax(&op_text)
+                {
+                    return false;
+                }
+            } else if !prompt.command_context_verified {
+                return false;
+            }
         }
         if prompt_targets.is_empty() {
             return false;
@@ -2103,35 +2143,76 @@ pub fn has_title_command_signal(title: &str) -> bool {
         || low.contains("execute")
 }
 
+/// Check whether a single folder-list item is a clean standalone filesystem path without
+/// trailing parenthetical command annotations (e.g. `E:\Project\Network (并运行 powershell 脚本)`).
+pub fn is_clean_folder_item(item: &str) -> bool {
+    let cleaned = item.trim().trim_matches(['\r', '\n', ' ']);
+    if validate_and_normalize_rule_path(cleaned).is_err() {
+        return false;
+    }
+    let unquoted = strip_matching_outer_quotes(cleaned).trim();
+    // Reject trailing parenthetical notes that carry command/action signals
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some(start) = unquoted.find(open) {
+            if let Some(rel_end) = unquoted[start + open.len_utf8()..].find(close) {
+                let note = &unquoted[start + open.len_utf8()..start + open.len_utf8() + rel_end];
+                if has_title_command_signal(note) || has_command_signal(note) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Extract the non-path operation description portion of a card summary for action-keyword
-/// classification. For bullet-listed folder cards (`"允许访问以下文件夹： • E:\Project\Network"`),
-/// each bullet item that validates as a clean standalone filesystem path is excluded so ordinary
-/// folder names containing words like `Network`, `shell`, `command`, or `脚本` are NEVER mistaken
-/// for command-execution keywords; any non-path bullet item is preserved so disguised commands
-/// remain visible to ambiguity/command checks.
+/// classification.
+/// - For bullet-listed folder cards (`"允许访问以下文件夹： • E:\Project\Network"`), each bullet
+///   item that passes `is_clean_folder_item` is excluded so ordinary directory names containing
+///   words like `Network`, `PowerShell`, `shell`, or `脚本` never trigger command-keyword false
+///   positives; any non-path / injected / annotated bullet item is preserved so disguised commands
+///   stay visible to ambiguity and injection checks.
+/// - For non-bullet standard folder-grant summaries (`"允许访问以下文件夹： E:\Project\Network"` or
+///   `'允许访问以下文件夹： "E:\Project\My Network"'`), if the text before the first `:`/`：` is an
+///   explicit folder-grant prefix and the remainder is a clean standalone path, only the prefix is
+///   returned for operation-keyword inspection.
 pub fn summary_operation_text(summary: &str) -> String {
     let trimmed = summary.trim();
-    if !trimmed.contains('•') {
-        return trimmed.to_string();
+    if trimmed.contains('•') {
+        let mut parts = trimmed.split('•');
+        let mut op_segments: Vec<String> = Vec::new();
+        if let Some(prefix) = parts.next() {
+            let p = prefix.trim();
+            if !p.is_empty() {
+                op_segments.push(p.to_string());
+            }
+        }
+        for item in parts {
+            let cleaned = item.trim().trim_matches(['\r', '\n', ' ']);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if !is_clean_folder_item(cleaned) {
+                op_segments.push(cleaned.to_string());
+            }
+        }
+        return op_segments.join(" ");
     }
-    let mut parts = trimmed.split('•');
-    let mut op_segments: Vec<String> = Vec::new();
-    if let Some(prefix) = parts.next() {
-        let p = prefix.trim();
-        if !p.is_empty() {
-            op_segments.push(p.to_string());
+
+    // Non-bullet standard folder grant: "<explicit folder grant prefix>[:：] <single clean path>"
+    for sep in ['：', ':'] {
+        if let Some((prefix, rest)) = trimmed.split_once(sep) {
+            let prefix_t = prefix.trim();
+            let rest_t = rest.trim();
+            if !rest_t.is_empty()
+                && has_explicit_folder_grant_summary(prefix_t)
+                && is_clean_folder_item(rest_t)
+            {
+                return prefix_t.to_string();
+            }
         }
     }
-    for item in parts {
-        let cleaned = item.trim().trim_matches(['\r', '\n', ' ']);
-        if cleaned.is_empty() {
-            continue;
-        }
-        if validate_and_normalize_rule_path(cleaned).is_err() {
-            op_segments.push(cleaned.to_string());
-        }
-    }
-    op_segments.join(" ")
+    trimmed.to_string()
 }
 
 fn has_explicit_folder_grant_summary(summary: &str) -> bool {
@@ -2149,7 +2230,7 @@ fn has_explicit_folder_grant_summary(summary: &str) -> bool {
 pub fn classify_permission_kind(title: &str, summary: &str) -> PermissionKind {
     let op_summary = summary_operation_text(summary);
     let title_cmd = has_title_command_signal(title);
-    let summary_cmd = has_command_signal(&op_summary);
+    let summary_cmd = has_command_signal(&op_summary) || contains_shell_injection_syntax(&op_summary);
     let title_folder = has_folder_signal(title);
     let summary_folder_grant = has_explicit_folder_grant_summary(&op_summary);
     let title_ws = has_workspace_signal(title);

@@ -10,7 +10,8 @@ use crate::web::multimodal::{
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{
-    build_permission_prompt, has_command_signal, has_title_command_signal, summary_operation_text,
+    build_permission_prompt, contains_shell_injection_syntax, has_command_signal,
+    has_title_command_signal, is_clean_folder_item, summary_operation_text,
     validate_exact_command_text, PermissionAuditEntry, PermissionAuditFilter, PermissionDecision,
     PermissionKind, PermissionMode, PermissionRuleInput, TimeoutAction,
 };
@@ -1497,9 +1498,13 @@ async fn decide_permission_handler(
                     }
                 } else if prompt.kind != PermissionKind::ConnectFolders
                     || has_title_command_signal(&prompt.title)
-                    || has_command_signal(&summary_operation_text(&prompt.summary))
+                    || {
+                        let op_text = summary_operation_text(&prompt.summary);
+                        has_command_signal(&op_text) || contains_shell_injection_syntax(&op_text)
+                    }
+                    || prompt.targets.iter().any(|t| !is_clean_folder_item(t))
                 {
-                    Err("当前审批请求并非明确的纯文件夹授权（或包含命令信号），拒绝沉淀为目录规则，请继续人工审批".to_string())
+                    Err("当前审批请求并非明确的纯文件夹授权（或包含命令信号/非法路径），拒绝沉淀为目录规则，请继续人工审批".to_string())
                 } else if !prompt.command_context_verified && !prompt.summary.contains('•') {
                     Err("当前网页审批卡片缺少结构化文件夹清单，无法可靠沉淀目录规则，请继续人工审批".to_string())
                 } else if let Some(dir) = first_target {
