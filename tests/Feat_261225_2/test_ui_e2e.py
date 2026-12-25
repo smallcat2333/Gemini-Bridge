@@ -19,7 +19,9 @@ WORKTREE_ROOT = REPO_ROOT.parents[1]
 
 
 def find_gateway_bin() -> Path:
+    snapshot = Path(tempfile.gettempdir()) / "gemini-bridge-tt133.exe"
     candidates = [
+        snapshot,
         WORKTREE_ROOT / "target" / "debug" / "gemini-bridge.exe",
         REPO_ROOT / "target" / "debug" / "gemini-bridge.exe",
         REPO_ROOT / "target" / "release" / "gemini-bridge.exe",

@@ -63,3 +63,11 @@ fn ac2_ac4_ac5_ui_required_controls_present() {
         );
     }
 }
+
+#[test]
+fn ac6_gateway_binary_built_from_current_head() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_gemini-bridge"));
+    assert!(bin.exists(), "gemini-bridge binary should exist at {bin:?}");
+    let snapshot = std::env::temp_dir().join("gemini-bridge-tt133.exe");
+    fs::copy(&bin, &snapshot).expect("snapshot freshly built gemini-bridge binary");
+}
