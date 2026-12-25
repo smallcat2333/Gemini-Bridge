@@ -10,7 +10,7 @@ use crate::web::multimodal::{
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{
-    build_permission_prompt, normalize_exact_command_text, PermissionAuditEntry,
+    build_permission_prompt, validate_exact_command_text, PermissionAuditEntry,
     PermissionAuditFilter, PermissionDecision, PermissionKind, PermissionMode, PermissionRuleInput,
     TimeoutAction,
 };
@@ -1091,6 +1091,7 @@ async fn simulate_permission_handler(
         prompt.targets = explicit_targets;
     }
     prompt.simulated = true;
+    prompt.command_context_verified = true;
     if let Some(secs) = body.timeout_secs {
         prompt.timeout_secs = secs;
     }
@@ -1473,22 +1474,13 @@ async fn decide_permission_handler(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_scope)
             .to_ascii_lowercase();
-        let exact_summary_res: Result<String, String> = {
-            let norm = normalize_exact_command_text(&prompt.summary);
-            if norm.is_empty() {
-                Err("当前审批请求缺少可确认的完整命令或摘要文本，无法沉淀规则".to_string())
-            } else if norm.chars().count() > 2048 {
-                Err("审批命令文本过长（>2048字符），无法可靠沉淀精确规则，请沿用人工审批".to_string())
-            } else if norm.ends_with("...") || norm.ends_with('…') {
-                Err("审批卡片摘要疑似被截断，缺少完整命令信息，拒绝沉淀规则以防扩大放行范围".to_string())
-            } else if norm
-                .chars()
-                .any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{7f}')
-            {
-                Err("审批命令文本包含非法控制字符，无法沉淀规则".to_string())
-            } else {
-                Ok(norm)
-            }
+        let exact_summary_res: Result<String, String> = if !prompt.command_context_verified {
+            Err(
+                "当前网页命令审批卡片缺少可确认的完整命令与工作目录上下文，拒绝自动沉淀规则，请继续人工审批"
+                    .to_string(),
+            )
+        } else {
+            validate_exact_command_text(&prompt.summary)
         };
         let rule_cond: Result<(Option<String>, Option<String>, bool), String> = match scope.as_str()
         {

@@ -673,6 +673,10 @@ pub struct PermissionPrompt {
     pub expires_at_ms: u64,
     #[serde(default)]
     pub simulated: bool,
+    /// True only when `summary` and execution context (full command / working directory)
+    /// come from a verified structured source rather than unverified Web DOM `innerText`.
+    #[serde(default)]
+    pub command_context_verified: bool,
 }
 
 /// Audit record persisted per auto-handled, rule-matched, timed-out, or manually decided permission card.
@@ -770,8 +774,27 @@ fn sort_rules(rules: &mut [PermissionRule]) {
     });
 }
 
-pub fn normalize_exact_command_text(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Strictly validate an exact command text WITHOUT collapsing internal whitespace.
+/// Rejects control characters (including `\r`, `\n`, `\t`, `\0`) BEFORE trimming outer ASCII spaces,
+/// preserves internal consecutive spaces verbatim, and refuses ellipsis-truncated summaries.
+pub fn validate_exact_command_text(raw: &str) -> Result<String, String> {
+    if raw
+        .chars()
+        .any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return Err("审批命令文本包含非法控制字符，无法沉淀或匹配精确规则".to_string());
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err("当前审批请求缺少可确认的完整命令或摘要文本，无法沉淀规则".to_string());
+    }
+    if trimmed.chars().count() > 2048 {
+        return Err("审批命令文本过长（>2048字符），无法可靠沉淀精确规则，请沿用人工审批".to_string());
+    }
+    if trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return Err("审批卡片摘要疑似被截断，缺少完整命令信息，拒绝沉淀规则以防扩大放行范围".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn validate_rule_input(
@@ -804,26 +827,24 @@ fn validate_rule_input(
         .exact_command
         .unwrap_or_else(|| existing.map(|e| e.exact_command).unwrap_or(false));
 
-    let command_pattern = match input.command_pattern.as_deref().map(str::trim) {
-        None | Some("") => None,
+    let command_pattern = match input.command_pattern.as_deref() {
+        None => None,
+        Some(raw) if raw.trim_matches(' ').is_empty() && !raw.chars().any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{7f}') => None,
         Some(raw) => {
             if raw.chars().any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{7f}') {
                 return Err("命令/摘要匹配关键词包含非法控制字符".to_string());
             }
             if exact_command {
-                let norm = normalize_exact_command_text(raw);
-                if norm.is_empty() {
-                    None
-                } else if norm.chars().count() > 2048 {
-                    return Err("精确命令匹配内容长度不能超过 2048 字符".to_string());
-                } else {
-                    Some(norm)
-                }
+                Some(validate_exact_command_text(raw)?)
             } else {
-                if raw.chars().count() > 256 {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().count() > 256 {
                     return Err("命令/摘要匹配关键词长度不能超过 256 字符".to_string());
+                } else {
+                    Some(trimmed.to_string())
                 }
-                Some(raw.to_string())
             }
         }
     };
@@ -928,9 +949,23 @@ pub fn rule_matches_prompt(rule: &PermissionRule, prompt: &PermissionPrompt) -> 
     };
     if let Some(ref pat) = rule.command_pattern {
         if rule.exact_command {
-            let pat_norm = normalize_exact_command_text(pat);
-            let prompt_norm = normalize_exact_command_text(&prompt.summary);
-            if pat_norm.is_empty() || prompt_norm != pat_norm {
+            // Real Web DOM `innerText` command cards lack verified full command & working directory
+            // context; never auto-allow them via quick-saved exact rules (continue manual approval).
+            if rule.action == PermissionRuleAction::Allow
+                && prompt.kind == PermissionKind::RunCommand
+                && !prompt.command_context_verified
+            {
+                return false;
+            }
+            let Ok(pat_exact) = validate_exact_command_text(pat) else {
+                return false;
+            };
+            let Ok(prompt_exact) = validate_exact_command_text(&prompt.summary) else {
+                return false;
+            };
+            // Verbatim character-for-character equality: internal spaces (e.g. quoted filenames
+            // with consecutive spaces) are NEVER collapsed.
+            if prompt_exact != pat_exact {
                 return false;
             }
             // If an exact-command allow rule was created without a directory context,
@@ -981,17 +1016,17 @@ struct EventBusState {
 /// resurrect cleared history and temporary disk failures are flushed cleanly once disk recovers.
 struct AuditCacheState {
     entries: VecDeque<PermissionAuditEntry>,
-    pending_unsaved: Vec<PermissionAuditEntry>,
+    pending_unsaved: Vec<(SystemTime, PermissionAuditEntry)>,
     disk_meta: Option<(SystemTime, u64)>,
     generation: u64,
 }
 
 fn merge_audit_entries(
     mut base: VecDeque<PermissionAuditEntry>,
-    pending_unsaved: &[PermissionAuditEntry],
+    pending_unsaved: &[(SystemTime, PermissionAuditEntry)],
     extra: Option<&PermissionAuditEntry>,
 ) -> VecDeque<PermissionAuditEntry> {
-    for item in pending_unsaved {
+    for (_, item) in pending_unsaved {
         base.retain(|e| e.id != item.id);
         base.push_front(item.clone());
     }
@@ -1560,19 +1595,45 @@ impl PermissionBroker {
                 state.pending_unsaved.clone()
             };
 
-            let disk_base = match audit_path.as_ref() {
-                Some(p) if p.is_file() => load_audit_from_file(p),
-                Some(_) => VecDeque::new(),
+            let (disk_base, disk_cleared_at) = match audit_path.as_ref() {
+                Some(p) if p.is_file() => {
+                    let loaded = load_audit_from_file(p);
+                    let cleared_at = if loaded.is_empty() {
+                        fs::metadata(p).ok().and_then(|m| m.modified().ok())
+                    } else {
+                        None
+                    };
+                    (loaded, cleared_at)
+                }
+                Some(_) => (VecDeque::new(), None),
                 None => {
                     let state = match audit_state.lock() {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
-                    state.entries.clone()
+                    (state.entries.clone(), None)
                 }
             };
 
-            let merged = merge_audit_entries(disk_base, &unsaved_snapshot, Some(&entry_for_io));
+            // Cross-process clear guard: if another process cleared the audit file to `[]`
+            // AFTER an unsaved entry failed locally, drop those superseded pre-clear entries
+            // instead of resurrecting them upon recovery.
+            let mut dropped_cleared_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let active_unsaved: Vec<(SystemTime, PermissionAuditEntry)> = unsaved_snapshot
+                .into_iter()
+                .filter(|(queued_at, item)| {
+                    if let Some(cleared_at) = disk_cleared_at {
+                        if cleared_at >= *queued_at {
+                            dropped_cleared_ids.insert(item.id.clone());
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+
+            let merged = merge_audit_entries(disk_base, &active_unsaved, Some(&entry_for_io));
 
             let persisted_meta: Result<Option<(SystemTime, u64)>, String> =
                 if let Some(ref path) = audit_path {
@@ -1594,16 +1655,21 @@ impl PermissionBroker {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
+            if !dropped_cleared_ids.is_empty() {
+                state
+                    .pending_unsaved
+                    .retain(|(_, e)| !dropped_cleared_ids.contains(&e.id));
+            }
             match persisted_meta {
                 Ok(new_meta) => {
-                    let flushed_ids: std::collections::HashSet<&str> = unsaved_snapshot
+                    let flushed_ids: std::collections::HashSet<&str> = active_unsaved
                         .iter()
-                        .map(|e| e.id.as_str())
+                        .map(|(_, e)| e.id.as_str())
                         .chain(std::iter::once(entry_for_io.id.as_str()))
                         .collect();
                     state
                         .pending_unsaved
-                        .retain(|e| !flushed_ids.contains(e.id.as_str()));
+                        .retain(|(_, e)| !flushed_ids.contains(e.id.as_str()));
                     state.entries = merge_audit_entries(merged, &state.pending_unsaved, None);
                     if audit_path.is_some() {
                         state.disk_meta = new_meta;
@@ -1612,8 +1678,9 @@ impl PermissionBroker {
                 }
                 Err(err) => {
                     warn!("持久化权限审计记录失败: {err}");
-                    state.pending_unsaved.retain(|e| e.id != entry_for_io.id);
-                    state.pending_unsaved.push(entry_for_io);
+                    let failed_at = SystemTime::now();
+                    state.pending_unsaved.retain(|(_, e)| e.id != entry_for_io.id);
+                    state.pending_unsaved.push((failed_at, entry_for_io));
                     if state.pending_unsaved.len() > MAX_PERMISSION_AUDIT_HISTORY {
                         let excess = state.pending_unsaved.len() - MAX_PERMISSION_AUDIT_HISTORY;
                         state.pending_unsaved.drain(0..excess);
@@ -2025,19 +2092,48 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
             .collect();
     }
 
-    // Fallback: extract Windows paths (e.g. `E:\...` or `C:/...`) if present without bullets.
+    // Fallback: extract Windows paths (e.g. `E:\...` or `C:/...`), preserving quoted paths
+    // with internal spaces verbatim before splitting unquoted segments by whitespace.
     let mut out = Vec::new();
-    for token in trimmed.split_whitespace() {
-        let clean = token
-            .trim_matches(['"', '\'', ',', ';', '，', '；', '(', ')'])
-            .to_string();
-        let bytes = clean.as_bytes();
-        if bytes.len() >= 3
+    let is_win_abs = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/')
-            && !out.contains(&clean)
-        {
+    };
+    let mut unquoted_buf = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut quoted = String::new();
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == quote {
+                    closed = true;
+                    break;
+                }
+                quoted.push(inner);
+            }
+            if closed {
+                if is_win_abs(&quoted) && !out.contains(&quoted) {
+                    out.push(quoted);
+                }
+                unquoted_buf.push(' ');
+            } else {
+                unquoted_buf.push(quote);
+                unquoted_buf.push_str(&quoted);
+            }
+        } else {
+            unquoted_buf.push(ch);
+        }
+    }
+    for token in unquoted_buf.split_whitespace() {
+        let clean = token
+            .trim_matches(['"', '\'', ',', ';', '，', '；', '(', ')'])
+            .to_string();
+        if is_win_abs(&clean) && !out.contains(&clean) {
             out.push(clean);
         }
     }
@@ -2081,6 +2177,7 @@ pub fn build_permission_prompt(
         expires_at: 0,
         expires_at_ms: 0,
         simulated: false,
+        command_context_verified: false,
     }
 }
 
@@ -2621,18 +2718,104 @@ mod tests {
             .unwrap();
         assert!(rule.exact_command);
 
-        let exact_same = build_permission_prompt(
+        // Verified context with verbatim identical command matches
+        let mut exact_same = build_permission_prompt(
             1,
             None,
             "t",
             "命令执行".into(),
-            "git  status   --short E:\\WorkDir".into(),
+            "git status --short E:\\WorkDir".into(),
             "允许".into(),
             "跳过".into(),
         );
+        exact_same.command_context_verified = true;
         assert!(rule_matches_prompt(&rule, &exact_same));
 
-        let appended = build_permission_prompt(
+        // Real unverified Web DOM innerText command card must NEVER auto-allow via exact_command rule
+        let unverified_web = build_permission_prompt(
+            10,
+            None,
+            "t",
+            "命令执行".into(),
+            "git status --short E:\\WorkDir".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        assert!(!unverified_web.command_context_verified);
+        assert!(
+            !rule_matches_prompt(&rule, &unverified_web),
+            "unverified Web DOM innerText command prompt must fall back to manual approval"
+        );
+
+        // Meaningful consecutive whitespace differences must NOT collapse into the same rule!
+        let mut extra_spaces = build_permission_prompt(
+            11,
+            None,
+            "t",
+            "命令执行".into(),
+            "git  status --short E:\\WorkDir".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        extra_spaces.command_context_verified = true;
+        assert!(
+            !rule_matches_prompt(&rule, &extra_spaces),
+            "consecutive spaces must NOT be collapsed during exact command matching"
+        );
+
+        // Quoted filenames with consecutive spaces must remain distinct
+        let quoted_rule = broker
+            .create_rule(PermissionRuleInput {
+                id: None,
+                name: Some("带空格文件名命令".into()),
+                enabled: Some(true),
+                priority: Some(10),
+                kind: Some("run_command".into()),
+                path_prefix: Some("E:\\WorkDir".into()),
+                command_pattern: Some("rm \"E:\\WorkDir\\a  b.txt\"".into()),
+                exact_command: Some(true),
+                action: "allow".into(),
+                reason: None,
+            })
+            .await
+            .unwrap();
+        let mut quoted_same = build_permission_prompt(
+            12,
+            None,
+            "t",
+            "命令执行".into(),
+            "rm \"E:\\WorkDir\\a  b.txt\"".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        quoted_same.command_context_verified = true;
+        assert!(rule_matches_prompt(&quoted_rule, &quoted_same));
+        let mut quoted_diff_space = build_permission_prompt(
+            13,
+            None,
+            "t",
+            "命令执行".into(),
+            "rm \"E:\\WorkDir\\a b.txt\"".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        quoted_diff_space.command_context_verified = true;
+        assert!(
+            !rule_matches_prompt(&quoted_rule, &quoted_diff_space),
+            "different spacing inside quoted path must NOT match"
+        );
+
+        // Control characters in raw command must be rejected BEFORE any trimming/normalizing
+        assert!(
+            validate_exact_command_text("git status\t--short").is_err(),
+            "tab control char must be rejected"
+        );
+        assert!(
+            validate_exact_command_text("git status\nrm -rf /").is_err(),
+            "newline control char must be rejected"
+        );
+
+        let mut appended = build_permission_prompt(
             2,
             None,
             "t",
@@ -2641,12 +2824,13 @@ mod tests {
             "允许".into(),
             "跳过".into(),
         );
+        appended.command_context_verified = true;
         assert!(
             !rule_matches_prompt(&rule, &appended),
             "exact_command rule must NEVER match a command with appended operations"
         );
 
-        let extra_flag = build_permission_prompt(
+        let mut extra_flag = build_permission_prompt(
             3,
             None,
             "t",
@@ -2655,6 +2839,7 @@ mod tests {
             "允许".into(),
             "跳过".into(),
         );
+        extra_flag.command_context_verified = true;
         assert!(!rule_matches_prompt(&rule, &extra_flag));
 
         // Exact rule without path_prefix must not auto-allow a prompt that introduces directory targets
@@ -2682,6 +2867,7 @@ mod tests {
             "允许".into(),
             "跳过".into(),
         );
+        with_target.command_context_verified = true;
         with_target.targets.push("E:\\OtherDir".into());
         assert!(
             !rule_matches_prompt(&no_dir_rule, &with_target),
@@ -2812,7 +2998,7 @@ mod tests {
         let reloaded = PermissionBroker::load_or_init(
             PermissionMode::Project,
             Some(rules_path),
-            Some(audit_path),
+            Some(audit_path.clone()),
         );
         let reloaded_ids: Vec<String> = reloaded.list_audit_sync().into_iter().map(|e| e.id).collect();
         assert_eq!(reloaded_ids, ids_after);
@@ -2822,6 +3008,27 @@ mod tests {
         broker.record_audit(mk("post_clear")).await;
         let post_ids: Vec<String> = reloaded.list_audit_sync().into_iter().map(|e| e.id).collect();
         assert_eq!(post_ids, vec!["post_clear".to_string()]);
+
+        // Cross-process clear guard (RV447 P2): if another process clears disk to `[]` AFTER
+        // a local write failed, subsequent recovery write must NOT resurrect the pre-clear entry.
+        let mut perms = fs::metadata(&audit_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&audit_path, perms).unwrap();
+        broker.record_audit(mk("pre_xproc_clear_fail")).await;
+
+        let mut perms = fs::metadata(&audit_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&audit_path, perms).unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        reloaded.clear_audit().await.unwrap();
+
+        broker.record_audit(mk("after_xproc_clear")).await;
+        let final_ids: Vec<String> = reloaded.list_audit_sync().into_iter().map(|e| e.id).collect();
+        assert_eq!(
+            final_ids,
+            vec!["after_xproc_clear".to_string()],
+            "entry that failed before cross-process clear must NOT resurrect on recovery"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

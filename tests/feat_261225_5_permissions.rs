@@ -572,6 +572,109 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
     .unwrap();
     assert_eq!(st, 200);
 
+    // RV447 P1 #1: Meaningful consecutive whitespace in command/path must NOT be collapsed!
+    let sim_cmd_space_2 = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "rm \"E:\\CmdDir\\a  b.txt\"",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_space_2),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let space2_id = serde_json::from_str::<Value>(&body).unwrap()["prompt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{space2_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"allow","save_rule":{"scope":"command"}}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let space2_dec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(space2_dec["saved_rule"]["exact_command"], true);
+    assert_eq!(
+        space2_dec["saved_rule"]["command_pattern"],
+        "rm \"E:\\CmdDir\\a  b.txt\""
+    );
+    // Single-space variant targets a DIFFERENT file and MUST NOT auto-allow!
+    let sim_cmd_space_1 = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "rm \"E:\\CmdDir\\a b.txt\"",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_space_1),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let space1_val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        space1_val["pending"], true,
+        "single-space command variant must NOT match double-space exact rule: {space1_val}"
+    );
+    let space1_id = space1_val["prompt"]["id"].as_str().unwrap().to_string();
+    let (st, _) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{space1_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"skip","reason":"拦截不同空格文件"}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+
+    // Control characters (e.g. tab/newline) in raw command must be refused BEFORE trimming
+    let sim_cmd_ctrl = json!({
+        "kind": "run_command",
+        "title": "命令执行",
+        "summary": "cargo test\t--manifest-path E:\\CmdDir\\Cargo.toml",
+        "timeout_secs": 30
+    })
+    .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        "/api/permissions/simulate",
+        &[auth_bearer],
+        Some(&sim_cmd_ctrl),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let ctrl_id = serde_json::from_str::<Value>(&body).unwrap()["prompt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, body) = raw_http(
+        gw.port,
+        "POST",
+        &format!("/api/permissions/{ctrl_id}/decision"),
+        &[auth_bearer],
+        Some(r#"{"decision":"allow","save_rule":{"scope":"command"}}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let ctrl_dec: Value = serde_json::from_str(&body).unwrap();
+    assert!(ctrl_dec["saved_rule"].is_null());
+    assert!(ctrl_dec["rule_error"].as_str().is_some());
+
     // Truncated command summary ending with ellipsis must be refused for quick save_rule
     let sim_cmd_trunc = json!({
         "kind": "run_command",
@@ -781,7 +884,13 @@ fn feat_261225_5_sse_auth_rules_approval_timeout_and_persistence_e2e() {
     assert_eq!(st, 200);
     let rules_after_val: Value = serde_json::from_str(&rules_after).unwrap();
     let rules_arr = rules_after_val["rules"].as_array().unwrap();
-    assert_eq!(rules_arr.len(), 4);
+    assert_eq!(rules_arr.len(), 5);
+    assert!(
+        rules_arr.iter().any(|r| {
+            r["exact_command"] == true && r["command_pattern"] == "rm \"E:\\CmdDir\\a  b.txt\""
+        }),
+        "exact whitespace-sensitive command rule must persist verbatim across restart"
+    );
     let updated_entry = rules_arr
         .iter()
         .find(|r| r["id"] == allow_rule_id)
