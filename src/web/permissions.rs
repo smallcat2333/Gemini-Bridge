@@ -987,6 +987,18 @@ pub fn rule_matches_prompt(rule: &PermissionRule, prompt: &PermissionPrompt) -> 
         }
     }
     if let Some(ref prefix) = rule.path_prefix {
+        // Defense-in-depth for unverified real Web DOM cards: a directory-only allow rule
+        // (without command_pattern) must NEVER auto-allow a card that carries command signals
+        // or is not an unambiguous ConnectFolders prompt.
+        if rule.action == PermissionRuleAction::Allow
+            && rule.command_pattern.is_none()
+            && !prompt.command_context_verified
+            && (prompt.kind != PermissionKind::ConnectFolders
+                || has_command_signal(&prompt.title)
+                || has_command_signal(&prompt.summary))
+        {
+            return false;
+        }
         if prompt_targets.is_empty() {
             return false;
         }
@@ -2045,30 +2057,97 @@ fn format_blocked_detail(prompt: &PermissionPrompt) -> String {
     }
 }
 
+pub fn has_command_signal(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    low.contains("命令")
+        || low.contains("终端")
+        || low.contains("脚本")
+        || low.contains("网络")
+        || low.contains("command")
+        || low.contains("shell")
+        || low.contains("powershell")
+        || low.contains("bash")
+        || low.contains("terminal")
+        || low.contains("network")
+        || low.contains("cmd.exe")
+        || low.contains("cmd /c")
+}
+
+fn has_folder_signal(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    low.contains("文件夹")
+        || low.contains("目录")
+        || low.contains("folder")
+        || low.contains("directory")
+}
+
+fn has_workspace_signal(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    low.contains("邮件")
+        || low.contains("日历")
+        || low.contains("发送")
+        || low.contains("gmail")
+        || low.contains("calendar")
+        || low.contains("drive")
+}
+
+fn has_title_command_signal(title: &str) -> bool {
+    let low = title.to_lowercase();
+    has_command_signal(&low)
+        || low.contains("执行")
+        || low.contains("运行")
+        || low.starts_with("run ")
+        || low.contains(" run ")
+        || low.contains("execute")
+}
+
+fn has_explicit_folder_grant_summary(summary: &str) -> bool {
+    let low = summary.to_lowercase();
+    low.contains("允许访问以下文件夹")
+        || low.contains("允许访问以下目录")
+        || low.contains("关联文件夹")
+        || low.contains("connect folder")
+        || low.contains("connect directory")
+        || low.contains("access to the following folder")
+        || low.contains("access to the following director")
+        || low.contains("access folder")
+}
+
 pub fn classify_permission_kind(title: &str, summary: &str) -> PermissionKind {
-    let combined = format!("{title} {summary}").to_lowercase();
-    if combined.contains("文件夹")
-        || combined.contains("目录")
-        || combined.contains("folder")
-        || combined.contains("directory")
-    {
-        PermissionKind::ConnectFolders
-    } else if combined.contains("命令")
-        || combined.contains("终端")
-        || combined.contains("网络")
-        || combined.contains("command")
-        || combined.contains("shell")
-        || combined.contains("powershell")
-        || combined.contains("network")
-    {
+    let title_cmd = has_title_command_signal(title);
+    let summary_cmd = has_command_signal(summary);
+    let title_folder = has_folder_signal(title);
+    let summary_folder_grant = has_explicit_folder_grant_summary(summary);
+    let title_ws = has_workspace_signal(title);
+    let summary_ws = has_workspace_signal(summary);
+
+    // Command title always wins so command cards referencing a "folder"/"目录" in their summary
+    // are NEVER misclassified as ConnectFolders.
+    if title_cmd {
+        return PermissionKind::RunCommand;
+    }
+    if title_folder {
+        // Ambiguous card (folder title + command keywords in summary) falls back to Unknown
+        // so it will NOT be treated as a pure ConnectFolders grant.
+        if summary_cmd {
+            return PermissionKind::Unknown;
+        }
+        return PermissionKind::ConnectFolders;
+    }
+    if title_ws {
+        if summary_cmd {
+            return PermissionKind::Unknown;
+        }
+        return PermissionKind::WorkspaceAction;
+    }
+
+    // No explicit kind in title: check command signals BEFORE folder grant phrases,
+    // and never classify as ConnectFolders merely because a file path contains "folder"/"目录".
+    if summary_cmd {
         PermissionKind::RunCommand
-    } else if combined.contains("邮件")
-        || combined.contains("日历")
-        || combined.contains("发送")
-        || combined.contains("gmail")
-        || combined.contains("calendar")
-        || combined.contains("drive")
-    {
+    } else if summary_folder_grant {
+        PermissionKind::ConnectFolders
+    } else if summary_ws {
         PermissionKind::WorkspaceAction
     } else {
         PermissionKind::Unknown
@@ -2077,6 +2156,10 @@ pub fn classify_permission_kind(title: &str, summary: &str) -> PermissionKind {
 
 /// Extract structured target paths or items from Gemini card descriptions such as:
 /// `"允许访问以下文件夹： • E:\Environment\Python314 • E:\Environment\py314_dev"`
+///
+/// Preserves quoted Windows paths containing internal consecutive spaces verbatim while
+/// NEVER discarding absolute paths nested inside quoted subcommands (e.g.
+/// `powershell -Command "Remove-Item E:\Secret\a.txt"`).
 pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
     let trimmed = summary.trim();
     if trimmed.is_empty() {
@@ -2092,9 +2175,6 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
             .collect();
     }
 
-    // Fallback: extract Windows paths (e.g. `E:\...` or `C:/...`), preserving quoted paths
-    // with internal spaces verbatim before splitting unquoted segments by whitespace.
-    let mut out = Vec::new();
     let is_win_abs = |s: &str| {
         let bytes = s.as_bytes();
         bytes.len() >= 3
@@ -2102,38 +2182,97 @@ pub fn parse_targets_from_summary(summary: &str) -> Vec<String> {
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/')
     };
-    let mut unquoted_buf = String::with_capacity(trimmed.len());
-    let mut chars = trimmed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '"' || ch == '\'' {
-            let quote = ch;
-            let mut quoted = String::new();
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == quote {
-                    closed = true;
-                    break;
-                }
-                quoted.push(inner);
+    let looks_like_single_quoted_path = |s: &str| {
+        if !is_win_abs(s) {
+            return false;
+        }
+        if s.contains("&&")
+            || s.contains("||")
+            || s.contains(';')
+            || s.contains('|')
+            || s.contains('\n')
+            || s.contains('\r')
+            || s.contains('"')
+            || s.contains('\'')
+        {
+            return false;
+        }
+        // Reject if a second drive-letter absolute path appears inside the same quoted span.
+        let bytes = s.as_bytes();
+        for i in 3..bytes.len().saturating_sub(2) {
+            if bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            {
+                return false;
             }
-            if closed {
-                if is_win_abs(&quoted) && !out.contains(&quoted) {
-                    out.push(quoted);
+        }
+        true
+    };
+
+    let mut out = Vec::new();
+    // Phase 1: Locate quoted spans that represent a single standalone Windows path (preserving
+    // internal consecutive spaces) and record their byte ranges so Phase 2 doesn't split them.
+    let mut consumed_ranges: Vec<(usize, usize)> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&c| c == quote) {
+                let end_idx = i + 1 + rel_end;
+                let inner = &trimmed[i + 1..end_idx];
+                if looks_like_single_quoted_path(inner) {
+                    let s = inner.to_string();
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                    consumed_ranges.push((i, end_idx + 1));
+                    i = end_idx + 1;
+                    continue;
                 }
-                unquoted_buf.push(' ');
+                // Not a standalone path (e.g. a quoted subcommand like `"Remove-Item E:\Secret\a.txt"`
+                // or `"type 'E:\My  Docs\a.txt' && del D:\Secret\b.txt"`): do NOT skip its interior!
+            }
+        }
+        i += 1;
+    }
+
+    // Phase 2: Replace only the already-extracted standalone quoted path spans with spaces,
+    // leaving ALL other text (including quoted subcommands) intact for token/path scanning.
+    let mut remainder = String::with_capacity(trimmed.len());
+    let mut cursor = 0usize;
+    for (start, end) in consumed_ranges {
+        if start > cursor {
+            remainder.push_str(&trimmed[cursor..start]);
+        }
+        remainder.push(' ');
+        cursor = end;
+    }
+    if cursor < trimmed.len() {
+        remainder.push_str(&trimmed[cursor..]);
+    }
+
+    for raw_tok in remainder.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '，' | '；' | '(' | ')' | '|' | '&' | '<' | '>')
+    }) {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let candidate = if is_win_abs(raw_tok) {
+            raw_tok
+        } else if let Some((_, rhs)) = raw_tok.split_once('=') {
+            if is_win_abs(rhs) {
+                rhs
             } else {
-                unquoted_buf.push(quote);
-                unquoted_buf.push_str(&quoted);
+                continue;
             }
         } else {
-            unquoted_buf.push(ch);
-        }
-    }
-    for token in unquoted_buf.split_whitespace() {
-        let clean = token
-            .trim_matches(['"', '\'', ',', ';', '，', '；', '(', ')'])
-            .to_string();
-        if is_win_abs(&clean) && !out.contains(&clean) {
+            continue;
+        };
+        let clean = candidate.to_string();
+        if !out.contains(&clean) {
             out.push(clean);
         }
     }
@@ -3031,5 +3170,128 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rv452_command_classification_and_subcommand_path_extraction_are_safe() {
+        // 1) Command title mentioning "文件夹/目录/folder" in summary MUST remain RunCommand, never ConnectFolders
+        assert_eq!(
+            classify_permission_kind("命令执行", "del E:\\目录\\folder\\a.txt"),
+            PermissionKind::RunCommand
+        );
+        assert_eq!(
+            classify_permission_kind("Run command", "rm -rf E:\\SafeFolder\\directory\\x"),
+            PermissionKind::RunCommand
+        );
+        // Generic/empty title with path containing "Folder"/"目录" MUST NOT become ConnectFolders
+        assert_eq!(
+            classify_permission_kind("允许操作", "rm -rf E:\\SafeFolder\\测试目录\\x"),
+            PermissionKind::Unknown
+        );
+        assert_eq!(
+            classify_permission_kind("运行操作", "del E:\\SafeFolder\\a.txt"),
+            PermissionKind::RunCommand
+        );
+        // Ambiguous folder title with command signal in summary must NOT become ConnectFolders
+        assert_eq!(
+            classify_permission_kind("关联文件夹", "执行 powershell 脚本清理 E:\\SafeDir"),
+            PermissionKind::Unknown
+        );
+        // Pure folder grant remains ConnectFolders
+        assert_eq!(
+            classify_permission_kind("关联文件夹", "允许访问以下文件夹： • E:\\SafeDir"),
+            PermissionKind::ConnectFolders
+        );
+
+        // 2) Quoted subcommands MUST NOT lose embedded drive-letter paths while preserving quoted space paths
+        assert_eq!(
+            parse_targets_from_summary(r#"powershell -Command "Remove-Item E:\Secret\a.txt""#),
+            vec!["E:\\Secret\\a.txt".to_string()]
+        );
+        assert_eq!(
+            parse_targets_from_summary(r#"cmd /c "copy E:\Safe\a.txt D:\Secret\b.txt""#),
+            vec!["E:\\Safe\\a.txt".to_string(), "D:\\Secret\\b.txt".to_string()]
+        );
+        assert_eq!(
+            parse_targets_from_summary(r#"cmd /c "type 'E:\My  Docs\a.txt' && del D:\Secret\b.txt""#),
+            vec!["E:\\My  Docs\\a.txt".to_string(), "D:\\Secret\\b.txt".to_string()]
+        );
+        assert_eq!(
+            parse_targets_from_summary(r#"rm "E:\CmdDir\a  b.txt""#),
+            vec!["E:\\CmdDir\\a  b.txt".to_string()]
+        );
+        assert_eq!(
+            parse_targets_from_summary(r#"cargo test --manifest-path=E:\Work\Cargo.toml"#),
+            vec!["E:\\Work\\Cargo.toml".to_string()]
+        );
+
+        // 3) Directory allow rule on E:\Safe must reject quoted subcommand touching D:\Secret,
+        //    and directory skip rule on D:\Secret MUST catch it!
+        let broker = PermissionBroker::new_in_memory(PermissionMode::Project);
+        let allow_safe = broker
+            .create_rule(PermissionRuleInput {
+                id: None,
+                name: Some("允许安全目录".into()),
+                enabled: Some(true),
+                priority: Some(20),
+                kind: None,
+                path_prefix: Some("E:\\Safe".into()),
+                command_pattern: None,
+                exact_command: None,
+                action: "allow".into(),
+                reason: None,
+            })
+            .await
+            .unwrap();
+        let skip_secret = broker
+            .create_rule(PermissionRuleInput {
+                id: None,
+                name: Some("拦截机密目录".into()),
+                enabled: Some(true),
+                priority: Some(10),
+                kind: None,
+                path_prefix: Some("D:\\Secret".into()),
+                command_pattern: None,
+                exact_command: None,
+                action: "skip".into(),
+                reason: None,
+            })
+            .await
+            .unwrap();
+
+        let mut p_subcmd = build_permission_prompt(
+            1,
+            None,
+            "t",
+            "命令执行".into(),
+            r#"cmd /c "copy E:\Safe\a.txt D:\Secret\b.txt""#.into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        p_subcmd.command_context_verified = true;
+        assert!(
+            !rule_matches_prompt(&allow_safe, &p_subcmd),
+            "E:\\Safe allow rule must reject subcommand also touching D:\\Secret"
+        );
+        assert!(
+            rule_matches_prompt(&skip_secret, &p_subcmd),
+            "D:\\Secret skip rule must catch path inside quoted subcommand"
+        );
+
+        // 4) Unverified Web DOM card carrying command signals must NEVER auto-allow via dir-only rule
+        let p_web_ambig = build_permission_prompt(
+            2,
+            None,
+            "t",
+            "关联文件夹".into(),
+            "执行 powershell 命令操作 • E:\\Safe".into(),
+            "允许".into(),
+            "跳过".into(),
+        );
+        assert!(!p_web_ambig.command_context_verified);
+        assert!(
+            !rule_matches_prompt(&allow_safe, &p_web_ambig),
+            "unverified Web DOM card with command signal must never auto-allow via dir-only rule"
+        );
     }
 }

@@ -10,9 +10,9 @@ use crate::web::multimodal::{
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{
-    build_permission_prompt, validate_exact_command_text, PermissionAuditEntry,
-    PermissionAuditFilter, PermissionDecision, PermissionKind, PermissionMode, PermissionRuleInput,
-    TimeoutAction,
+    build_permission_prompt, has_command_signal, validate_exact_command_text,
+    PermissionAuditEntry, PermissionAuditFilter, PermissionDecision, PermissionKind,
+    PermissionMode, PermissionRuleInput, TimeoutAction,
 };
 use crate::web::pi_config::{
     inspect_claude_code, inspect_pi_provider, install_claude_code, install_pi_provider,
@@ -1475,10 +1475,12 @@ async fn decide_permission_handler(
             .unwrap_or(default_scope)
             .to_ascii_lowercase();
         let exact_summary_res: Result<String, String> = if !prompt.command_context_verified {
-            Err(
+            let reason_msg = if prompt.kind == PermissionKind::RunCommand {
                 "当前网页命令审批卡片缺少可确认的完整命令与工作目录上下文，拒绝自动沉淀规则，请继续人工审批"
-                    .to_string(),
-            )
+            } else {
+                "当前网页审批卡片缺少可确认的结构化操作上下文，拒绝自动沉淀规则，请继续人工审批或在规则表中手工配置"
+            };
+            Err(reason_msg.to_string())
         } else {
             validate_exact_command_text(&prompt.summary)
         };
@@ -1493,6 +1495,13 @@ async fn decide_permission_handler(
                         // Never broaden a command approval into a directory-only or substring rule.
                         exact_summary_res.map(|cmd| (first_target, Some(cmd), true))
                     }
+                } else if prompt.kind != PermissionKind::ConnectFolders
+                    || has_command_signal(&prompt.title)
+                    || has_command_signal(&prompt.summary)
+                {
+                    Err("当前审批请求并非明确的纯文件夹授权（或包含命令信号），拒绝沉淀为目录规则，请继续人工审批".to_string())
+                } else if !prompt.command_context_verified && !prompt.summary.contains('•') {
+                    Err("当前网页审批卡片缺少结构化文件夹清单，无法可靠沉淀目录规则，请继续人工审批".to_string())
                 } else if let Some(dir) = first_target {
                     if dec == PermissionDecision::Allow && prompt.targets.len() > 1 {
                         Err("多目录组合审批无法自动沉淀单目录放行规则，请在规则表中按需配置".to_string())
