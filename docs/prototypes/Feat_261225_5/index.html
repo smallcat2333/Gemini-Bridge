@@ -1,0 +1,847 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Feat_261225_5 权限人工审批闭环与审计中心 · 交互原型</title>
+<style>
+  :root {
+    --bg: #14161c;
+    --panel: #1b1e26;
+    --panel-2: #222631;
+    --border: rgba(187, 201, 224, .18);
+    --text: #eceef4;
+    --muted: #9aa3b2;
+    --accent: #9bc7f5;
+    --accent-bd: #6babe7;
+    --ok: #71d7a0;
+    --warn: #edc16d;
+    --err: #ff9a94;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 18px;
+    background: #101218;
+    border-bottom: 1px solid var(--border);
+  }
+  .proto-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+  .proto-note { font-size: 13px; color: var(--muted); }
+  .seg {
+    display: inline-flex;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    transition: background-color .15s ease, color .15s ease;
+  }
+  .seg button.active {
+    background: #23344f;
+    color: #eef6ff;
+    font-weight: 600;
+  }
+  .shell {
+    max-width: 1260px;
+    margin: 0 auto;
+    padding: 16px 20px 36px;
+  }
+  .compare-strip {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 15px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .compare-strip strong { color: var(--text); }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 15px;
+    margin-bottom: 14px;
+  }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  input, select {
+    background: #14171f;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 13px;
+  }
+  button.btn {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background-color .15s ease, border-color .15s ease;
+  }
+  button.btn:hover { background: #2b3140; }
+  button.btn.primary { background: #21406b; border-color: var(--accent-bd); color: #eef6ff; }
+  button.btn.primary:hover { background: #294f82; }
+  button.btn.ok { background: #194534; border-color: #35956c; color: #dcfce7; }
+  button.btn.ok:hover { background: #205842; }
+  button.btn.danger { background: #4d2226; border-color: #b8545a; color: #fee2e2; }
+  button.btn.danger:hover { background: #632b30; }
+  .status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 13px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 15px 16px;
+    margin-bottom: 14px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .panel-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .k-val { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .pending-list { display: flex; flex-direction: column; gap: 10px; }
+  .pending-item {
+    border: 1px solid rgba(237, 193, 109, .45);
+    background: #1f222c;
+    border-radius: 9px;
+    padding: 13px 14px;
+  }
+  .countdown-track {
+    height: 4px;
+    background: rgba(187, 201, 224, .14);
+    border-radius: 4px;
+    overflow: hidden;
+    margin: 9px 0 11px;
+  }
+  .countdown-fill {
+    height: 100%;
+    background: var(--warn);
+    transition: width .25s linear;
+  }
+  .targets {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 8px 0;
+    padding: 8px 10px;
+    background: #14171f;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  .subtabs {
+    display: flex;
+    gap: 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .subtab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 7px 2px 9px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  .subtab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 660px; }
+  th, td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    font-size: 13px;
+  }
+  th { color: var(--muted); font-weight: 500; }
+  .tag-ok { color: var(--ok); font-weight: 600; }
+  .tag-warn { color: var(--warn); font-weight: 600; }
+  .tag-err { color: var(--err); font-weight: 600; }
+  .split-b {
+    display: grid;
+    grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .rule-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 8px;
+    padding: 12px;
+    background: #151820;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 12px;
+  }
+  .float-modal {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    width: min(440px, calc(100vw - 32px));
+    z-index: 60;
+    background: #1b202b;
+    border: 1px solid rgba(237, 193, 109, .62);
+    border-radius: 12px;
+    padding: 15px 16px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, .55);
+    display: none;
+  }
+  .float-modal.show { display: block; }
+  .empty {
+    padding: 20px 12px;
+    text-align: center;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+  }
+  @media (max-width: 900px) {
+    .split-b { grid-template-columns: 1fr; }
+    .shell { padding: 12px 12px 28px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+  }
+</style>
+</head>
+<body>
+  <div class="proto-bar">
+    <div class="proto-title">
+      <span>权限审批与审计中心 · 原型 · 示例数据</span>
+      <span class="proto-note">对应 Feat_261225_5（Tauri v2 控制台增量）</span>
+    </div>
+    <div class="row">
+      <div class="seg" role="tablist" aria-label="布局方案切换">
+        <button id="btnPlanA" class="active" onclick="setPlan('A')">方案 A：工作台 + 跨页弹窗（推荐）</button>
+        <button id="btnPlanB" onclick="setPlan('B')">方案 B：双栏常驻分屏</button>
+      </div>
+      <button class="btn primary" onclick="triggerDemoPending('folder')">模拟文件夹审批</button>
+      <button class="btn" onclick="triggerDemoPending('cmd')">模拟命令审批</button>
+      <button class="btn" onclick="toggleFloatPreview()">预览跨页弹窗</button>
+    </div>
+  </div>
+
+  <div class="shell">
+    <div class="compare-strip" id="planSummary">
+      <strong>方案 A（推荐并采用）：</strong>
+      单列响应式「权限审批 &amp; 审计」工作台（顶部实时队列 + 下方「规则表 / 审计列表」双页签），在 Playground/流水等其他页面工作时通过右下角跨页悬浮审批卡即时响应，兼顾 960px 窄屏表格可读性与不打断的秒级审批体验。
+    </div>
+
+    <div class="toolbar">
+      <div class="row">
+        <span class="status-chip"><span class="dot" id="sseDot"></span><span id="sseLabel">事件流已连接 (/api/events)</span></span>
+        <label class="muted" for="modeSel">权限策略</label>
+        <select id="modeSel" onchange="onModeChange()">
+          <option value="project" selected>Project（人工审批 + 规则）</option>
+          <option value="bypass">Bypass（自动允许）</option>
+          <option value="deny">Deny（自动跳过）</option>
+          <option value="fail_fast">Fail-Fast（立即阻塞）</option>
+        </select>
+        <label class="muted" for="timeoutInput">超时(秒)</label>
+        <input id="timeoutInput" class="num" type="number" min="5" max="600" value="60" style="width:74px;" />
+        <label class="muted" for="timeoutAct">超时自动</label>
+        <select id="timeoutAct">
+          <option value="skip" selected>自动跳过</option>
+          <option value="block">阻塞终止</option>
+        </select>
+        <label class="row" style="cursor:pointer;">
+          <input id="notifyChk" type="checkbox" checked />
+          <span>系统通知提醒</span>
+        </label>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="simulateReconnect()">模拟断线重连</button>
+      </div>
+    </div>
+
+    <div class="kpi-row">
+      <div class="kpi"><div class="muted">待人工审批</div><div class="k-val" id="kPending">1</div></div>
+      <div class="kpi"><div class="muted">已启用规则</div><div class="k-val" id="kRules">2</div></div>
+      <div class="kpi"><div class="muted">累计放行</div><div class="k-val" id="kAllow">14</div></div>
+      <div class="kpi"><div class="muted">累计跳过 / 超时</div><div class="k-val" id="kSkip">3</div></div>
+    </div>
+
+    <div id="workspaceRoot"></div>
+  </div>
+
+  <div class="float-modal" id="floatModal" role="dialog" aria-label="待审批弹窗">
+    <div id="floatModalBody"></div>
+  </div>
+
+<script>
+const KIND_LABELS = {
+  connect_folders: '关联文件夹',
+  run_command: '命令执行',
+  workspace_action: '工作区操作',
+  unknown: '其他操作',
+};
+const SOURCE_LABELS = {
+  manual: '人工审批',
+  rule: '规则命中',
+  timeout: '超时自动',
+  auto: '模式自动',
+  cancelled: '连接取消',
+};
+const ACTION_LABELS = { allow: '自动允许', skip: '自动跳过', ask: '强制询问' };
+
+let currentPlan = 'A';
+let activeSubtab = 'audit';
+let floatOpen = false;
+let editingRuleId = null;
+let allowCount = 14;
+let skipCount = 3;
+
+let pendingList = [
+  {
+    id: 'perm_demo_01',
+    kind: 'connect_folders',
+    title: '关联文件夹',
+    summary: '允许访问以下文件夹： • E:\\Project\\GitHub\\smallcat\\gemini-bridge • E:\\Project\\GitHub\\smallcat\\docs',
+    targets: ['E:\\Project\\GitHub\\smallcat\\gemini-bridge', 'E:\\Project\\GitHub\\smallcat\\docs'],
+    session_key: 'sess_pi_09',
+    timeout_secs: 60,
+    expires_at_ms: Date.now() + 52000,
+    reasonDraft: '',
+  },
+];
+
+let rulesList = [
+  {
+    id: 'rule_demo_1',
+    name: '放行工作区源码目录',
+    enabled: true,
+    priority: 10,
+    kind: 'connect_folders',
+    path_prefix: 'E:\\Project\\GitHub\\smallcat',
+    command_pattern: '',
+    action: 'allow',
+    reason: '本地信任项目根目录',
+  },
+  {
+    id: 'rule_demo_2',
+    name: '拦截系统盘敏感目录',
+    enabled: true,
+    priority: 5,
+    kind: 'connect_folders',
+    path_prefix: 'C:\\Windows',
+    command_pattern: '',
+    action: 'skip',
+    reason: '禁止访问系统目录',
+  },
+  {
+    id: 'rule_demo_3',
+    name: '危险命令强制人工确认',
+    enabled: true,
+    priority: 20,
+    kind: 'run_command',
+    path_prefix: '',
+    command_pattern: 'rm -rf',
+    action: 'ask',
+    reason: '高风险删除命令必须人工确认',
+  },
+];
+
+let auditList = [
+  {
+    id: 'perm_hist_1',
+    ts: Date.now() - 42000,
+    mode: 'project',
+    decision: 'allow',
+    decision_source: 'manual',
+    kind: 'run_command',
+    title: '执行命令',
+    summary: 'cargo test --lib permissions',
+    targets: [],
+    reason: '单测验证安全，人工放行',
+    matched_rule_name: '',
+  },
+  {
+    id: 'perm_hist_2',
+    ts: Date.now() - 185000,
+    mode: 'project',
+    decision: 'skip',
+    decision_source: 'rule',
+    kind: 'connect_folders',
+    title: '关联文件夹',
+    summary: '允许访问以下文件夹： • C:\\Windows\\System32',
+    targets: ['C:\\Windows\\System32'],
+    reason: '命中规则「拦截系统盘敏感目录」',
+    matched_rule_name: '拦截系统盘敏感目录',
+  },
+  {
+    id: 'perm_hist_3',
+    ts: Date.now() - 360000,
+    mode: 'project',
+    decision: 'skip',
+    decision_source: 'timeout',
+    kind: 'workspace_action',
+    title: '工作区操作',
+    summary: '发送日历邀请给外部联系人',
+    targets: [],
+    reason: '等待人工审批超时 (60s)，已自动跳过',
+    matched_rule_name: '',
+  },
+];
+
+let auditFilter = { decision: 'all', kind: 'all', source: 'all', q: '' };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtTime(ts) {
+  const d = new Date(ts);
+  return d.toTimeString().slice(0, 8);
+}
+
+function setPlan(plan) {
+  currentPlan = plan;
+  document.getElementById('btnPlanA').classList.toggle('active', plan === 'A');
+  document.getElementById('btnPlanB').classList.toggle('active', plan === 'B');
+  document.getElementById('planSummary').innerHTML = plan === 'A'
+    ? '<strong>方案 A（推荐并采用）：</strong> 单列响应式「权限审批 &amp; 审计」工作台（顶部实时队列 + 下方「审计列表 / 规则表」双页签），切到其他页面时自动弹出右下角跨页审批卡，兼顾窄屏可读性与即时响应。'
+    : '<strong>方案 B（候选对比）：</strong> 左侧固定待审批队列与规则配置，右侧固定审计历史流水；大屏一眼全览，但在 960px 窄屏与高 DPI 下右侧审计表格横向空间偏紧。';
+  renderAll();
+}
+
+function setSubtab(tab) {
+  activeSubtab = tab;
+  renderAll();
+}
+
+function onModeChange() {
+  renderAll();
+}
+
+function triggerDemoPending(type) {
+  const timeoutSecs = Math.max(5, Math.min(600, Number(document.getElementById('timeoutInput').value) || 60));
+  const id = 'perm_sim_' + Math.random().toString(16).slice(2, 8);
+  const item = type === 'cmd'
+    ? {
+        id,
+        kind: 'run_command',
+        title: '命令执行确认',
+        summary: 'powershell -Command "cargo check --all-targets"',
+        targets: ['E:\\Project\\GitHub\\smallcat\\gemini-bridge'],
+        session_key: 'sess_claude_02',
+        timeout_secs: timeoutSecs,
+        expires_at_ms: Date.now() + timeoutSecs * 1000,
+        reasonDraft: '',
+      }
+    : {
+        id,
+        kind: 'connect_folders',
+        title: '关联文件夹',
+        summary: '允许访问以下文件夹： • E:\\Workspace\\demo-app',
+        targets: ['E:\\Workspace\\demo-app'],
+        session_key: 'sess_cursor_04',
+        timeout_secs: timeoutSecs,
+        expires_at_ms: Date.now() + timeoutSecs * 1000,
+        reasonDraft: '',
+      };
+  pendingList.unshift(item);
+  if (currentPlan === 'A') floatOpen = true;
+  renderAll();
+}
+
+function toggleFloatPreview() {
+  floatOpen = !floatOpen;
+  renderFloatModal();
+}
+
+function simulateReconnect() {
+  const dot = document.getElementById('sseDot');
+  const lbl = document.getElementById('sseLabel');
+  dot.className = 'dot warn';
+  lbl.textContent = '事件流断开，正在重连 (Last-Event-ID)...';
+  setTimeout(() => {
+    dot.className = 'dot';
+    lbl.textContent = '事件流已重连并同步全量快照 (/api/events)';
+  }, 1100);
+}
+
+function decidePending(id, decision, rememberRule) {
+  const idx = pendingList.findIndex(p => p.id === id);
+  if (idx < 0) return;
+  const item = pendingList.splice(idx, 1)[0];
+  const reasonInput = document.getElementById('reason-' + id) || document.getElementById('float-reason-' + id);
+  const reason = (reasonInput && reasonInput.value.trim()) || (decision === 'allow' ? '人工允许' : '人工跳过/拒绝');
+  if (rememberRule) {
+    rulesList.push({
+      id: 'rule_' + Math.random().toString(16).slice(2, 8),
+      name: (decision === 'allow' ? '允许 ' : '跳过 ') + (item.targets[0] || KIND_LABELS[item.kind] || item.title),
+      enabled: true,
+      priority: 50,
+      kind: item.kind,
+      path_prefix: item.targets[0] || '',
+      command_pattern: item.targets.length ? '' : item.summary.slice(0, 48),
+      action: decision,
+      reason: '由待审批卡片快捷沉淀',
+    });
+  }
+  if (decision === 'allow') allowCount += 1; else skipCount += 1;
+  auditList.unshift({
+    id: item.id,
+    ts: Date.now(),
+    mode: document.getElementById('modeSel').value,
+    decision,
+    decision_source: 'manual',
+    kind: item.kind,
+    title: item.title,
+    summary: item.summary,
+    targets: item.targets,
+    reason,
+    matched_rule_name: '',
+  });
+  if (pendingList.length === 0) floatOpen = false;
+  renderAll();
+}
+
+function saveRuleFromForm() {
+  const name = document.getElementById('rfName').value.trim();
+  const kind = document.getElementById('rfKind').value;
+  const pathPrefix = document.getElementById('rfPath').value.trim();
+  const cmdPat = document.getElementById('rfCmd').value.trim();
+  const action = document.getElementById('rfAction').value;
+  const priority = Number(document.getElementById('rfPriority').value) || 100;
+  const reason = document.getElementById('rfReason').value.trim();
+  if (pathPrefix.includes('..') || pathPrefix.startsWith('\\\\')) {
+    alert('路径校验失败：禁止包含 .. 路径穿越或 UNC/设备路径前缀');
+    return;
+  }
+  const payload = {
+    id: editingRuleId || ('rule_' + Math.random().toString(16).slice(2, 8)),
+    name: name || (ACTION_LABELS[action] + '规则'),
+    enabled: true,
+    priority,
+    kind: kind === 'any' ? '' : kind,
+    path_prefix: pathPrefix,
+    command_pattern: cmdPat,
+    action,
+    reason,
+  };
+  if (editingRuleId) {
+    const i = rulesList.findIndex(r => r.id === editingRuleId);
+    if (i >= 0) rulesList[i] = { ...rulesList[i], ...payload };
+    editingRuleId = null;
+  } else {
+    rulesList.push(payload);
+  }
+  rulesList.sort((a, b) => a.priority - b.priority);
+  renderAll();
+}
+
+function toggleRuleEnabled(id) {
+  const r = rulesList.find(x => x.id === id);
+  if (r) { r.enabled = !r.enabled; renderAll(); }
+}
+
+function deleteRule(id) {
+  rulesList = rulesList.filter(x => x.id !== id);
+  if (editingRuleId === id) editingRuleId = null;
+  renderAll();
+}
+
+function renderPendingHtml() {
+  if (!pendingList.length) {
+    return '<div class="empty">当前暂无待人工审批请求。可点击顶部「模拟文件夹审批 / 模拟命令审批」预览倒计时与审批流。</div>';
+  }
+  return '<div class="pending-list">' + pendingList.map(p => {
+    const remainMs = Math.max(0, p.expires_at_ms - Date.now());
+    const remainSec = Math.ceil(remainMs / 1000);
+    const pct = Math.max(0, Math.min(100, (remainMs / (p.timeout_secs * 1000)) * 100));
+    return `
+      <div class="pending-item">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <strong>${esc(p.title)}</strong>
+            <span class="muted"> · ${esc(KIND_LABELS[p.kind] || p.kind)} · 会话 ${esc(p.session_key || '-')}</span>
+          </div>
+          <span class="tag-warn num" data-countdown-id="${esc(p.id)}">剩余 ${remainSec}s</span>
+        </div>
+        <div style="margin-top:6px;">${esc(p.summary)}</div>
+        ${p.targets.length ? `<div class="targets">${p.targets.map(t => `<div class="mono">${esc(t)}</div>`).join('')}</div>` : ''}
+        <div class="countdown-track"><div class="countdown-fill" data-bar-id="${esc(p.id)}" style="width:${pct.toFixed(1)}%"></div></div>
+        <div class="row" style="justify-content:space-between;">
+          <input id="reason-${esc(p.id)}" placeholder="可选：记录本次审批原因..." style="flex:1;min-width:180px;" />
+          <div class="row">
+            <button class="btn ok" onclick="decidePending('${esc(p.id)}','allow',false)">允许</button>
+            <button class="btn primary" onclick="decidePending('${esc(p.id)}','allow',true)">允许并加规则</button>
+            <button class="btn danger" onclick="decidePending('${esc(p.id)}','skip',false)">跳过 / 拒绝</button>
+          </div>
+        </div>
+      </div>`;
+  }).join('') + '</div>';
+}
+
+function renderAuditHtml() {
+  const filtered = auditList.filter(a => {
+    if (auditFilter.decision !== 'all' && a.decision !== auditFilter.decision) return false;
+    if (auditFilter.kind !== 'all' && a.kind !== auditFilter.kind) return false;
+    if (auditFilter.source !== 'all' && a.decision_source !== auditFilter.source) return false;
+    if (auditFilter.q) {
+      const hay = `${a.title} ${a.summary} ${a.reason} ${(a.targets || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(auditFilter.q.toLowerCase())) return false;
+    }
+    return true;
+  });
+  return `
+    <div class="row" style="margin-bottom:10px;">
+      <select onchange="auditFilter.decision=this.value;renderAll()">
+        <option value="all" ${auditFilter.decision==='all'?'selected':''}>全部决策</option>
+        <option value="allow" ${auditFilter.decision==='allow'?'selected':''}>允许 (allow)</option>
+        <option value="skip" ${auditFilter.decision==='skip'?'selected':''}>跳过/拒绝 (skip)</option>
+      </select>
+      <select onchange="auditFilter.kind=this.value;renderAll()">
+        <option value="all" ${auditFilter.kind==='all'?'selected':''}>全部操作类型</option>
+        <option value="connect_folders" ${auditFilter.kind==='connect_folders'?'selected':''}>关联文件夹</option>
+        <option value="run_command" ${auditFilter.kind==='run_command'?'selected':''}>命令执行</option>
+        <option value="workspace_action" ${auditFilter.kind==='workspace_action'?'selected':''}>工作区操作</option>
+      </select>
+      <select onchange="auditFilter.source=this.value;renderAll()">
+        <option value="all" ${auditFilter.source==='all'?'selected':''}>全部来源</option>
+        <option value="manual" ${auditFilter.source==='manual'?'selected':''}>人工审批</option>
+        <option value="rule" ${auditFilter.source==='rule'?'selected':''}>规则命中</option>
+        <option value="timeout" ${auditFilter.source==='timeout'?'selected':''}>超时自动</option>
+      </select>
+      <input value="${esc(auditFilter.q)}" placeholder="搜索路径、命令或原因..." oninput="auditFilter.q=this.value;renderAll()" style="min-width:200px;" />
+      <span class="muted num">显示 ${filtered.length} / ${auditList.length} 条</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>时间</th><th>类型</th><th>决策 / 来源</th><th>摘要与目标</th><th>审批原因</th></tr></thead>
+        <tbody>
+          ${filtered.length ? filtered.map(a => `
+            <tr>
+              <td class="mono">${fmtTime(a.ts)}</td>
+              <td>${esc(KIND_LABELS[a.kind] || a.kind)}</td>
+              <td><span class="${a.decision==='allow'?'tag-ok':'tag-err'}">${a.decision==='allow'?'允许':'跳过'}</span><div class="muted">${esc(SOURCE_LABELS[a.decision_source] || a.decision_source)}</div></td>
+              <td><div>${esc(a.summary)}</div>${a.targets?.length ? `<div class="mono muted">${esc(a.targets.join(', '))}</div>` : ''}</td>
+              <td>${esc(a.reason || '-')}</td>
+            </tr>`).join('') : '<tr><td colspan="5" class="muted" style="text-align:center;">无匹配审计记录</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderRulesHtml() {
+  return `
+    <div class="rule-form">
+      <input id="rfName" placeholder="规则名称（如：放行项目目录）" />
+      <select id="rfKind">
+        <option value="any">任意操作类型</option>
+        <option value="connect_folders">关联文件夹</option>
+        <option value="run_command">命令执行</option>
+        <option value="workspace_action">工作区操作</option>
+      </select>
+      <input id="rfPath" placeholder="目录前缀（如 E:\\Project）" />
+      <input id="rfCmd" placeholder="命令/摘要关键词（可选）" />
+      <select id="rfAction">
+        <option value="allow">自动允许</option>
+        <option value="skip">自动跳过</option>
+        <option value="ask">强制人工询问</option>
+      </select>
+      <input id="rfPriority" type="number" value="100" placeholder="优先级(越小越先)" />
+      <input id="rfReason" placeholder="规则说明/审计原因" />
+      <button class="btn primary" onclick="saveRuleFromForm()">保存规则（原子写盘）</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>优先级</th><th>规则名称</th><th>匹配条件</th><th>动作</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody>
+          ${rulesList.map(r => `
+            <tr>
+              <td class="num">${r.priority}</td>
+              <td><strong>${esc(r.name)}</strong><div class="muted">${esc(r.reason || '')}</div></td>
+              <td class="mono">${esc(r.kind ? (KIND_LABELS[r.kind] || r.kind) : '任意类型')}${r.path_prefix ? `<br>目录: ${esc(r.path_prefix)}` : ''}${r.command_pattern ? `<br>关键词: ${esc(r.command_pattern)}` : ''}</td>
+              <td><span class="${r.action==='allow'?'tag-ok':(r.action==='skip'?'tag-err':'tag-warn')}">${esc(ACTION_LABELS[r.action])}</span></td>
+              <td>${r.enabled ? '启用' : '<span class="muted">停用</span>'}</td>
+              <td class="row">
+                <button class="btn" onclick="toggleRuleEnabled('${esc(r.id)}')">${r.enabled ? '停用' : '启用'}</button>
+                <button class="btn danger" onclick="deleteRule('${esc(r.id)}')">删除</button>
+              </td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderFloatModal() {
+  const modal = document.getElementById('floatModal');
+  const body = document.getElementById('floatModalBody');
+  const top = pendingList[0];
+  if (!floatOpen || !top) {
+    modal.classList.remove('show');
+    return;
+  }
+  const remainSec = Math.max(0, Math.ceil((top.expires_at_ms - Date.now()) / 1000));
+  body.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <strong>待人工审批提醒${pendingList.length > 1 ? ` (共 ${pendingList.length} 条)` : ''}</strong>
+      <span class="tag-warn num" data-float-countdown="${esc(top.id)}">剩余 ${remainSec}s</span>
+    </div>
+    <div><strong>${esc(top.title)}</strong> · <span class="muted">${esc(KIND_LABELS[top.kind] || top.kind)}</span></div>
+    <div class="muted" style="margin:4px 0 8px;">${esc(top.summary)}</div>
+    ${top.targets.length ? `<div class="targets">${top.targets.map(t => `<div class="mono">${esc(t)}</div>`).join('')}</div>` : ''}
+    <input id="float-reason-${esc(top.id)}" placeholder="审批原因（可选）" style="width:100%;margin:8px 0 10px;" />
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn" onclick="floatOpen=false;renderFloatModal()">稍后查看</button>
+      <button class="btn danger" onclick="decidePending('${esc(top.id)}','skip',false)">跳过 / 拒绝</button>
+      <button class="btn ok" onclick="decidePending('${esc(top.id)}','allow',false)">允许</button>
+    </div>`;
+  modal.classList.add('show');
+}
+
+function renderAll() {
+  document.getElementById('kPending').textContent = pendingList.length;
+  document.getElementById('kRules').textContent = rulesList.filter(r => r.enabled).length;
+  document.getElementById('kAllow').textContent = allowCount;
+  document.getElementById('kSkip').textContent = skipCount;
+  const root = document.getElementById('workspaceRoot');
+  if (currentPlan === 'A') {
+    root.innerHTML = `
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">待人工审批队列</h2>
+          <span class="muted">Project 模式下未命中自动规则的请求将挂起并实时推送到此</span>
+        </div>
+        ${renderPendingHtml()}
+      </div>
+      <div class="panel">
+        <div class="subtabs">
+          <button class="subtab ${activeSubtab==='audit'?'active':''}" onclick="setSubtab('audit')">审批审计历史 (${auditList.length})</button>
+          <button class="subtab ${activeSubtab==='rules'?'active':''}" onclick="setSubtab('rules')">目录与操作规则表 (${rulesList.length})</button>
+        </div>
+        ${activeSubtab === 'audit' ? renderAuditHtml() : renderRulesHtml()}
+      </div>`;
+  } else {
+    root.innerHTML = `
+      <div class="split-b">
+        <div>
+          <div class="panel">
+            <div class="panel-head"><h2 class="panel-title">待审批队列</h2></div>
+            ${renderPendingHtml()}
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2 class="panel-title">规则表</h2></div>
+            ${renderRulesHtml()}
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">审批审计历史</h2></div>
+          ${renderAuditHtml()}
+        </div>
+      </div>`;
+  }
+  renderFloatModal();
+}
+
+setInterval(() => {
+  let expiredAny = false;
+  const now = Date.now();
+  for (let i = pendingList.length - 1; i >= 0; i--) {
+    const p = pendingList[i];
+    const remainMs = Math.max(0, p.expires_at_ms - now);
+    const remainSec = Math.ceil(remainMs / 1000);
+    const pct = Math.max(0, Math.min(100, (remainMs / (p.timeout_secs * 1000)) * 100));
+    const cd = document.querySelector(`[data-countdown-id="${p.id}"]`);
+    if (cd) cd.textContent = `剩余 ${remainSec}s`;
+    const bar = document.querySelector(`[data-bar-id="${p.id}"]`);
+    if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+    const fcd = document.querySelector(`[data-float-countdown="${p.id}"]`);
+    if (fcd) fcd.textContent = `剩余 ${remainSec}s`;
+    if (remainMs <= 0) {
+      pendingList.splice(i, 1);
+      skipCount += 1;
+      auditList.unshift({
+        id: p.id,
+        ts: now,
+        mode: document.getElementById('modeSel').value,
+        decision: 'skip',
+        decision_source: 'timeout',
+        kind: p.kind,
+        title: p.title,
+        summary: p.summary,
+        targets: p.targets,
+        reason: `审批超时 (${p.timeout_secs}s)，已按策略自动跳过`,
+        matched_rule_name: '',
+      });
+      expiredAny = true;
+    }
+  }
+  if (expiredAny) {
+    if (!pendingList.length) floatOpen = false;
+    renderAll();
+  }
+}, 250);
+
+renderAll();
+</script>
+</body>
+</html>
