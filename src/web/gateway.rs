@@ -8,8 +8,8 @@ use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, Permissi
 use crate::web::pi_config::{inspect_pi_provider, install_pi_provider};
 use crate::web::pool::{TurnRequest, WebPool, SUPPORTED_MODELS};
 use crate::web::tool_bridge::{
-    build_tool_bridge_instructions, extract_tool_calls, maybe_generate_local_title, ParsedToolCall,
-    ToolSpec,
+    build_tool_bridge_instructions, extract_tool_calls_with_specs, maybe_generate_local_title,
+    ParsedToolCall, ToolSpec, DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
 };
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -806,11 +806,12 @@ fn spawn_streaming_turn(
     response_id: String,
     native_session: Option<String>,
     turn_req: TurnRequest,
-    has_tools: bool,
+    tool_specs: Vec<ToolSpec>,
     last_user_text: String,
     harness: String,
     user_agent: Option<String>,
 ) -> mpsc::UnboundedReceiver<Result<TurnStreamItem, BridgeError>> {
+    let has_tools = !tool_specs.is_empty();
     let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<TurnStreamItem, BridgeError>>();
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<String>();
     let (meta_tx, mut meta_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
@@ -860,11 +861,18 @@ fn spawn_streaming_turn(
             if trimmed.is_empty() {
                 return;
             }
-            if trimmed.starts_with('`') || trimmed.starts_with('{') {
+            if trimmed.starts_with('`')
+                || trimmed.starts_with('{')
+                || trimmed.starts_with("JSON\n")
+                || trimmed.starts_with("JSON\r")
+                || trimmed.starts_with("Tree 代码")
+                || trimmed.starts_with("Tree Code")
+                || trimmed.contains("Copy path")
+            {
                 *hold_for_tool_fence = true;
                 return;
             }
-            // Wait briefly for at least 6 chars so partial opening ``` fences never leak.
+            // Wait briefly for at least 6 chars so partial opening ``` or JSON headers never leak.
             if trimmed.len() < 6 {
                 return;
             }
@@ -948,7 +956,11 @@ fn spawn_streaming_turn(
             Ok(resp) => {
                 let raw_reply = resp.content.clone();
                 let (clean_text, calls) = if has_tools {
-                    extract_tool_calls(&resp.content)
+                    extract_tool_calls_with_specs(
+                        &resp.content,
+                        &tool_specs,
+                        DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+                    )
                 } else {
                     (resp.content.clone(), Vec::new())
                 };
@@ -1255,7 +1267,7 @@ async fn openai_chat_completions(
             response_id.clone(),
             native_session,
             turn_req,
-            !tool_specs.is_empty(),
+            tool_specs,
             last_user_text,
             harness,
             user_agent,
@@ -1276,7 +1288,11 @@ async fn openai_chat_completions(
         Ok(resp) => {
             let raw_reply = resp.content.clone();
             let (clean_text, calls) = if !tool_specs.is_empty() {
-                extract_tool_calls(&resp.content)
+                extract_tool_calls_with_specs(
+                    &resp.content,
+                    &tool_specs,
+                    DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+                )
             } else {
                 (resp.content, Vec::new())
             };
@@ -1898,7 +1914,7 @@ async fn anthropic_messages(
             response_id.clone(),
             native_session,
             turn_req,
-            !tool_specs.is_empty(),
+            tool_specs,
             last_user_text,
             harness,
             user_agent,
@@ -1923,7 +1939,11 @@ async fn anthropic_messages(
         Ok(resp) => {
             let raw_reply = resp.content.clone();
             let (clean_text, calls) = if !tool_specs.is_empty() {
-                extract_tool_calls(&resp.content)
+                extract_tool_calls_with_specs(
+                    &resp.content,
+                    &tool_specs,
+                    DEFAULT_FALLBACK_TOOL_TIMEOUT_SECS,
+                )
             } else {
                 (resp.content, Vec::new())
             };

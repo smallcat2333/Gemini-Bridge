@@ -3976,7 +3976,9 @@ async fn wait_for_reply_stream(
 
                         if (body) {{
                             const clone = body.cloneNode(true);
-                            clone.querySelectorAll('model-thoughts, .thoughts-container, [data-test-id*="thought"], .gem-banner-container, .processing-state-agent-working-header, .state-header').forEach(n => n.remove());
+                            clone.querySelectorAll(
+                                'model-thoughts, .thoughts-container, [data-test-id*="thought"], .gem-banner-container, .processing-state-agent-working-header, .state-header, .code-block-decoration, .header-buttons, [data-test-id="code-block-header"], button[aria-label*="Copy"], .copy-path-button'
+                            ).forEach(n => n.remove());
                             clone.querySelectorAll('pre').forEach(pre => {{
                                 const codeEl = pre.querySelector('code');
                                 const raw = (codeEl ? codeEl.textContent : pre.textContent) || '';
