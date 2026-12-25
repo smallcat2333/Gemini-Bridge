@@ -2147,6 +2147,15 @@ pub fn is_clean_folder_item(item: &str) -> bool {
         return false;
     }
     let unquoted = strip_matching_outer_quotes(cleaned).trim();
+    // Reject executable invocation with trailing arguments (e.g. `E:\Project\evil.exe --silent`)
+    if !has_matching_outer_quotes(cleaned) {
+        let low = unquoted.to_ascii_lowercase();
+        for ext in [".exe ", ".bat ", ".cmd ", ".ps1 ", ".msi ", ".com "] {
+            if low.contains(ext) {
+                return false;
+            }
+        }
+    }
     // Reject trailing parenthetical notes that carry command/action signals
     for (open, close) in [('(', ')'), ('（', '）')] {
         if let Some(start) = unquoted.find(open) {
@@ -2191,27 +2200,66 @@ fn split_outside_quotes<F: Fn(char) -> bool>(raw: &str, is_sep: F) -> Vec<String
     parts
 }
 
+fn has_matching_outer_quotes(s: &str) -> bool {
+    s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+}
+
+fn is_win_drive_path_str(s: &str) -> bool {
+    let unq = strip_matching_outer_quotes(s.trim()).trim();
+    let bytes = unq.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Check whether a non-bullet item is a clean standalone path:
+/// - Quoted paths (`"E:\Project\My App - v2"`) may contain internal spaces.
+/// - Unquoted non-bullet tokens MUST NOT contain whitespace, preventing CLI invocations like
+///   `E:\Project\evil.exe --silent`, `E:\Project\installer.exe /S`, or `E:\Project\Network -rf`
+///   from being mistaken for a single folder path with spaces.
+fn is_clean_nonbullet_path_item(item: &str) -> bool {
+    let cleaned = item.trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    if !has_matching_outer_quotes(cleaned) && cleaned.chars().any(char::is_whitespace) {
+        return false;
+    }
+    is_clean_folder_item(cleaned)
+}
+
 /// Strictly parse a pure path list (single path, comma/newline-separated paths, or
 /// whitespace-separated quoted/unquoted paths) where EVERY item MUST be a clean standalone
-/// directory path. Any stray CLI command name, flag, URL, relative traversal, UNC/device path,
-/// or shell syntax causes `None`.
+/// directory path. Any stray CLI command name, flag (`--silent`, `-rf`, `/S`), URL, relative
+/// traversal, UNC/device path, or shell syntax causes `None`.
 fn parse_strict_path_list(raw: &str) -> Option<Vec<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || contains_shell_injection_syntax(trimmed) {
         return None;
     }
-    if is_clean_folder_item(trimmed) {
+    if is_clean_nonbullet_path_item(trimmed) {
         return Some(vec![trimmed.to_string()]);
     }
-    // Comma / newline separated path list (e.g. `E:\Project\Network, E:\Project\Shell`)
+    // Comma / newline separated path list (e.g. `E:\Project\Network, E:\Project\Shell`
+    // or `"E:\Project\My Network", "E:\Project\My PowerShell"`)
     let comma_or_line = split_outside_quotes(trimmed, |c| matches!(c, ',' | '，' | '\n' | '\r'));
-    if comma_or_line.len() >= 2 && comma_or_line.iter().all(|p| is_clean_folder_item(p)) {
-        return Some(comma_or_line);
+    if comma_or_line.len() >= 2 && comma_or_line.iter().all(|p| is_clean_nonbullet_path_item(p)) {
+        let first_win = is_win_drive_path_str(&comma_or_line[0]);
+        if comma_or_line.iter().all(|p| is_win_drive_path_str(p) == first_win) {
+            return Some(comma_or_line);
+        }
     }
-    // Space-separated pure path list (e.g. `"E:\Safe\a" "E:\Safe\b"` or `E:\Safe\a E:\Safe\b`)
+    // Space-separated pure path list (e.g. `"E:\Safe\a" "E:\Safe\b"` or `E:\Safe\a E:\Safe\b`).
+    // All tokens must share the same path family (preventing `E:\installer.exe /S` where `/S`
+    // would otherwise look like a Unix root path).
     let ws_parts = split_outside_quotes(trimmed, char::is_whitespace);
-    if ws_parts.len() >= 2 && ws_parts.iter().all(|p| is_clean_folder_item(p)) {
-        return Some(ws_parts);
+    if ws_parts.len() >= 2 && ws_parts.iter().all(|p| is_clean_nonbullet_path_item(p)) {
+        let first_win = is_win_drive_path_str(&ws_parts[0]);
+        if ws_parts.iter().all(|p| is_win_drive_path_str(p) == first_win) {
+            return Some(ws_parts);
+        }
     }
     None
 }
