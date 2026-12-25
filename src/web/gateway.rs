@@ -5,8 +5,9 @@ use crate::web::magpie_usage::{
     estimate_tokens, infer_harness_from_headers, MagpieUsageRecord, MagpieUsageWriter,
 };
 use crate::web::multimodal::{
-    extract_anthropic_content, extract_openai_content, materialize_attachments, AttachmentBatch,
-    MultimodalError, PendingAttachment, GATEWAY_BODY_LIMIT_BYTES,
+    decode_base64_strict, extract_anthropic_content, extract_openai_content,
+    materialize_attachments, AttachmentBatch, MultimodalError, PendingAttachment,
+    GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
 use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
 use crate::web::pi_config::{inspect_pi_provider, install_pi_provider};
@@ -2379,8 +2380,144 @@ async fn anthropic_count_tokens(
         &system_text,
         &req.messages,
     );
-    let input_tokens = estimate_tokens(&prompt_for_count);
+    let attachment_tokens = estimate_anthropic_value_attachment_tokens(&req.system)
+        .saturating_add(
+            req.messages
+                .iter()
+                .map(|m| estimate_anthropic_value_attachment_tokens(&m.content))
+                .sum::<u64>(),
+        );
+    let input_tokens = estimate_tokens(&prompt_for_count).saturating_add(attachment_tokens);
     Json(json!({ "input_tokens": input_tokens })).into_response()
+}
+
+fn is_text_like_media_type(media_type: &str) -> bool {
+    let base = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/csv"
+                | "application/toml"
+        )
+}
+
+/// Estimate input tokens contributed by Anthropic multimodal blocks (`document` and `image`,
+/// including those nested inside `tool_result.content`) without altering the text prompt sent
+/// to Gemini Web.
+fn estimate_anthropic_value_attachment_tokens(val: &Value) -> u64 {
+    let Some(items) = val.as_array() else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for item in items {
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "document" => {
+                if let Some(title) = item.get("title").and_then(|v| v.as_str()) {
+                    total = total.saturating_add(estimate_tokens(title));
+                }
+                if let Some(ctx) = item.get("context").and_then(|v| v.as_str()) {
+                    total = total.saturating_add(estimate_tokens(ctx));
+                }
+                if let Some(source) = item.get("source").and_then(|v| v.as_object()) {
+                    let src_type = source.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match src_type {
+                        "text" => {
+                            if let Some(data) = source.get("data").and_then(|v| v.as_str()) {
+                                total = total.saturating_add(estimate_tokens(data));
+                            }
+                        }
+                        "content" => {
+                            if let Some(inner) = source.get("content") {
+                                total = total
+                                    .saturating_add(estimate_tokens(&extract_text_content(inner)))
+                                    .saturating_add(estimate_anthropic_value_attachment_tokens(inner));
+                            }
+                        }
+                        "base64" => {
+                            let media_type = source
+                                .get("media_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let raw_b64 = source
+                                .get("data")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !raw_b64.is_empty() {
+                                if let Ok(bytes) = decode_base64_strict(
+                                    raw_b64,
+                                    MAX_SINGLE_ATTACHMENT_BYTES,
+                                ) {
+                                    if is_text_like_media_type(media_type) {
+                                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                                            total = total.saturating_add(estimate_tokens(text));
+                                        } else {
+                                            total = total.saturating_add(
+                                                ((bytes.len() as u64) + 3)
+                                                    .saturating_div(4)
+                                                    .max(1),
+                                            );
+                                        }
+                                    } else {
+                                        total = total.saturating_add(
+                                            ((bytes.len() as u64) + 3)
+                                                .saturating_div(4)
+                                                .max(1),
+                                        );
+                                    }
+                                } else {
+                                    let approx_bytes = (raw_b64.len() as u64 * 3) / 4;
+                                    total = total.saturating_add(
+                                        approx_bytes.saturating_add(3).saturating_div(4).max(1),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "image" => {
+                if let Some(source) = item.get("source").and_then(|v| v.as_object()) {
+                    if source.get("type").and_then(|v| v.as_str()) == Some("base64") {
+                        let raw_b64 = source
+                            .get("data")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !raw_b64.is_empty() {
+                            let decoded_len = decode_base64_strict(
+                                raw_b64,
+                                MAX_SINGLE_ATTACHMENT_BYTES,
+                            )
+                            .map(|b| b.len() as u64)
+                            .unwrap_or_else(|_| (raw_b64.len() as u64 * 3) / 4);
+                            total = total.saturating_add(decoded_len.saturating_div(64).max(85));
+                        }
+                    }
+                }
+            }
+            "tool_result" => {
+                if let Some(inner) = item.get("content") {
+                    total = total.saturating_add(estimate_anthropic_value_attachment_tokens(inner));
+                }
+            }
+            _ => {}
+        }
+    }
+    total
 }
 
 async fn anthropic_messages(
@@ -4570,6 +4707,37 @@ mod tests {
         let json_tools: Value =
             serde_json::from_str(ok_tools.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
         assert!(json_tools["input_tokens"].as_u64().unwrap_or(0) > tokens);
+
+        // 5. Pure text document block (no system, no text block) yields positive tokens and scales with body
+        let pure_doc_short = r#"{"model":"claude-3-7-sonnet","messages":[{"role":"user","content":[{"type":"document","title":"pure.txt","source":{"type":"text","media_type":"text/plain","data":"pure text doc without prompt"}}]}]}"#;
+        let pure_doc_long = format!(
+            r#"{{"model":"claude-3-7-sonnet","messages":[{{"role":"user","content":[{{"type":"document","title":"pure.txt","source":{{"type":"text","media_type":"text/plain","data":"{}"}}}}]}}]}}"#,
+            "pure text doc without prompt ".repeat(40)
+        );
+        let resp_short = send_raw(format!(
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: test-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            pure_doc_short.len(),
+            pure_doc_short
+        ))
+        .await;
+        let short_v: Value =
+            serde_json::from_str(resp_short.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        let short_tokens = short_v["input_tokens"].as_u64().unwrap_or(0);
+        assert!(short_tokens > 0, "pure document must not return 0 tokens: {short_v}");
+
+        let resp_long = send_raw(format!(
+            "POST /messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: test-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            pure_doc_long.len(),
+            pure_doc_long
+        ))
+        .await;
+        let long_v: Value =
+            serde_json::from_str(resp_long.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        let long_tokens = long_v["input_tokens"].as_u64().unwrap_or(0);
+        assert!(
+            long_tokens > short_tokens,
+            "growing document text must increase tokens: short={short_tokens}, long={long_tokens}"
+        );
 
         server.abort();
     }

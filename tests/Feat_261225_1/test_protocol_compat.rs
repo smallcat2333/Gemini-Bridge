@@ -5030,3 +5030,216 @@ async fn tt154_ac4_multimodal_with_required_single_nested_function_and_include_r
         resp_off.body
     );
 }
+
+#[tokio::test]
+async fn p1_r5_count_tokens_pure_document_and_growth_on_both_routes() {
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let (cdp_port, _cdp) = spawn_mock_cdp(state.clone()).await;
+    let server = spawn_bridge(Some("r5-secret"), cdp_port, 1).await;
+
+    let count_on = |path: &'static str, body: String| {
+        let port = server.port;
+        async move {
+            let resp = raw_http(
+                port,
+                "POST",
+                path,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("x-api-key", "r5-secret"),
+                    ("Origin", "https://browser-sdk.example.com"),
+                ],
+                Some(&body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status, 200, "POST {} failed: {}", path, resp.body);
+            assert_cors_headers(&resp, &format!("POST {} r5", path));
+            let v: Value = serde_json::from_str(&resp.body).unwrap();
+            v["input_tokens"].as_u64().unwrap_or(0)
+        }
+    };
+
+    // 1. Pure text document (NO system, NO text block) — short vs long on BOTH count_tokens routes
+    let pure_doc_short = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "document",
+                "title": "pure.txt",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "pure text doc without prompt"
+                }
+            }]
+        }]
+    })
+    .to_string();
+
+    let pure_doc_no_title = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "document",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "untitled document body only"
+                }
+            }]
+        }]
+    })
+    .to_string();
+
+    let pure_doc_long = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "document",
+                "title": "pure.txt",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "pure text doc without prompt — 附加更多中文与英文规格说明段落。".repeat(30)
+                }
+            }]
+        }]
+    })
+    .to_string();
+
+    let v1_short = count_on("/v1/messages/count_tokens", pure_doc_short.clone()).await;
+    let alias_short = count_on("/messages/count_tokens", pure_doc_short).await;
+    assert!(v1_short > 0, "Pure text document must return positive input_tokens, got 0");
+    assert_eq!(v1_short, alias_short, "Both count_tokens routes must agree for pure document");
+
+    let v1_no_title = count_on("/v1/messages/count_tokens", pure_doc_no_title.clone()).await;
+    let alias_no_title = count_on("/messages/count_tokens", pure_doc_no_title).await;
+    assert!(v1_no_title > 0, "Untitled pure text document must return positive input_tokens");
+    assert_eq!(v1_no_title, alias_no_title);
+
+    let v1_long = count_on("/v1/messages/count_tokens", pure_doc_long.clone()).await;
+    let alias_long = count_on("/messages/count_tokens", pure_doc_long).await;
+    assert_eq!(v1_long, alias_long);
+    assert!(
+        v1_long > v1_short,
+        "Growing pure document body must increase input_tokens: short={} long={}",
+        v1_short,
+        v1_long
+    );
+
+    // 2. Text prompt + document must exceed text prompt alone and scale with document body
+    let text_only = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Summarize this"}]}]
+    })
+    .to_string();
+    let text_plus_doc = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this"},
+                {
+                    "type": "document",
+                    "title": "notes.md",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/markdown",
+                        "data": "Section 1: architecture overview and detailed context for budget calculation."
+                    }
+                }
+            ]
+        }]
+    })
+    .to_string();
+    let text_plus_bigger_doc = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this"},
+                {
+                    "type": "document",
+                    "title": "notes.md",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/markdown",
+                        "data": "Section 1: architecture overview and detailed context for budget calculation. ".repeat(20)
+                    }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let t_only = count_on("/v1/messages/count_tokens", text_only).await;
+    let t_doc = count_on("/v1/messages/count_tokens", text_plus_doc.clone()).await;
+    let t_doc_alias = count_on("/messages/count_tokens", text_plus_doc).await;
+    let t_big = count_on("/v1/messages/count_tokens", text_plus_bigger_doc.clone()).await;
+    let t_big_alias = count_on("/messages/count_tokens", text_plus_bigger_doc).await;
+    assert_eq!(t_doc, t_doc_alias);
+    assert_eq!(t_big, t_big_alias);
+    assert!(
+        t_doc > t_only && t_big > t_doc,
+        "Expected t_only ({}) < t_doc ({}) < t_big ({})",
+        t_only,
+        t_doc,
+        t_big
+    );
+
+    // 3. Pure base64 document (text/plain and application/pdf) must also return positive & growing counts
+    let b64_text_short = "aGVsbG8gd29ybGQ="; // "hello world"
+    let b64_text_long = "aGVsbG8gd29ybGQgZnJvbSBhIG11Y2ggbG9uZ2VyIGJhc2U2NCB0ZXh0IGRvY3VtZW50IHdpdGggcGxlbnR5IG9mIHdvcmRzIGZvciB0b2tlbiBjb3VudGluZw==";
+    let make_b64_doc = |media: &str, data: &str| {
+        json!({
+            "model": "claude-3-7-sonnet",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media,
+                        "data": data
+                    }
+                }]
+            }]
+        })
+        .to_string()
+    };
+    let b64_s = count_on("/v1/messages/count_tokens", make_b64_doc("text/plain", b64_text_short)).await;
+    let b64_l = count_on("/messages/count_tokens", make_b64_doc("text/plain", b64_text_long)).await;
+    assert!(b64_s > 0 && b64_l > b64_s, "Expected 0 < b64_s ({}) < b64_l ({})", b64_s, b64_l);
+
+    let pdf_s = count_on("/v1/messages/count_tokens", make_b64_doc("application/pdf", TT154_TINY_PDF_B64)).await;
+    let pdf_l = count_on("/messages/count_tokens", make_b64_doc("application/pdf", &TT154_TINY_PDF_B64.repeat(4))).await;
+    assert!(pdf_s > 0 && pdf_l > pdf_s, "Expected 0 < pdf_s ({}) < pdf_l ({})", pdf_s, pdf_l);
+
+    // 4. Document nested inside tool_result must also be included in input_tokens
+    let tr_plain = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "read", "input": {"path": "a.txt"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": [{"type": "text", "text": "ok"}]}]}
+        ]
+    })
+    .to_string();
+    let tr_with_doc = json!({
+        "model": "claude-3-7-sonnet",
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "read", "input": {"path": "a.txt"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Nested tool result document body with substantial content for token budgeting."}}
+            ]}]}
+        ]
+    })
+    .to_string();
+    let tr_p = count_on("/v1/messages/count_tokens", tr_plain).await;
+    let tr_d = count_on("/v1/messages/count_tokens", tr_with_doc).await;
+    assert!(tr_d > tr_p, "tool_result nested document must increase tokens: plain={} with_doc={}", tr_p, tr_d);
+}
