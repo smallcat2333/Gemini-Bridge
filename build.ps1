@@ -2,7 +2,10 @@
     [switch]$DebugBuild,
     [switch]$KeepGateway,
     [switch]$RestartGateway,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$Remote,
+    [switch]$Local,
+    [string]$RemoteHost
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,34 +96,72 @@ function Install-StagedBinary {
 Remove-StaleSwapFiles -Directory $runDir
 
 # 1. 在独立持久化目录编译 gemini-bridge 与 Tauri Harness，全程不中断现有运行实例
-$buildSw = [Diagnostics.Stopwatch]::StartNew()
-
-$sandboxCargoArgs = @()
-if ($env:GEMINI_WORKSPACE_DIR) {
-    $sandboxCargoArgs += @('--offline', '--config', "build.rustc-wrapper=''")
+$rbuildCfgPath = if ((Test-Path Env:RBUILD_CONFIG) -and $env:RBUILD_CONFIG) { $env:RBUILD_CONFIG } else { Join-Path $HOME '.config\remote-build\config.json' }
+$rbuildCfg = $null
+if (Test-Path -LiteralPath $rbuildCfgPath) {
+    try { $rbuildCfg = Get-Content -LiteralPath $rbuildCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $rbuildCfg = $null }
+}
+$useRemote = $false
+if ($Remote) {
+    $useRemote = $true
+} elseif (-not $Local -and ($env:RBUILD_IN_REMOTE -ne '1') -and $rbuildCfg -and $rbuildCfg.PSObject.Properties['autoRemote'] -and $rbuildCfg.autoRemote) {
+    $useRemote = $true
+    Write-Host '[autoRemote] 自动分流至远程构建机（传 -Local 可强制本机编译）' -ForegroundColor DarkCyan
 }
 
-$bridgeArgs = @('build')
-if (-not $DebugBuild) { $bridgeArgs += '--release' }
-$bridgeArgs += @(
-    '--target-dir', $stageTargetRoot,
-    '--bin', 'gemini-bridge',
-    '--manifest-path', (Join-Path $root 'Cargo.toml')
-) + $sandboxCargoArgs
-Write-Host "[1/2] Building gemini-bridge ($label) into target\build-stage ..." -ForegroundColor Cyan
-& cargo @bridgeArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$buildSw = [Diagnostics.Stopwatch]::StartNew()
 
-$harnessArgs = @('build')
-if (-not $DebugBuild) { $harnessArgs += '--release' }
-$harnessArgs += @(
-    '--target-dir', $stageTargetRoot,
-    '--bin', 'gemini-bridge-harness',
-    '--manifest-path', (Join-Path $root 'harness\src-tauri\Cargo.toml')
-) + $sandboxCargoArgs
-Write-Host "[2/2] Building gemini-bridge-harness ($label) into target\build-stage ..." -ForegroundColor Cyan
-& cargo @harnessArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($useRemote) {
+    if (-not $rbuildCfg) {
+        Write-Error "未找到远程构建配置：$rbuildCfgPath（请先配置 ~/.config/remote-build/config.json）"
+        exit 1
+    }
+    $rbuildPy = $rbuildCfg.enginePath
+    if ([string]::IsNullOrWhiteSpace($rbuildPy) -or -not (Test-Path -LiteralPath $rbuildPy)) {
+        Write-Error "未找到远程构建引擎：$rbuildPy"
+        exit 1
+    }
+    $relArg = if ($DebugBuild) { '' } else { '--release ' }
+    $remotePwsh = "cargo build ${relArg}--bin gemini-bridge --manifest-path Cargo.toml; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; cargo build ${relArg}--bin gemini-bridge-harness --manifest-path harness/src-tauri/Cargo.toml; exit `$LASTEXITCODE"
+    $rbuildArgs = @($rbuildPy)
+    if ($RemoteHost) { $rbuildArgs += @('--host', $RemoteHost) }
+    $rbuildArgs += @(
+        'exec', '--cwd', $root, '--slot', 'release-stage',
+        '--pull', "{TARGET_DIR}\$profileDir\gemini-bridge.exe=$stageBridge",
+        '--pull', "{TARGET_DIR}\$profileDir\gemini-bridge-harness.exe=$stageHarness",
+        '--pwsh', $remotePwsh
+    )
+    Write-Host "== 远程构建模式：gemini-bridge + gemini-bridge-harness ($label) ==" -ForegroundColor Cyan
+    & python @rbuildArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    $sandboxCargoArgs = @()
+    if ($env:GEMINI_WORKSPACE_DIR) {
+        $sandboxCargoArgs += @('--offline', '--config', "build.rustc-wrapper=''")
+    }
+
+    $bridgeArgs = @('build')
+    if (-not $DebugBuild) { $bridgeArgs += '--release' }
+    $bridgeArgs += @(
+        '--target-dir', $stageTargetRoot,
+        '--bin', 'gemini-bridge',
+        '--manifest-path', (Join-Path $root 'Cargo.toml')
+    ) + $sandboxCargoArgs
+    Write-Host "[1/2] Building gemini-bridge ($label) into target\build-stage ..." -ForegroundColor Cyan
+    & cargo @bridgeArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $harnessArgs = @('build')
+    if (-not $DebugBuild) { $harnessArgs += '--release' }
+    $harnessArgs += @(
+        '--target-dir', $stageTargetRoot,
+        '--bin', 'gemini-bridge-harness',
+        '--manifest-path', (Join-Path $root 'harness\src-tauri\Cargo.toml')
+    ) + $sandboxCargoArgs
+    Write-Host "[2/2] Building gemini-bridge-harness ($label) into target\build-stage ..." -ForegroundColor Cyan
+    & cargo @harnessArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 $buildSw.Stop()
 
