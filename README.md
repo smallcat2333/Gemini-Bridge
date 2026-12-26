@@ -54,9 +54,11 @@ cargo test
 ## 关键管理接口
 
 - `GET /api/status`：网关运行指标、CDP 宿主类型、任务模式校验状态、权限模式统计与 Magpie 账本状态。
-- `GET /api/permissions`：查看当前权限策略、累计自动放行/跳过次数、待决投射队列与最近 100 条代点审计记录。
-- `POST /api/permissions/mode`：运行期 0ms 热切换权限策略（`bypass` | `deny` | `fail_fast` | `project`）。
-- `POST /api/permissions/:id/decision`：对 `project` 模式下挂起的权限请求提交远程审批（`allow` | `skip`）。
+- `GET /api/events`：管理 SSE 实时事件流（兼容 API Key 鉴权、`Last-Event-ID` 断线重连与全量 `snapshot` 同步，实时推送待审批、决策结算与规则变更）。
+- `GET /api/permissions`：查看当前权限策略、超时配置、累计放行/跳过次数、待决审批队列、规则表与近期审计记录。
+- `POST /api/permissions/mode` / `POST /api/permissions/config`：运行期 0ms 热切换权限策略（`bypass` | `deny` | `fail_fast` | `project`）与 `project` 超时自动策略（5~600s、`skip` | `block`）。
+- `POST /api/permissions/:id/decision`：对 `project` 模式下挂起的权限请求提交审批（`allow` | `skip`，支持原因与顺带沉淀规则）。
+- `GET/POST/PUT/DELETE /api/permissions/rules`、`GET/DELETE /api/permissions/audit`、`POST /api/permissions/simulate`：目录/操作类型规则表原子持久化 CRUD、历史审计多维筛选清空与离线模拟演练。
 - `POST /api/thinking`：运行期 0ms 热切换默认思考强度（`auto` | `low` | `medium` | `high`，支持任务模式协议层 Protobuf 直注）。
 - `GET /api/pi/status` / `POST /api/pi/install`：检测与一键无损写入 Pi Agent `gemini-bridge` 模型配置。
 - `GET /api/accounts` / `POST /api/quota/check`：多账号槽位管理、自动接力开关与模型配额探测。
@@ -64,6 +66,7 @@ cargo test
 
 ## 版本记录
 
+- **2026-12-25（Feat_261225_5 权限人工审批闭环与审计中心）**：新增 `GET /api/events` 管理 SSE 事件流（兼容 API Key 鉴权与 `Last-Event-ID` 断线重连）；补齐 `project` 模式审批超时自动处理、目录/操作类型规则表原子持久化 CRUD 与严格路径安全校验、多维筛选审计中心及桌面端「权限审批 & 审计」标签页、跨页悬浮待审批弹窗与系统通知提醒。
 - **2026-12-25（Feat_261225_4 多账号智能调度与限额巡检）**：实现账号冷却与分模型受限状态的同目录原子持久化与重启恢复（兼容 v1）；新增顺序接力、按模型分流、负载均衡三种多账号调度策略与低频主动限额巡检后台调度（复用空闲热标签页防闪烁、支持配额耗尽/受限/恢复告警与已读）；升级桌面控制台多账号面板并全面兼容 `--api-key` 鉴权。
 - **2026-12-25（Feat_261225_3 多模态图片与文档输入打通）**：打通 OpenAI/Anthropic 双协议 base64 图片与文档输入解析、校验、CDP 多文件上传与自动清理（64MB 限流、拒公网外链、Trace 脱敏）；升级 Pi 接入配置为 `text+image`；桌面与内置控制台 Playground 支持粘贴/选择/拖放图片与文档自测。
 - **0.2.3**：新增 Pi Agent 无损一键接入（`pi-install` 子命令、`/api/pi/*` 接口与 Harness「接入 Pi」开关）及真实执行模型/线级思考强度向 Flow Coding / Magpie HUD 的精确回传；新增 DOM 进度停滞看门狗与页内自动停止自愈重试（`--stall-timeout`）；支持对话模式与任务模式统一通过协议层 `/v1/processSession` Protobuf 直注切换思考强度（`POST /api/thinking` 热切换）。
@@ -87,3 +90,4 @@ cargo test
 | Feat_261225_2 | 控制台缺陷修复与多客户端一键接入 | 已关闭 | 修复 Pi 接入误报与 Box::leak、补齐 API Key 透传、托盘驻留与单实例、多客户端接入中心及流水筛选重放（RV424 R6 修复后独立盲测 TT166 全绿通过，§4.2 用户跳过确认后提交 R7 关闭候选） |
 | Feat_261225_3 | 多模态图片与文档输入打通 | 已关闭 | 双协议多模态图片/文档落盘上传清理、Pi text+image 原子写入与 Playground 贴图自测已完成，RV399 R3 修复后 TT145 独立复测全过（§4.2 真机项用户跳过接受遗留），已提交 R4 关闭候选待终审合并 |
 | Feat_261225_4 | 多账号智能调度与限额巡检 | 已关闭 | 完成冷却与受限模型原子持久化及重启恢复、顺序接力/按模型分流/负载均衡策略、低频主动限额巡检与告警及控制台多账号面板升级；RV443 R2 修复与 TT191 缺陷闭环后 TT194 独立复测 0 缺陷全绿，§4.2 沿用用户跳过确认并提交 R3 关闭候选待终审合入 |
+| Feat_261225_5 | 权限人工审批闭环与审计中心 | 已关闭 | 已完成权限人工审批闭环与审计中心并全量修复 RV438 R1~RV454 R5 与 TT192~TT206 全部缺陷，TT208 第 4 轮独立盲测全绿通过（双端零 warning、Rust 104+9、API/SSE AC1-AC4、安全与目录分类对抗 298/298、Playwright UI 30/30，0 缺陷；§4.2 真机项用户跳过接受遗留），已提交 R6 关闭候选待终审合入 |

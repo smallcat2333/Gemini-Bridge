@@ -9,7 +9,11 @@ use crate::web::multimodal::{
     materialize_attachments, AttachmentBatch, MultimodalError, PendingAttachment,
     GATEWAY_BODY_LIMIT_BYTES, MAX_SINGLE_ATTACHMENT_BYTES,
 };
-use crate::web::permissions::{PermissionAuditEntry, PermissionDecision, PermissionMode};
+use crate::web::permissions::{
+    build_permission_prompt, is_clean_folder_item, parse_strict_folder_grant,
+    validate_exact_command_text, PermissionAuditEntry, PermissionAuditFilter, PermissionDecision,
+    PermissionKind, PermissionMode, PermissionRuleInput, TimeoutAction,
+};
 use crate::web::pi_config::{
     inspect_claude_code, inspect_pi_provider, install_claude_code, install_pi_provider,
 };
@@ -27,7 +31,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
@@ -155,7 +159,7 @@ fn resolve_allow_headers(req_headers: &HeaderMap) -> HeaderValue {
         .and_then(|s| HeaderValue::from_str(s).ok())
         .unwrap_or_else(|| {
             HeaderValue::from_static(
-                "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, x-session-id, x-session-affinity, x-gemini-mode, x-gemini-thinking, x-gemini-permission-mode, x-gemini-account, x-gemini-include-thoughts, x-thinking-level, x-reasoning-effort",
+                "Authorization, Content-Type, x-api-key, Last-Event-ID, anthropic-version, anthropic-beta, x-session-id, x-session-affinity, x-gemini-mode, x-gemini-thinking, x-gemini-permission-mode, x-gemini-account, x-gemini-include-thoughts, x-thinking-level, x-reasoning-effort",
             )
         })
 }
@@ -282,8 +286,23 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
         )
         .route("/api/quota/patrol/run", post(run_quota_patrol_handler))
         .route("/api/quota/alerts/ack", post(ack_quota_alerts_handler))
+        .route("/api/events", get(management_events_handler))
         .route("/api/permissions", get(list_permissions_handler))
         .route("/api/permissions/mode", post(set_permission_mode_handler))
+        .route("/api/permissions/config", post(set_permission_config_handler))
+        .route(
+            "/api/permissions/rules",
+            get(list_permission_rules_handler).post(create_permission_rule_handler),
+        )
+        .route(
+            "/api/permissions/rules/:id",
+            put(update_permission_rule_handler).delete(delete_permission_rule_handler),
+        )
+        .route(
+            "/api/permissions/audit",
+            get(list_permission_audit_handler).delete(clear_permission_audit_handler),
+        )
+        .route("/api/permissions/simulate", post(simulate_permission_handler))
         .route("/api/permissions/:id/decision", post(decide_permission_handler))
         .route("/api/thinking", post(set_thinking_level_handler))
         .route("/api/temp-chat", post(set_temp_chat_handler))
@@ -866,18 +885,540 @@ async fn list_permissions_handler(
         return resp;
     }
     let broker = state.pool.permission_broker();
+    let last_event_id = broker.current_event_seq();
     let pending = broker.list_pending().await;
     let audit = broker.list_audit().await;
+    let rules = broker.list_rules_sync();
+    let audit_total = audit.len();
     Json(json!({
+        "ok": true,
         "status": "ok",
         "permission_mode": broker.current_mode().as_str(),
+        "project_timeout_secs": broker.project_timeout_secs(),
+        "timeout_action": broker.timeout_action().as_str(),
         "auto_approved_total": broker.auto_approved_total.load(std::sync::atomic::Ordering::Relaxed),
         "auto_skipped_total": broker.auto_skipped_total.load(std::sync::atomic::Ordering::Relaxed),
         "pending": pending,
         "audit": audit,
+        "audit_total": audit_total,
+        "rules": rules,
+        "last_event_id": last_event_id,
         "ts": now_unix_ts()
     }))
     .into_response()
+}
+
+async fn management_events_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+
+    // Reconnect clients may send Last-Event-ID; we immediately deliver an authoritative
+    // full `snapshot` captured AFTER subscribing to the broadcast channel so no pending
+    // item can be dropped between snapshot and live stream, and resolved items are never
+    // resurrected by replaying stale historical events after the snapshot.
+    let _last_event_id_header = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let broker = Arc::clone(state.pool.permission_broker());
+    let (snapshot_seq, snapshot_payload, rx) = broker.subscribe_with_snapshot();
+
+    let mut initial: VecDeque<Event> = VecDeque::new();
+    let mut snap_event = Event::default()
+        .retry(Duration::from_secs(3))
+        .event("snapshot")
+        .data(snapshot_payload.to_string());
+    if snapshot_seq > 0 {
+        snap_event = snap_event.id(snapshot_seq.to_string());
+    }
+    initial.push_back(snap_event);
+
+    struct MgmtSseState {
+        broker: Arc<crate::web::permissions::PermissionBroker>,
+        rx: tokio::sync::broadcast::Receiver<crate::web::permissions::ManagementEvent>,
+        initial: VecDeque<Event>,
+        last_seq: u64,
+    }
+
+    let sse_stream = stream::unfold(
+        MgmtSseState {
+            broker,
+            rx,
+            initial,
+            last_seq: snapshot_seq,
+        },
+        |mut st| async move {
+            if let Some(ev) = st.initial.pop_front() {
+                return Some((Ok::<Event, Infallible>(ev), st));
+            }
+            loop {
+                match st.rx.recv().await {
+                    Ok(ev) => {
+                        if ev.seq <= st.last_seq {
+                            continue;
+                        }
+                        st.last_seq = ev.seq;
+                        let sse_ev = Event::default()
+                            .id(ev.seq.to_string())
+                            .event(ev.event)
+                            .data(ev.data.to_string());
+                        return Some((Ok::<Event, Infallible>(sse_ev), st));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let (new_seq, mut snap, new_rx) = st.broker.subscribe_with_snapshot();
+                        if let Some(obj) = snap.as_object_mut() {
+                            obj.insert("lagged_skipped".to_string(), json!(skipped));
+                        }
+                        st.rx = new_rx;
+                        st.last_seq = st.last_seq.max(new_seq);
+                        let mut sse_ev = Event::default().event("snapshot").data(snap.to_string());
+                        if st.last_seq > 0 {
+                            sse_ev = sse_ev.id(st.last_seq.to_string());
+                        }
+                        return Some((Ok::<Event, Infallible>(sse_ev), st));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    let mut resp = Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPermissionConfigBody {
+    #[serde(default)]
+    project_timeout_secs: Option<u64>,
+    #[serde(default)]
+    timeout_action: Option<String>,
+}
+
+async fn set_permission_config_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SetPermissionConfigBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let parsed_action = match body.timeout_action.as_deref() {
+        None => None,
+        Some(raw) => match TimeoutAction::parse_str(raw) {
+            Some(act) => Some(act),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "message": format!("Unsupported timeout_action '{}' (expected skip | block)", raw) } })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    match state
+        .pool
+        .permission_broker()
+        .set_project_config(body.project_timeout_secs, parsed_action)
+    {
+        Ok((secs, act)) => Json(json!({
+            "ok": true,
+            "status": "ok",
+            "project_timeout_secs": secs,
+            "timeout_action": act.as_str(),
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_permission_rules_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let rules = state.pool.permission_broker().list_rules_sync();
+    let total = rules.len();
+    Json(json!({
+        "ok": true,
+        "status": "ok",
+        "total": total,
+        "rules": rules,
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+async fn create_permission_rule_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<PermissionRuleInput>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.permission_broker().create_rule(body).await {
+        Ok(rule) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "ok": true,
+                "status": "ok",
+                "rule": rule,
+                "ts": now_unix_ts()
+            })),
+        )
+            .into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_permission_rule_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PermissionRuleInput>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.permission_broker().update_rule(&id, body).await {
+        Ok(Some(rule)) => Json(json!({
+            "ok": true,
+            "status": "ok",
+            "rule": rule,
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "message": format!("Permission rule '{}' not found", id) } })),
+        )
+            .into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_permission_rule_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.permission_broker().delete_rule(&id).await {
+        Ok(true) => Json(json!({
+            "ok": true,
+            "status": "ok",
+            "id": id,
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "message": format!("Permission rule '{}' not found", id) } })),
+        )
+            .into_response(),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AuditQueryParams {
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_permission_audit_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQueryParams>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let filter = PermissionAuditFilter {
+        decision: query.decision,
+        kind: query.kind,
+        source: query.source,
+        mode: query.mode,
+        query: query.q,
+        limit: query.limit,
+    };
+    let (total, filtered, items) = state.pool.permission_broker().query_audit(&filter);
+    Json(json!({
+        "ok": true,
+        "status": "ok",
+        "total": total,
+        "filtered": filtered,
+        "items": items,
+        "ts": now_unix_ts()
+    }))
+    .into_response()
+}
+
+async fn clear_permission_audit_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    match state.pool.permission_broker().clear_audit().await {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "status": "ok",
+            "ts": now_unix_ts()
+        }))
+        .into_response(),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": { "message": msg }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SimulatePermissionBody {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+    #[serde(default)]
+    session_key: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+async fn simulate_permission_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<SimulatePermissionBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, state.api_key.as_deref()) {
+        return resp;
+    }
+    let broker = Arc::clone(state.pool.permission_broker());
+    let mode = broker.current_mode();
+    let requested_kind = body
+        .kind
+        .as_deref()
+        .and_then(PermissionKind::parse_str);
+
+    let title = body.title.unwrap_or_else(|| match requested_kind {
+        Some(PermissionKind::RunCommand) => "命令执行确认".to_string(),
+        Some(PermissionKind::WorkspaceAction) => "工作区操作确认".to_string(),
+        _ => "关联文件夹".to_string(),
+    });
+    let summary = body.summary.unwrap_or_else(|| match requested_kind {
+        Some(PermissionKind::RunCommand) => {
+            "运行本地命令：cargo check --all-targets".to_string()
+        }
+        Some(PermissionKind::WorkspaceAction) => {
+            "向外部联系人发送工作区摘要邮件".to_string()
+        }
+        _ => "允许访问以下文件夹： • E:\\Project\\GitHub\\smallcat\\gemini-bridge".to_string(),
+    });
+
+    let mut prompt = build_permission_prompt(
+        0,
+        body.session_key.or_else(|| Some("sim-console".to_string())),
+        "simulated-tab",
+        title,
+        summary,
+        "允许".to_string(),
+        "跳过".to_string(),
+    );
+    if let Some(k) = requested_kind {
+        prompt.kind = k;
+    }
+    if let Some(explicit_targets) = body.targets {
+        if explicit_targets
+            .iter()
+            .any(|t| t.chars().any(|c| c == '\0' || (c as u32) < 0x20))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "message": "模拟目标路径包含非法控制字符" } })),
+            )
+                .into_response();
+        }
+        prompt.targets = explicit_targets;
+    }
+    prompt.simulated = true;
+    prompt.command_context_verified = true;
+    if let Some(secs) = body.timeout_secs {
+        prompt.timeout_secs = secs;
+    }
+
+    let needs_suspend = mode == PermissionMode::Project
+        && match broker.evaluate_rules(&prompt) {
+            Some(r) => r.action == crate::web::permissions::PermissionRuleAction::Ask,
+            None => true,
+        };
+
+    if needs_suspend {
+        let prompt_id = prompt.id.clone();
+        let wait_secs = if prompt.timeout_secs > 0 {
+            prompt.timeout_secs.clamp(
+                crate::web::permissions::MIN_PROJECT_TIMEOUT_SECS,
+                crate::web::permissions::MAX_PROJECT_TIMEOUT_SECS,
+            )
+        } else {
+            broker.project_timeout_secs()
+        };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        let broker_bg = Arc::clone(&broker);
+        let prompt_bg = prompt.clone();
+        tokio::spawn(async move {
+            match broker_bg
+                .resolve_detailed(PermissionMode::Project, prompt_bg.clone(), deadline)
+                .await
+            {
+                Ok(res) => {
+                    let audit = PermissionAuditEntry {
+                        id: prompt_bg.id.clone(),
+                        ts: now_unix_ts(),
+                        session_key: prompt_bg.session_key.clone(),
+                        mode: PermissionMode::Project.as_str().to_string(),
+                        decision: res.decision.as_str().to_string(),
+                        kind: prompt_bg.kind.as_str().to_string(),
+                        title: prompt_bg.title.clone(),
+                        summary: prompt_bg.summary.clone(),
+                        targets: prompt_bg.targets.clone(),
+                        click_method: "simulated".to_string(),
+                        decision_source: res.decision_source,
+                        reason: res.reason,
+                        matched_rule_id: res.matched_rule_id,
+                        matched_rule_name: res.matched_rule_name,
+                        duration_ms: Some(res.duration_ms),
+                    };
+                    broker_bg.record_audit(audit).await;
+                }
+                Err(_) => {}
+            }
+        });
+
+        let mut live_prompt = None;
+        for _ in 0..40 {
+            if let Some(p) = broker.get_pending_prompt(&prompt_id) {
+                live_prompt = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        return Json(json!({
+            "ok": true,
+            "status": "ok",
+            "pending": true,
+            "prompt": live_prompt.unwrap_or(prompt),
+            "ts": now_unix_ts()
+        }))
+        .into_response();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    match broker.resolve_detailed(mode, prompt.clone(), deadline).await {
+        Ok(res) => {
+            let audit = PermissionAuditEntry {
+                id: prompt.id.clone(),
+                ts: now_unix_ts(),
+                session_key: prompt.session_key.clone(),
+                mode: mode.as_str().to_string(),
+                decision: res.decision.as_str().to_string(),
+                kind: prompt.kind.as_str().to_string(),
+                title: prompt.title.clone(),
+                summary: prompt.summary.clone(),
+                targets: prompt.targets.clone(),
+                click_method: "simulated".to_string(),
+                decision_source: res.decision_source.clone(),
+                reason: res.reason.clone(),
+                matched_rule_id: res.matched_rule_id.clone(),
+                matched_rule_name: res.matched_rule_name.clone(),
+                duration_ms: Some(res.duration_ms),
+            };
+            broker.record_audit(audit.clone()).await;
+            Json(json!({
+                "ok": true,
+                "status": "ok",
+                "pending": false,
+                "decision": res.decision.as_str(),
+                "decision_source": res.decision_source,
+                "reason": res.reason,
+                "matched_rule_id": res.matched_rule_id,
+                "audit": audit,
+                "ts": now_unix_ts()
+            }))
+            .into_response()
+        }
+        Err(BridgeError::Blocked { reason, detail }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": { "code": "BLOCKED", "reason": reason, "message": detail }
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "message": err.to_string() } })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1082,8 +1623,22 @@ async fn claude_install_handler(
 }
 
 #[derive(Debug, Deserialize)]
+struct SaveRuleOption {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    priority: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct DecidePermissionBody {
     decision: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    save_rule: Option<SaveRuleOption>,
 }
 
 async fn decide_permission_handler(
@@ -1102,20 +1657,138 @@ async fn decide_permission_handler(
         )
             .into_response();
     };
-    let accepted = state
-        .pool
-        .permission_broker()
-        .submit_projected_decision(&id, dec)
+    let broker = state.pool.permission_broker();
+    let resolved_prompt = broker
+        .submit_projected_decision_with_reason(&id, dec, body.reason.clone())
         .await;
-    if accepted {
-        Json(json!({ "status": "ok", "id": id, "decision": dec.as_str() })).into_response()
-    } else {
-        (
+    let Some(prompt) = resolved_prompt else {
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": { "message": format!("Pending permission '{}' not found or already resolved", id) } })),
         )
-            .into_response()
+            .into_response();
+    };
+
+    let mut saved_rule = None;
+    let mut rule_error = None;
+    if let Some(opt) = body.save_rule {
+        let default_scope = match prompt.kind {
+            PermissionKind::ConnectFolders if !prompt.targets.is_empty() => "dir",
+            _ => "command",
+        };
+        let scope = opt
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_scope)
+            .to_ascii_lowercase();
+        let exact_summary_res: Result<String, String> = if !prompt.command_context_verified {
+            let reason_msg = if prompt.kind == PermissionKind::RunCommand {
+                "当前网页命令审批卡片缺少可确认的完整命令与工作目录上下文，拒绝自动沉淀规则，请继续人工审批"
+            } else {
+                "当前网页审批卡片缺少可确认的结构化操作上下文，拒绝自动沉淀规则，请继续人工审批或在规则表中手工配置"
+            };
+            Err(reason_msg.to_string())
+        } else {
+            validate_exact_command_text(&prompt.summary)
+        };
+        let rule_cond: Result<(Option<String>, Option<String>, bool), String> = match scope.as_str()
+        {
+            "dir" | "directory" | "path" => {
+                let first_target = prompt.targets.first().cloned().filter(|s| !s.trim().is_empty());
+                if prompt.kind == PermissionKind::RunCommand {
+                    if dec == PermissionDecision::Allow && prompt.targets.len() > 1 {
+                        Err("多目录命令审批无法自动沉淀单目录放行规则，请沿用人工审批或手工配置规则".to_string())
+                    } else {
+                        // Never broaden a command approval into a directory-only or substring rule.
+                        exact_summary_res.map(|cmd| (first_target, Some(cmd), true))
+                    }
+                } else if prompt.kind != PermissionKind::ConnectFolders
+                    || parse_strict_folder_grant(&prompt.title, &prompt.summary).is_none()
+                    || prompt.targets.iter().any(|t| !is_clean_folder_item(t))
+                {
+                    Err("当前审批请求并非明确的纯文件夹授权结构，拒绝沉淀为目录规则，请继续人工审批".to_string())
+                } else if !prompt.command_context_verified && !prompt.summary.contains('•') {
+                    Err("当前网页审批卡片缺少结构化文件夹清单，无法可靠沉淀目录规则，请继续人工审批".to_string())
+                } else if let Some(dir) = first_target {
+                    if dec == PermissionDecision::Allow && prompt.targets.len() > 1 {
+                        Err("多目录组合审批无法自动沉淀单目录放行规则，请在规则表中按需配置".to_string())
+                    } else {
+                        Ok((Some(dir), None, false))
+                    }
+                } else {
+                    Err("当前审批请求缺少有效目录路径，无法沉淀目录规则".to_string())
+                }
+            }
+            "command" | "summary" => {
+                if prompt.kind == PermissionKind::RunCommand
+                    && dec == PermissionDecision::Allow
+                    && prompt.targets.len() > 1
+                {
+                    Err("多目录命令审批无法自动沉淀放行规则，请沿用人工审批".to_string())
+                } else {
+                    exact_summary_res.map(|cmd| {
+                        let bound_dir = if prompt.kind == PermissionKind::RunCommand
+                            && prompt.targets.len() == 1
+                        {
+                            prompt.targets.first().cloned()
+                        } else {
+                            None
+                        };
+                        (bound_dir, Some(cmd), true)
+                    })
+                }
+            }
+            other => Err(format!(
+                "不支持的规则沉淀范围 '{}'（仅支持 dir | command）",
+                other
+            )),
+        };
+
+        match rule_cond {
+            Ok((path_prefix, command_pattern, exact_command))
+                if path_prefix.is_some() || command_pattern.is_some() =>
+            {
+                let input = PermissionRuleInput {
+                    id: None,
+                    name: opt.name,
+                    enabled: Some(true),
+                    priority: opt.priority.or(Some(50)),
+                    kind: Some(prompt.kind.as_str().to_string()),
+                    path_prefix,
+                    command_pattern,
+                    exact_command: Some(exact_command),
+                    action: dec.as_str().to_string(),
+                    reason: body
+                        .reason
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| Some("由人工审批卡片快捷沉淀".to_string())),
+                };
+                match broker.create_rule(input).await {
+                    Ok(rule) => saved_rule = Some(rule),
+                    Err(err) => rule_error = Some(err),
+                }
+            }
+            Ok(_) => {
+                rule_error = Some("拒绝沉淀缺少明确目录或关键词条件的宽泛规则".to_string());
+            }
+            Err(err) => {
+                rule_error = Some(err);
+            }
+        }
     }
+
+    Json(json!({
+        "ok": true,
+        "status": "ok",
+        "id": id,
+        "decision": dec.as_str(),
+        "saved_rule": saved_rule,
+        "rule_error": rule_error
+    }))
+    .into_response()
 }
 
 async fn list_sessions_handler(

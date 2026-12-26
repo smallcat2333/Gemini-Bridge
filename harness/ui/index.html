@@ -961,6 +961,112 @@
   @media (max-width: 960px) {
     .acc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
+  .nav-count.has-pending {
+    background: rgba(237, 193, 109, 0.24);
+    color: var(--warn);
+    border-color: rgba(237, 193, 109, 0.55);
+    font-weight: 600;
+  }
+  .perm-pending-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .perm-pending-card {
+    border: 1px solid rgba(237, 193, 109, 0.48);
+    background: rgba(237, 193, 109, 0.06);
+    border-radius: 10px;
+    padding: 13px 14px;
+  }
+  .perm-countdown-track {
+    height: 4px;
+    border-radius: 4px;
+    background: rgba(187, 201, 224, 0.14);
+    overflow: hidden;
+    margin: 9px 0 11px;
+  }
+  .perm-countdown-fill {
+    height: 100%;
+    background: var(--warn);
+    transition: width 0.25s linear;
+  }
+  .perm-targets-box {
+    margin: 8px 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(15, 17, 22, 0.5);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    word-break: break-all;
+  }
+  .perm-subtabs {
+    display: flex;
+    gap: 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .perm-subtab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 7px 2px 9px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+    border-radius: 0;
+  }
+  .perm-subtab:hover { color: var(--text); background: transparent; }
+  .perm-subtab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+  .perm-rule-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px;
+    padding: 12px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .perm-form-error {
+    color: var(--err);
+    font-size: 12.5px;
+    margin: -4px 0 10px;
+    display: none;
+  }
+  .perm-empty {
+    padding: 18px 12px;
+    text-align: center;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+  }
+  .perm-float-modal {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    width: min(468px, calc(100vw - 32px));
+    z-index: 80;
+    background: #1b202b;
+    border: 1px solid rgba(237, 193, 109, 0.62);
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+    display: none;
+  }
+  html[data-glass="true"] .perm-float-modal {
+    background: var(--glass-raised);
+    backdrop-filter: blur(22px) saturate(135%);
+  }
+  .perm-float-modal.show { display: block; }
+  .perm-table-wrap { width: 100%; overflow-x: auto; }
+  .perm-table-wrap table { min-width: 640px; }
+  .perm-num { font-variant-numeric: tabular-nums; }
 
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -979,6 +1085,10 @@
   </div>
   <button class="nav-btn active" onclick="switchTab('overview', this)">
     <span>状态总览 & 自检</span>
+  </button>
+  <button class="nav-btn" id="navPermissionsBtn" data-testid="nav-permissions-btn" onclick="switchTab('permissions', this)">
+    <span>权限审批 & 审计</span>
+    <span class="nav-count" id="navPermPendingCount">0</span>
   </button>
   <button class="nav-btn" id="navClientsBtn" data-testid="nav-clients-btn" onclick="switchTab('clients', this)">
     <span>客户端接入</span>
@@ -1014,7 +1124,7 @@
       <span class="pill" id="magpiePill" title="Flow Coding Magpie HUD 用量账本同步状态">HUD: -</span>
       <span class="pill" id="piPill" style="cursor:pointer;" onclick="installPiProvider()" title="点击一键将 gemini-bridge 注册进 ~/.pi/agent/models.json（供 Flow Coding Pi 后端调用并回传真实模型与强度）">Pi: -</span>
       <span class="pill" id="modePill">Chat Mode</span>
-      <span class="pill" id="permPill" title="Gemini 权限确认卡片策略（支持运行中零延迟热切换）">权限: Bypass</span>
+      <span class="pill" id="permPill" style="cursor:pointer;" onclick="switchTab('permissions', document.getElementById('navPermissionsBtn'))" title="Gemini 权限确认卡片策略（点击进入权限审批与审计中心）">权限: Bypass</span>
       <span class="pill" id="headlessPill">有头模式</span>
       <span class="pill mono proc-stopped" id="procPill">未启动</span>
     </div>
@@ -1617,8 +1727,163 @@
         <pre id="gwLogBox" style="height:220px;max-height:220px;">等待启动网关...</pre>
       </div>
     </section>
+
+    <!-- TAB: Permission Approval & Audit Center -->
+    <section id="tab-permissions" class="tab" data-testid="tab-permissions">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">权限人工审批闭环与审计中心</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">实时订阅 /api/events 管理事件流，支持 Project 模式待审批决策、超时自动处理、规则表持久化与历史审计筛选</div>
+          </div>
+          <div class="row">
+            <span class="pill" id="permSseBadge" data-testid="perm-sse-badge"><span class="dot warn" id="permSseDot"></span><span id="permSseText">事件流: 未连接</span></span>
+            <button class="secondary" id="permSimFolderBtn" data-testid="perm-sim-folder-btn" onclick="simulatePermissionPrompt('connect_folders')">模拟文件夹审批</button>
+            <button class="secondary" id="permSimCmdBtn" data-testid="perm-sim-cmd-btn" onclick="simulatePermissionPrompt('run_command')">模拟命令审批</button>
+            <button class="secondary" onclick="refreshPermissionsCenter()">刷新</button>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between;padding-top:4px;">
+          <div class="row">
+            <label class="muted" for="permTimeoutInput" style="font-size:12px;">审批超时(秒)</label>
+            <input id="permTimeoutInput" data-testid="perm-timeout-input" class="perm-num" type="number" min="5" max="600" value="60" style="width:76px;" />
+            <label class="muted" for="permTimeoutAction" style="font-size:12px;">超时自动处理</label>
+            <select id="permTimeoutAction" data-testid="perm-timeout-action">
+              <option value="skip" selected>自动跳过（安全继续）</option>
+              <option value="block">阻塞终止当前请求</option>
+            </select>
+            <button class="secondary" id="permSaveConfigBtn" data-testid="perm-save-config-btn" onclick="savePermissionConfig()">保存超时策略</button>
+          </div>
+          <label class="row" style="cursor:pointer;font-size:12.5px;">
+            <input id="permNotifyToggle" data-testid="perm-notify-toggle" type="checkbox" checked onchange="onPermNotifyToggle()" />
+            <span>新待审批时触发系统通知与任务栏提醒</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="card"><div class="label">待人工审批</div><div class="val perm-num" id="permKpiPending">0</div><div class="hint">Project 模式实时挂起</div></div>
+        <div class="card"><div class="label">已启用规则</div><div class="val perm-num" id="permKpiRules">0</div><div class="hint">按优先级自动放行/跳过/询问</div></div>
+        <div class="card"><div class="label">累计允许</div><div class="val perm-num" id="permKpiAllow">0</div><div class="hint">人工 + 规则 + Bypass</div></div>
+        <div class="card"><div class="label">累计跳过 / 超时</div><div class="val perm-num" id="permKpiSkip">0</div><div class="hint">人工跳过 + 规则 + 超时自动</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">待人工审批队列</h2>
+            <div class="muted" style="font-size:12px;margin-top:2px;">Project 模式下未命中自动规则的权限请求将在此实时倒计时等待处理</div>
+          </div>
+          <span class="muted perm-num" id="permPendingHint" style="font-size:12px;">暂无待审批项</span>
+        </div>
+        <div id="permPendingList" class="perm-pending-list" data-testid="perm-pending-list">
+          <div class="perm-empty">当前暂无待人工审批请求。切换顶栏权限策略为 Project 后，新的敏感操作请求会实时推送至此。</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="perm-subtabs">
+          <button class="perm-subtab active" id="permSubtabAuditBtn" data-testid="perm-subtab-audit" onclick="switchPermSubtab('audit')">审批审计历史 (<span id="permAuditCountBadge">0</span>)</button>
+          <button class="perm-subtab" id="permSubtabRulesBtn" data-testid="perm-subtab-rules" onclick="switchPermSubtab('rules')">目录与操作规则表 (<span id="permRulesCountBadge">0</span>)</button>
+        </div>
+
+        <div id="permAuditPane" data-testid="perm-audit-pane">
+          <div class="trace-filter-bar">
+            <select id="auditFilterDecision" data-testid="audit-filter-decision" onchange="refreshPermissionAudit()">
+              <option value="all">全部决策</option>
+              <option value="allow">允许 (allow)</option>
+              <option value="skip">跳过 / 拒绝 (skip)</option>
+              <option value="blocked">超时阻塞 (blocked)</option>
+            </select>
+            <select id="auditFilterKind" data-testid="audit-filter-kind" onchange="refreshPermissionAudit()">
+              <option value="all">全部操作类型</option>
+              <option value="connect_folders">关联文件夹</option>
+              <option value="run_command">命令执行</option>
+              <option value="workspace_action">工作区操作</option>
+              <option value="unknown">其他操作</option>
+            </select>
+            <select id="auditFilterSource" data-testid="audit-filter-source" onchange="refreshPermissionAudit()">
+              <option value="all">全部来源</option>
+              <option value="manual">人工审批</option>
+              <option value="rule">规则命中</option>
+              <option value="timeout">超时自动</option>
+              <option value="auto">模式自动</option>
+              <option value="cancelled">连接取消</option>
+            </select>
+            <input id="auditFilterQuery" data-testid="audit-filter-query" placeholder="搜索摘要、目录路径、原因或规则..." style="flex:1;min-width:190px;" oninput="scheduleAuditQuery()" />
+            <button class="secondary" id="auditFilterResetBtn" onclick="resetAuditFilters()">重置</button>
+            <button class="danger" id="auditClearBtn" data-testid="audit-clear-btn" onclick="clearPermissionAudit()">清空审计</button>
+            <span class="muted perm-num" id="auditFilterStats" style="font-size:12px;">0 / 0 条</span>
+          </div>
+          <div class="perm-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:92px;">时间</th>
+                  <th style="width:98px;">操作类型</th>
+                  <th style="width:120px;">决策 / 来源</th>
+                  <th>摘要与目标路径</th>
+                  <th style="width:240px;">原因与命中规则</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody" data-testid="audit-table-body">
+                <tr><td colspan="5" class="muted" style="text-align:center;">暂无权限审批审计记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="permRulesPane" data-testid="perm-rules-pane" style="display:none;">
+          <div class="perm-rule-form">
+            <input id="ruleFormName" data-testid="rule-form-name" placeholder="规则名称（如：放行项目源码目录）" />
+            <select id="ruleFormKind" data-testid="rule-form-kind">
+              <option value="any">任意操作类型</option>
+              <option value="connect_folders">关联文件夹</option>
+              <option value="run_command">命令执行</option>
+              <option value="workspace_action">工作区操作</option>
+              <option value="unknown">其他操作</option>
+            </select>
+            <input id="ruleFormPath" data-testid="rule-form-path" placeholder="目录绝对路径前缀（如 E:\Project）" />
+            <input id="ruleFormCmd" data-testid="rule-form-cmd" placeholder="命令或摘要关键词（可选）" />
+            <select id="ruleFormAction" data-testid="rule-form-action">
+              <option value="allow">自动允许 (allow)</option>
+              <option value="skip">自动跳过 (skip)</option>
+              <option value="ask">强制人工询问 (ask)</option>
+            </select>
+            <input id="ruleFormPriority" data-testid="rule-form-priority" class="perm-num" type="number" value="100" placeholder="优先级（越小越先）" />
+            <input id="ruleFormReason" data-testid="rule-form-reason" placeholder="规则说明 / 写入审计原因" />
+            <div class="row">
+              <button class="ok" id="ruleFormSaveBtn" data-testid="rule-form-save-btn" onclick="savePermissionRule()">保存规则</button>
+              <button class="secondary" id="ruleFormCancelBtn" style="display:none;" onclick="cancelEditPermissionRule()">取消编辑</button>
+            </div>
+          </div>
+          <div id="ruleFormError" class="perm-form-error" data-testid="rule-form-error"></div>
+          <div class="perm-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:72px;">优先级</th>
+                  <th style="width:180px;">规则名称</th>
+                  <th>匹配条件（类型 / 目录 / 关键词）</th>
+                  <th style="width:105px;">动作</th>
+                  <th style="width:72px;">状态</th>
+                  <th style="width:185px;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="rulesTableBody" data-testid="rules-table-body">
+                <tr><td colspan="6" class="muted" style="text-align:center;">暂无自定义规则，可在上方表单新增按目录或操作类型的规则</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
+
+<div id="permFloatModal" class="perm-float-modal" data-testid="perm-float-modal" role="dialog" aria-label="待人工审批弹窗">
+  <div id="permFloatModalBody"></div>
+</div>
 
 <script>
 const { invoke } = window.__TAURI__.core;
@@ -1633,7 +1898,10 @@ function initPersistedSettings() {
     if (el) {
       const save = () => {
         localStorage.setItem('gb_cfg_' + id, el.value);
-        if (id === 'gwPort' || id === 'gwApiKey') renderClientSnippets();
+        if (id === 'gwPort' || id === 'gwApiKey') {
+          renderClientSnippets();
+          if (typeof scheduleEventsStreamReconnect === 'function') scheduleEventsStreamReconnect();
+        }
       };
       el.addEventListener('change', save);
       el.addEventListener('input', save);
@@ -1706,6 +1974,7 @@ function onApiKeyInput() {
   if (gwRuntimeState.online && gwRuntimeState.managed) {
     markGatewayDirty();
   }
+  scheduleEventsStreamReconnect();
 }
 
 function handleUnauthorizedIfNeeded(status, bodyStr) {
@@ -1759,11 +2028,22 @@ async function gwFetch(method, path, bodyObj = null, sessionId = null) {
 }
 
 function switchTab(id, btn) {
+  // Capture drafts from the currently visible view (e.g. floating approval modal)
+  // BEFORE toggling tab visibility so hidden stale empty inputs never clobber user drafts.
+  capturePermReasonDrafts();
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
   const target = document.getElementById('tab-' + id);
   if (target) target.classList.add('active');
   if (btn) btn.classList.add('active');
+  if (id === 'permissions') {
+    const modal = document.getElementById('permFloatModal');
+    const modalBody = document.getElementById('permFloatModalBody');
+    if (modal) modal.classList.remove('show');
+    if (modalBody) modalBody.innerHTML = '';
+    renderPermPendingList(false);
+    refreshPermissionsCenter();
+  }
   if (id === 'clients') {
     renderClientSnippets();
     refreshClientConfigs();
@@ -2117,6 +2397,7 @@ async function stopGateway() {
   applyGatewayUi({ phase: 'stopping' });
   try {
     await invoke('stop_gateway', { port: gatewayPort() });
+    stopEventsStreamClient();
     await new Promise(r => setTimeout(r, 450));
     gwTransition = null;
     await refreshAll();
@@ -2227,6 +2508,12 @@ async function refreshStatus() {
         s.pending_permissions ?? 0,
         true
       );
+      const statusSeq = typeof s.permission_event_seq === 'number' ? s.permission_event_seq : null;
+      const seqBehind = statusSeq !== null && statusSeq > permState.lastEventSeq;
+      const countMismatch = typeof s.pending_permissions === 'number' && s.pending_permissions !== permState.pending.length;
+      if (seqBehind || countMismatch) {
+        refreshPermissionsCenter();
+      }
     }
     applyGatewayUi({
       phase: 'online',
@@ -2279,6 +2566,7 @@ async function refreshStatus() {
     if (d.claude_integration) {
       renderClientHubClaude(d.claude_integration);
     }
+    ensureEventsStreamStarted();
   } catch (e) {
     gwAuthRequired = false;
     gwAuthError = false;
@@ -3950,7 +4238,7 @@ async function resetAccountQuota(id) {
   } catch (e) { showToast('重置失败: ' + e, 'err'); }
 }
 
-function refreshAll() { refreshStatus(); refreshAccounts(); refreshSessions(); refreshTraces(); }
+function refreshAll() { refreshStatus(); refreshPermissionsCenter(); refreshAccounts(); refreshSessions(); refreshTraces(); }
 
 // ============================================================================
 // 7-Item Harness Self-Test Suite
@@ -4891,6 +5179,913 @@ function esc(s) {
 // ============================================================================
 let glassEnabled = localStorage.getItem('gb_glass') !== 'false';
 let minimizeToTrayEnabled = localStorage.getItem('gb_minimize_to_tray') !== 'false';
+// ============================================================================
+// Permission Approval Closed-Loop, Rules CRUD & Audit Center (Feat_261225_5)
+// ============================================================================
+const PERM_KIND_LABELS = {
+  connect_folders: '关联文件夹',
+  run_command: '命令执行',
+  workspace_action: '工作区操作',
+  unknown: '其他操作',
+};
+const PERM_SOURCE_LABELS = {
+  manual: '人工审批',
+  rule: '规则命中',
+  timeout: '超时自动',
+  auto: '模式自动',
+  cancelled: '连接取消',
+  blocked: '策略阻塞',
+};
+const PERM_ACTION_LABELS = {
+  allow: '自动允许',
+  skip: '自动跳过',
+  ask: '强制人工询问',
+};
+
+let permState = {
+  mode: 'bypass',
+  timeoutSecs: 60,
+  timeoutAction: 'skip',
+  approvedTotal: 0,
+  skippedTotal: 0,
+  pending: [],
+  audit: [],
+  auditTotal: 0,
+  rules: [],
+  activeSubtab: 'audit',
+  editingRuleId: null,
+  dismissedFloatId: null,
+  floatIndex: 0,
+  sseKey: null,
+  sseStatus: 'disconnected',
+  lastEventSeq: 0,
+  sseEpoch: 0,
+};
+let permNotifyEnabled = localStorage.getItem('gb_perm_notify') !== 'false';
+let permAuditDebounce = null;
+let permSseReconnectTimer = null;
+let permCountdownTimer = null;
+const permReasonDrafts = new Map();
+const permNotifiedIds = new Set();
+
+function notifyPendingPromptIfNew(p) {
+  if (!p || !p.id || permNotifiedIds.has(p.id)) return;
+  permNotifiedIds.add(p.id);
+  if (!permNotifyEnabled) return;
+  const kindLabel = PERM_KIND_LABELS[p.kind] || p.kind || '敏感操作';
+  const notifyTitle = `Gemini Bridge 待人工审批 · ${p.title || kindLabel}`;
+  const notifyBody = `${p.summary || '请前往控制台确认允许或跳过'}`;
+  invoke('notify_permission_request', {
+    args: {
+      title: notifyTitle,
+      body: notifyBody,
+      pending_count: permState.pending.length,
+      focus_window: false,
+      system_notify: true,
+    },
+  }).catch(() => {});
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    try { new Notification(notifyTitle, { body: notifyBody }); } catch (_) {}
+  }
+}
+
+function capturePermReasonDrafts() {
+  const activeEl = document.activeElement;
+  const activePid = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-perm-reason-input') : null;
+  if (activePid && activeEl.offsetParent !== null) {
+    permReasonDrafts.set(activePid, activeEl.value);
+  }
+  document.querySelectorAll('[data-perm-reason-input]').forEach(el => {
+    if (el.offsetParent === null) return;
+    const pid = el.getAttribute('data-perm-reason-input');
+    if (!pid || (activePid === pid && el !== activeEl)) return;
+    if (el.value === '' && (permReasonDrafts.get(pid) || '') !== '' && el !== activeEl) return;
+    permReasonDrafts.set(pid, el.value);
+  });
+}
+
+function bindPermissionDelegatedEvents() {
+  const pendingBox = document.getElementById('permPendingList');
+  if (pendingBox && !pendingBox.dataset.bound) {
+    pendingBox.dataset.bound = '1';
+    pendingBox.addEventListener('input', (ev) => {
+      const inp = ev.target.closest('[data-perm-reason-input]');
+      if (inp) {
+        const pid = inp.getAttribute('data-perm-reason-input');
+        if (pid) permReasonDrafts.set(pid, inp.value);
+      }
+    });
+    pendingBox.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-action="decide-perm"]');
+      if (!btn) return;
+      submitPermDecision(btn.dataset.permId, btn.dataset.decision, btn.dataset.remember === 'true');
+    });
+  }
+  const floatBody = document.getElementById('permFloatModalBody');
+  if (floatBody && !floatBody.dataset.bound) {
+    floatBody.dataset.bound = '1';
+    floatBody.addEventListener('input', (ev) => {
+      const inp = ev.target.closest('[data-perm-reason-input]');
+      if (inp) {
+        const pid = inp.getAttribute('data-perm-reason-input');
+        if (pid) permReasonDrafts.set(pid, inp.value);
+      }
+    });
+    floatBody.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-action]');
+      if (!btn) return;
+      const act = btn.dataset.action;
+      if (act === 'goto-perm') {
+        switchTab('permissions', document.getElementById('navPermissionsBtn'));
+      } else if (act === 'float-prev') {
+        const len = permState.pending.length;
+        if (len > 1) {
+          capturePermReasonDrafts();
+          permState.floatIndex = (permState.floatIndex - 1 + len) % len;
+          permState.dismissedFloatId = null;
+          renderPermFloatModal(false);
+        }
+      } else if (act === 'float-next') {
+        const len = permState.pending.length;
+        if (len > 1) {
+          capturePermReasonDrafts();
+          permState.floatIndex = (permState.floatIndex + 1) % len;
+          permState.dismissedFloatId = null;
+          renderPermFloatModal(false);
+        }
+      } else if (act === 'dismiss-float') {
+        permState.dismissedFloatId = btn.dataset.permId || null;
+        renderPermFloatModal();
+      } else if (act === 'decide-perm') {
+        submitPermDecision(btn.dataset.permId, btn.dataset.decision, btn.dataset.remember === 'true');
+      }
+    });
+  }
+  const rulesBody = document.getElementById('rulesTableBody');
+  if (rulesBody && !rulesBody.dataset.bound) {
+    rulesBody.dataset.bound = '1';
+    rulesBody.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-rule-action]');
+      if (!btn) return;
+      const rid = btn.dataset.ruleId;
+      const act = btn.dataset.ruleAction;
+      if (!rid) return;
+      if (act === 'edit') editPermissionRule(rid);
+      else if (act === 'toggle') togglePermissionRule(rid);
+      else if (act === 'delete') deletePermissionRule(rid);
+    });
+  }
+}
+
+function onPermNotifyToggle() {
+  const el = document.getElementById('permNotifyToggle');
+  permNotifyEnabled = el ? Boolean(el.checked) : true;
+  localStorage.setItem('gb_perm_notify', String(permNotifyEnabled));
+  showToast(permNotifyEnabled ? '已开启待审批系统通知提醒' : '已关闭待审批系统通知提醒', 'ok');
+}
+
+function renderPermSseStatus(state, detail = '') {
+  permState.sseStatus = state;
+  const dot = document.getElementById('permSseDot');
+  const txt = document.getElementById('permSseText');
+  const badge = document.getElementById('permSseBadge');
+  if (!dot || !txt || !badge) return;
+  if (state === 'connected') {
+    dot.className = 'dot';
+    txt.textContent = '事件流: 已连接 (/api/events)';
+  } else if (state === 'unauthorized') {
+    dot.className = 'dot err';
+    txt.textContent = '事件流: 鉴权失败 (401)';
+  } else if (state === 'connecting' || state === 'reconnecting') {
+    dot.className = 'dot warn';
+    txt.textContent = state === 'reconnecting' ? '事件流: 断线重连中...' : '事件流: 连接中...';
+  } else {
+    dot.className = 'dot warn';
+    txt.textContent = '事件流: 未连接';
+  }
+  badge.title = detail || txt.textContent;
+}
+
+function currentEventsStreamKey() {
+  return `${gatewayPort()}::${apiKey() || ''}`;
+}
+
+async function ensureEventsStreamStarted(force = false) {
+  const key = currentEventsStreamKey();
+  if (!force && permState.sseKey === key && (permState.sseStatus === 'connected' || permState.sseStatus === 'connecting')) {
+    return;
+  }
+  permState.sseKey = key;
+  try {
+    await invoke('start_events_stream', {
+      args: { port: gatewayPort(), api_key: apiKey() },
+    });
+  } catch (e) {
+    renderPermSseStatus('disconnected', String(e));
+  }
+}
+
+async function stopEventsStreamClient() {
+  permState.sseKey = null;
+  try {
+    await invoke('stop_events_stream');
+  } catch (_) {}
+  renderPermSseStatus('disconnected', '网关已停止');
+}
+
+function scheduleEventsStreamReconnect() {
+  if (permSseReconnectTimer) clearTimeout(permSseReconnectTimer);
+  permSseReconnectTimer = setTimeout(() => {
+    if (gwRuntimeState.online) {
+      ensureEventsStreamStarted(true);
+    }
+  }, 350);
+}
+
+function switchPermSubtab(tab) {
+  permState.activeSubtab = tab;
+  const auditBtn = document.getElementById('permSubtabAuditBtn');
+  const rulesBtn = document.getElementById('permSubtabRulesBtn');
+  const auditPane = document.getElementById('permAuditPane');
+  const rulesPane = document.getElementById('permRulesPane');
+  if (auditBtn) auditBtn.classList.toggle('active', tab === 'audit');
+  if (rulesBtn) rulesBtn.classList.toggle('active', tab === 'rules');
+  if (auditPane) auditPane.style.display = tab === 'audit' ? '' : 'none';
+  if (rulesPane) rulesPane.style.display = tab === 'rules' ? '' : 'none';
+}
+
+function fmtPermClock(tsSec) {
+  if (!tsSec) return '-';
+  const d = new Date(tsSec * 1000);
+  return d.toTimeString().slice(0, 8);
+}
+
+function hasActiveAuditFilters() {
+  const d = document.getElementById('auditFilterDecision')?.value || 'all';
+  const k = document.getElementById('auditFilterKind')?.value || 'all';
+  const s = document.getElementById('auditFilterSource')?.value || 'all';
+  const q = (document.getElementById('auditFilterQuery')?.value || '').trim();
+  return d !== 'all' || k !== 'all' || s !== 'all' || q.length > 0;
+}
+
+function updatePermNavAndKpis() {
+  const pendingCount = permState.pending.length;
+  const navBadge = document.getElementById('navPermPendingCount');
+  if (navBadge) {
+    navBadge.textContent = String(pendingCount);
+    navBadge.classList.toggle('has-pending', pendingCount > 0);
+  }
+  setBumpText('permKpiPending', pendingCount);
+  setBumpText('permKpiRules', permState.rules.filter(r => r.enabled).length);
+  setBumpText('permKpiAllow', permState.approvedTotal);
+  setBumpText('permKpiSkip', permState.skippedTotal);
+  const aBadge = document.getElementById('permAuditCountBadge');
+  if (aBadge) aBadge.textContent = String(permState.auditTotal || permState.audit.length);
+  const rBadge = document.getElementById('permRulesCountBadge');
+  if (rBadge) rBadge.textContent = String(permState.rules.length);
+  const hint = document.getElementById('permPendingHint');
+  if (hint) hint.textContent = pendingCount > 0 ? `当前 ${pendingCount} 条待审批` : '暂无待审批项';
+  renderPermPill(permState.mode, permState.approvedTotal, permState.skippedTotal, pendingCount, gwRuntimeState.online);
+}
+
+function renderPermPendingList(shouldCapture = true) {
+  const box = document.getElementById('permPendingList');
+  if (!box) return;
+  if (shouldCapture) capturePermReasonDrafts();
+  const activeEl = document.activeElement;
+  const focusedPermId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-perm-reason-input') : null;
+  const selStart = focusedPermId && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+  const selEnd = focusedPermId && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+
+  if (!permState.pending.length) {
+    box.innerHTML = '<div class="perm-empty">当前暂无待人工审批请求。切换顶栏权限策略为 Project 后，新的敏感操作请求会实时推送至此，也可点击上方「模拟文件夹审批 / 模拟命令审批」测试闭环。</div>';
+    return;
+  }
+  const now = Date.now();
+  box.innerHTML = permState.pending.map(p => {
+    const timeoutSecs = Math.max(1, Number(p.timeout_secs || permState.timeoutSecs || 60));
+    const expiresMs = Number(p.expires_at_ms || ((p.expires_at || 0) * 1000) || (now + timeoutSecs * 1000));
+    const remainMs = Math.max(0, expiresMs - now);
+    const remainSec = Math.ceil(remainMs / 1000);
+    const pct = Math.max(0, Math.min(100, (remainMs / (timeoutSecs * 1000)) * 100));
+    const targets = Array.isArray(p.targets) ? p.targets : [];
+    const kindLabel = PERM_KIND_LABELS[p.kind] || p.kind || '未知操作';
+    const draft = permReasonDrafts.get(p.id) || '';
+    return `
+      <div class="perm-pending-card" data-testid="perm-pending-card" data-perm-id="${esc(p.id)}">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <strong>${esc(p.title || kindLabel)}</strong>
+            <span class="muted"> · ${esc(kindLabel)} · 会话 ${esc(p.session_key || '-')}${p.simulated ? ' · 模拟演练' : ''}</span>
+          </div>
+          <span class="badge running perm-num" data-perm-countdown="${esc(p.id)}">剩余 ${remainSec}s</span>
+        </div>
+        <div style="margin-top:6px;">${esc(p.summary || '')}</div>
+        ${targets.length ? `<div class="perm-targets-box">${targets.map(t => `<div class="mono">${esc(t)}</div>`).join('')}</div>` : ''}
+        <div class="perm-countdown-track"><div class="perm-countdown-fill" data-perm-bar="${esc(p.id)}" style="width:${pct.toFixed(1)}%"></div></div>
+        <div class="row" style="justify-content:space-between;">
+          <input id="perm-reason-${esc(p.id)}" data-perm-reason-input="${esc(p.id)}" value="${esc(draft)}" placeholder="可选：记录本次审批原因..." style="flex:1;min-width:170px;" />
+          <div class="row">
+            <button class="ok" data-testid="perm-allow-btn" data-action="decide-perm" data-perm-id="${esc(p.id)}" data-decision="allow" data-remember="false">允许</button>
+            <button data-testid="perm-allow-rule-btn" data-action="decide-perm" data-perm-id="${esc(p.id)}" data-decision="allow" data-remember="true">允许并加规则</button>
+            <button class="danger" data-testid="perm-skip-btn" data-action="decide-perm" data-perm-id="${esc(p.id)}" data-decision="skip" data-remember="false">跳过 / 拒绝</button>
+          </div>
+        </div>
+      </div>`;
+  }).join('');
+
+  if (focusedPermId) {
+    const nextInp = box.querySelector(`[data-perm-reason-input="${CSS.escape(focusedPermId)}"]`);
+    if (nextInp) {
+      nextInp.focus();
+      if (selStart !== null && selEnd !== null) {
+        try { nextInp.setSelectionRange(selStart, selEnd); } catch (_) {}
+      }
+    }
+  }
+}
+
+function renderPermFloatModal(shouldCapture = true) {
+  const modal = document.getElementById('permFloatModal');
+  const body = document.getElementById('permFloatModalBody');
+  if (!modal || !body) return;
+  if (shouldCapture) capturePermReasonDrafts();
+  const onPermTab = document.getElementById('tab-permissions')?.classList.contains('active');
+  const total = permState.pending.length;
+  if (!total || onPermTab) {
+    permState.floatIndex = 0;
+    modal.classList.remove('show');
+    body.innerHTML = '';
+    return;
+  }
+  const idx = Math.max(0, Math.min(permState.floatIndex || 0, total - 1));
+  permState.floatIndex = idx;
+  const top = permState.pending[idx];
+  if (!top || permState.dismissedFloatId === top.id) {
+    modal.classList.remove('show');
+    body.innerHTML = '';
+    return;
+  }
+  const now = Date.now();
+  const timeoutSecs = Math.max(1, Number(top.timeout_secs || permState.timeoutSecs || 60));
+  const expiresMs = Number(top.expires_at_ms || ((top.expires_at || 0) * 1000) || (now + timeoutSecs * 1000));
+  const remainSec = Math.max(0, Math.ceil((expiresMs - now) / 1000));
+  const targets = Array.isArray(top.targets) ? top.targets : [];
+  const kindLabel = PERM_KIND_LABELS[top.kind] || top.kind || '未知操作';
+  const draft = permReasonDrafts.get(top.id) || '';
+  const switcherHtml = total > 1
+    ? `<div class="row" style="gap:4px;" data-testid="perm-float-switcher">
+        <button class="secondary" style="padding:2px 7px;font-size:12px;" data-action="float-prev" data-testid="perm-float-prev-btn" title="上一条">‹ 上一条</button>
+        <span class="muted perm-num" style="font-size:12px;">${idx + 1} / ${total}</span>
+        <button class="secondary" style="padding:2px 7px;font-size:12px;" data-action="float-next" data-testid="perm-float-next-btn" title="下一条">下一条 ›</button>
+      </div>`
+    : '';
+  body.innerHTML = `
+    <div class="row" style="justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+      <strong>待人工审批提醒${total > 1 ? `（共 ${total} 条）` : ''}</strong>
+      <div class="row" style="gap:6px;align-items:center;">
+        ${switcherHtml}
+        <span class="badge running perm-num" data-perm-float-countdown="${esc(top.id)}">剩余 ${remainSec}s</span>
+      </div>
+    </div>
+    <div><strong>${esc(top.title || kindLabel)}</strong> <span class="muted">· ${esc(kindLabel)}</span></div>
+    <div class="muted" style="margin:4px 0 8px;">${esc(top.summary || '')}</div>
+    ${targets.length ? `<div class="perm-targets-box">${targets.map(t => `<div class="mono">${esc(t)}</div>`).join('')}</div>` : ''}
+    <input id="perm-float-reason-${esc(top.id)}" data-perm-reason-input="${esc(top.id)}" value="${esc(draft)}" placeholder="审批原因（可选）" style="width:100%;margin:8px 0 10px;" />
+    <div class="row" style="justify-content:space-between;gap:6px;flex-wrap:wrap;">
+      <div class="row" style="gap:6px;">
+        <button class="secondary" data-action="goto-perm">前往审批中心</button>
+        <button class="secondary" data-action="dismiss-float" data-perm-id="${esc(top.id)}">稍后</button>
+      </div>
+      <div class="row" style="gap:6px;">
+        <button class="danger" data-action="decide-perm" data-perm-id="${esc(top.id)}" data-decision="skip" data-remember="false">跳过 / 拒绝</button>
+        <button data-testid="perm-float-allow-rule-btn" data-action="decide-perm" data-perm-id="${esc(top.id)}" data-decision="allow" data-remember="true">允许并加规则</button>
+        <button class="ok" data-action="decide-perm" data-perm-id="${esc(top.id)}" data-decision="allow" data-remember="false">允许</button>
+      </div>
+    </div>`;
+  modal.classList.add('show');
+}
+
+function renderPermAuditTable(items = permState.audit, total = permState.auditTotal, filtered = null) {
+  const tbody = document.getElementById('auditTableBody');
+  const stats = document.getElementById('auditFilterStats');
+  const hitCount = typeof filtered === 'number' ? filtered : items.length;
+  if (stats) stats.textContent = `${hitCount} / ${Math.max(total, hitCount)} 条`;
+  if (!tbody) return;
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;">暂无匹配的权限审批审计记录</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items.map(a => {
+    const isAllow = a.decision === 'allow';
+    const isBlocked = a.decision === 'blocked';
+    const decLabel = isAllow ? '允许' : (isBlocked ? '阻塞' : '跳过');
+    const src = PERM_SOURCE_LABELS[a.decision_source || 'auto'] || a.decision_source || '自动';
+    const kind = PERM_KIND_LABELS[a.kind] || a.kind || '-';
+    const targets = Array.isArray(a.targets) && a.targets.length
+      ? `<div class="mono muted" style="font-size:11.5px;margin-top:3px;word-break:break-all;">${esc(a.targets.join(' | '))}</div>`
+      : '';
+    const ruleLine = a.matched_rule_name
+      ? `<div class="muted" style="font-size:11.5px;margin-top:2px;">规则: ${esc(a.matched_rule_name)}</div>`
+      : '';
+    return `
+      <tr>
+        <td class="mono">${fmtPermClock(a.ts)}</td>
+        <td>${esc(kind)}</td>
+        <td>
+          <span class="badge ${isAllow ? 'pass' : 'fail'}">${decLabel}</span>
+          <div class="muted" style="font-size:11.5px;margin-top:3px;">${esc(src)}</div>
+        </td>
+        <td><div><strong>${esc(a.title || '')}</strong> ${esc(a.summary || '')}</div>${targets}</td>
+        <td><div>${esc(a.reason || '-')}</div>${ruleLine}</td>
+      </tr>`;
+  }).join('');
+}
+
+function renderPermRulesTable() {
+  const tbody = document.getElementById('rulesTableBody');
+  if (!tbody) return;
+  if (!permState.rules.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;">暂无自定义规则，可在上方表单新增按目录或操作类型的规则</td></tr>';
+    return;
+  }
+  tbody.innerHTML = permState.rules.map(r => {
+    const conds = [];
+    conds.push(r.kind ? `类型: ${PERM_KIND_LABELS[r.kind] || r.kind}` : '任意操作类型');
+    if (r.path_prefix) conds.push(`目录: ${r.path_prefix}`);
+    if (r.command_pattern) conds.push(`${r.exact_command ? '精确命令' : '关键词'}: ${r.command_pattern}`);
+    const actCls = r.action === 'allow' ? 'pass' : (r.action === 'skip' ? 'fail' : 'running');
+    return `
+      <tr data-rule-id="${esc(r.id)}">
+        <td class="mono perm-num">${r.priority}</td>
+        <td><strong>${esc(r.name || r.id)}</strong>${r.reason ? `<div class="muted" style="font-size:11.5px;">${esc(r.reason)}</div>` : ''}</td>
+        <td class="mono" style="font-size:12px;word-break:break-all;">${conds.map(c => esc(c)).join('<br>')}</td>
+        <td><span class="badge ${actCls}">${esc(PERM_ACTION_LABELS[r.action] || r.action)}</span></td>
+        <td>${r.enabled ? '<span class="badge pass">启用</span>' : '<span class="badge idle">停用</span>'}</td>
+        <td class="row">
+          <button class="secondary" style="padding:3px 8px;font-size:12px;" data-rule-action="edit" data-rule-id="${esc(r.id)}">编辑</button>
+          <button class="secondary" style="padding:3px 8px;font-size:12px;" data-rule-action="toggle" data-rule-id="${esc(r.id)}">${r.enabled ? '停用' : '启用'}</button>
+          <button class="danger" style="padding:3px 8px;font-size:12px;" data-rule-action="delete" data-rule-id="${esc(r.id)}">删除</button>
+        </td>
+      </tr>`;
+  }).join('');
+}
+
+function renderPermissionsAll() {
+  updatePermNavAndKpis();
+  renderPermPendingList();
+  renderPermFloatModal();
+  renderPermRulesTable();
+  if (!hasActiveAuditFilters() || (permState.audit.length === 0 && permState.auditTotal === 0)) {
+    renderPermAuditTable(permState.audit, permState.auditTotal);
+  }
+}
+
+function applyPermissionSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  const prevPendingIds = new Set(permState.pending.map(p => p.id));
+  if (snap.permission_mode) {
+    permState.mode = snap.permission_mode;
+    const sel = document.getElementById('gwPermMode');
+    if (sel && document.activeElement !== sel) sel.value = snap.permission_mode;
+  }
+  if (typeof snap.project_timeout_secs === 'number') {
+    permState.timeoutSecs = snap.project_timeout_secs;
+    const ti = document.getElementById('permTimeoutInput');
+    if (ti && document.activeElement !== ti) ti.value = String(snap.project_timeout_secs);
+  }
+  if (snap.timeout_action) {
+    permState.timeoutAction = snap.timeout_action;
+    const ta = document.getElementById('permTimeoutAction');
+    if (ta && document.activeElement !== ta) ta.value = snap.timeout_action;
+  }
+  if (typeof snap.auto_approved_total === 'number') permState.approvedTotal = snap.auto_approved_total;
+  if (typeof snap.auto_skipped_total === 'number') permState.skippedTotal = snap.auto_skipped_total;
+  if (Array.isArray(snap.pending)) {
+    permState.pending = snap.pending;
+    const liveIds = new Set(snap.pending.map(p => p.id));
+    for (const pid of Array.from(permReasonDrafts.keys())) {
+      if (!liveIds.has(pid)) permReasonDrafts.delete(pid);
+    }
+  }
+  if (Array.isArray(snap.rules)) permState.rules = snap.rules;
+  if (Array.isArray(snap.audit)) {
+    permState.audit = snap.audit;
+    permState.auditTotal = typeof snap.audit_total === 'number' ? snap.audit_total : snap.audit.length;
+  }
+  const newlyArrived = permState.pending.filter(p => !prevPendingIds.has(p.id));
+  if (newlyArrived.length) {
+    permState.dismissedFloatId = null;
+  }
+  renderPermissionsAll();
+  for (const p of newlyArrived) {
+    notifyPendingPromptIfNew(p);
+  }
+  if (hasActiveAuditFilters() && permState.auditTotal > 0) {
+    refreshPermissionAudit();
+  }
+}
+
+function handleGatewayMgmtEvent(payload) {
+  if (!payload) return;
+  let data = {};
+  try {
+    data = payload.data ? JSON.parse(payload.data) : {};
+  } catch (_) {
+    return;
+  }
+  const evName = payload.event || '';
+  const evSeq = Number(payload.id || data.last_event_id || 0);
+  if (evName === 'snapshot') {
+    permState.sseEpoch += 1;
+    if (Number.isFinite(evSeq) && evSeq >= 0) {
+      permState.lastEventSeq = evSeq;
+    }
+    applyPermissionSnapshot(data);
+    return;
+  }
+  if (Number.isFinite(evSeq) && evSeq > 0) {
+    if (evSeq < permState.lastEventSeq) return;
+    permState.lastEventSeq = evSeq;
+  }
+  if (evName === 'permission_pending' && data.prompt) {
+    const p = data.prompt;
+    const isNew = !permState.pending.some(x => x.id === p.id);
+    permState.pending = permState.pending.filter(x => x.id !== p.id);
+    permState.pending.unshift(p);
+    if (isNew) permState.dismissedFloatId = null;
+    renderPermissionsAll();
+    notifyPendingPromptIfNew(p);
+    return;
+  }
+  if (evName === 'permission_resolved') {
+    if (data.id) {
+      permState.pending = permState.pending.filter(x => x.id !== data.id);
+      permReasonDrafts.delete(data.id);
+    }
+    if (data.audit) {
+      const existed = permState.audit.some(x => x.id === data.audit.id);
+      permState.audit = [data.audit, ...permState.audit.filter(x => x.id !== data.audit.id)].slice(0, 500);
+      if (typeof data.audit_total === 'number') {
+        permState.auditTotal = data.audit_total;
+      } else if (!existed) {
+        permState.auditTotal = Math.max(permState.auditTotal + 1, permState.audit.length);
+      }
+    }
+    if (typeof data.auto_approved_total === 'number') permState.approvedTotal = data.auto_approved_total;
+    if (typeof data.auto_skipped_total === 'number') permState.skippedTotal = data.auto_skipped_total;
+    renderPermissionsAll();
+    if (hasActiveAuditFilters()) refreshPermissionAudit();
+    return;
+  }
+  if (evName === 'permission_cancelled') {
+    if (data.id) {
+      permState.pending = permState.pending.filter(x => x.id !== data.id);
+      permReasonDrafts.delete(data.id);
+    }
+    renderPermissionsAll();
+    return;
+  }
+  if (evName === 'permission_rules_changed' && Array.isArray(data.rules)) {
+    permState.rules = data.rules;
+    renderPermissionsAll();
+    return;
+  }
+  if (evName === 'permission_mode_changed') {
+    if (data.permission_mode) {
+      permState.mode = data.permission_mode;
+      const sel = document.getElementById('gwPermMode');
+      if (sel && document.activeElement !== sel) sel.value = data.permission_mode;
+    }
+    if (typeof data.project_timeout_secs === 'number') {
+      permState.timeoutSecs = data.project_timeout_secs;
+      const ti = document.getElementById('permTimeoutInput');
+      if (ti && document.activeElement !== ti) ti.value = String(data.project_timeout_secs);
+    }
+    if (data.timeout_action) {
+      permState.timeoutAction = data.timeout_action;
+      const ta = document.getElementById('permTimeoutAction');
+      if (ta && document.activeElement !== ta) ta.value = data.timeout_action;
+    }
+    updatePermNavAndKpis();
+    return;
+  }
+  if (evName === 'permission_audit_cleared') {
+    permState.audit = [];
+    permState.auditTotal = 0;
+    renderPermissionsAll();
+    renderPermAuditTable([], 0, 0);
+  }
+}
+
+async function refreshPermissionsCenter() {
+  if (!gwRuntimeState.online) return;
+  const reqSeq = permState.lastEventSeq;
+  const reqEpoch = permState.sseEpoch;
+  try {
+    const r = await gwFetch('GET', '/api/permissions');
+    if (r.ok) {
+      const snap = JSON.parse(r.body);
+      const snapSeq = Number(snap.last_event_id || 0);
+      // Drop stale late HTTP response if a newer SSE snapshot or newer SSE event arrived while in flight.
+      if (permState.sseEpoch !== reqEpoch) return;
+      if (permState.lastEventSeq > reqSeq && snapSeq <= permState.lastEventSeq) return;
+      if (Number.isFinite(snapSeq) && snapSeq > permState.lastEventSeq) {
+        permState.lastEventSeq = snapSeq;
+      }
+      applyPermissionSnapshot(snap);
+    }
+  } catch (_) {}
+}
+
+async function refreshPermissionAudit() {
+  if (!gwRuntimeState.online) {
+    renderPermAuditTable(permState.audit, permState.auditTotal);
+    return;
+  }
+  const params = new URLSearchParams();
+  const d = document.getElementById('auditFilterDecision')?.value || 'all';
+  const k = document.getElementById('auditFilterKind')?.value || 'all';
+  const s = document.getElementById('auditFilterSource')?.value || 'all';
+  const q = (document.getElementById('auditFilterQuery')?.value || '').trim();
+  if (d !== 'all') params.set('decision', d);
+  if (k !== 'all') params.set('kind', k);
+  if (s !== 'all') params.set('source', s);
+  if (q) params.set('q', q);
+  const qs = params.toString();
+  try {
+    const r = await gwFetch('GET', '/api/permissions/audit' + (qs ? '?' + qs : ''));
+    if (r.ok) {
+      const body = JSON.parse(r.body);
+      permState.auditTotal = body.total ?? 0;
+      if (!qs) permState.audit = body.items || [];
+      renderPermAuditTable(body.items || [], body.total ?? 0, body.filtered);
+      updatePermNavAndKpis();
+    }
+  } catch (_) {}
+}
+
+function scheduleAuditQuery() {
+  if (permAuditDebounce) clearTimeout(permAuditDebounce);
+  permAuditDebounce = setTimeout(() => refreshPermissionAudit(), 200);
+}
+
+function resetAuditFilters() {
+  const d = document.getElementById('auditFilterDecision');
+  const k = document.getElementById('auditFilterKind');
+  const s = document.getElementById('auditFilterSource');
+  const q = document.getElementById('auditFilterQuery');
+  if (d) d.value = 'all';
+  if (k) k.value = 'all';
+  if (s) s.value = 'all';
+  if (q) q.value = '';
+  refreshPermissionAudit();
+}
+
+async function clearPermissionAudit() {
+  try {
+    const r = await gwFetch('DELETE', '/api/permissions/audit');
+    if (r.ok) {
+      permState.audit = [];
+      permState.auditTotal = 0;
+      renderPermissionsAll();
+      renderPermAuditTable([], 0, 0);
+      showToast('已清空权限审批审计历史', 'ok');
+    } else {
+      let msg = r.body;
+      try { msg = JSON.parse(r.body)?.error?.message || msg; } catch (_) {}
+      showToast('清空审计失败: ' + msg, 'err');
+    }
+  } catch (e) {
+    showToast('清空审计异常: ' + e, 'err');
+  }
+}
+
+async function savePermissionConfig() {
+  const secs = Number(document.getElementById('permTimeoutInput')?.value || 60);
+  const act = document.getElementById('permTimeoutAction')?.value || 'skip';
+  try {
+    const r = await gwFetch('POST', '/api/permissions/config', {
+      project_timeout_secs: secs,
+      timeout_action: act,
+    });
+    if (r.ok) {
+      const d = JSON.parse(r.body);
+      permState.timeoutSecs = d.project_timeout_secs;
+      permState.timeoutAction = d.timeout_action;
+      showToast(`已保存审批超时策略：${d.project_timeout_secs}s · ${d.timeout_action === 'block' ? '阻塞终止' : '自动跳过'}`, 'ok');
+    } else {
+      let msg = r.body;
+      try { msg = JSON.parse(r.body)?.error?.message || msg; } catch (_) {}
+      showToast('保存超时策略失败: ' + msg, 'err');
+    }
+  } catch (e) {
+    showToast('保存超时策略异常: ' + e, 'err');
+  }
+}
+
+async function submitPermDecision(id, decision, rememberRule) {
+  capturePermReasonDrafts();
+  const reason = (permReasonDrafts.get(id) || '').trim() || null;
+  const promptObj = permState.pending.find(x => x.id === id);
+  const payload = { decision };
+  if (reason) payload.reason = reason;
+  if (rememberRule) {
+    const scope = (promptObj && promptObj.kind === 'connect_folders' && Array.isArray(promptObj.targets) && promptObj.targets.length === 1)
+      ? 'dir'
+      : 'command';
+    payload.save_rule = { scope };
+  }
+  try {
+    const r = await gwFetch('POST', `/api/permissions/${encodeURIComponent(id)}/decision`, payload);
+    if (r.ok) {
+      const d = JSON.parse(r.body);
+      permState.pending = permState.pending.filter(x => x.id !== id);
+      permReasonDrafts.delete(id);
+      renderPermissionsAll();
+      if (d.rule_error) {
+        showToast(`已完成审批，但自动沉淀规则失败: ${d.rule_error}`, 'warn');
+      } else if (d.saved_rule) {
+        showToast(`已${decision === 'allow' ? '允许' : '跳过'}并保存规则「${d.saved_rule.name}」`, 'ok');
+      } else {
+        showToast(`已提交审批：${decision === 'allow' ? '允许' : '跳过 / 拒绝'}`, 'ok');
+      }
+      setTimeout(() => refreshPermissionsCenter(), 180);
+    } else {
+      let msg = r.body;
+      try { msg = JSON.parse(r.body)?.error?.message || msg; } catch (_) {}
+      showToast('提交审批失败: ' + msg, 'err');
+    }
+  } catch (e) {
+    showToast('提交审批异常: ' + e, 'err');
+  }
+}
+
+async function simulatePermissionPrompt(kind) {
+  if (!gwRuntimeState.online) {
+    showToast('请先启动网关后再发起模拟审批演练', 'warn');
+    return;
+  }
+  try {
+    const r = await gwFetch('POST', '/api/permissions/simulate', { kind });
+    if (r.ok) {
+      const d = JSON.parse(r.body);
+      if (d.pending) {
+        showToast('已触发待审批请求（Project 模式），请在下方卡片倒计时内决策', 'ok');
+      } else {
+        showToast(`已即时处理：${d.decision === 'allow' ? '允许' : '跳过'}（${d.reason || d.decision_source}）`, 'ok');
+      }
+      setTimeout(() => refreshPermissionsCenter(), 150);
+    } else {
+      let msg = r.body;
+      try { msg = JSON.parse(r.body)?.error?.message || msg; } catch (_) {}
+      showToast('模拟触发返回: ' + msg, 'warn');
+    }
+  } catch (e) {
+    showToast('模拟触发异常: ' + e, 'err');
+  }
+}
+
+function showRuleFormError(msg) {
+  const el = document.getElementById('ruleFormError');
+  if (!el) return;
+  if (msg) {
+    el.textContent = msg;
+    el.style.display = 'block';
+  } else {
+    el.textContent = '';
+    el.style.display = 'none';
+  }
+}
+
+function cancelEditPermissionRule() {
+  permState.editingRuleId = null;
+  ['ruleFormName', 'ruleFormPath', 'ruleFormCmd', 'ruleFormReason'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const k = document.getElementById('ruleFormKind');
+  if (k) k.value = 'any';
+  const a = document.getElementById('ruleFormAction');
+  if (a) a.value = 'allow';
+  const p = document.getElementById('ruleFormPriority');
+  if (p) p.value = '100';
+  const cBtn = document.getElementById('ruleFormCancelBtn');
+  if (cBtn) cBtn.style.display = 'none';
+  const sBtn = document.getElementById('ruleFormSaveBtn');
+  if (sBtn) sBtn.textContent = '保存规则';
+  showRuleFormError('');
+}
+
+function editPermissionRule(id) {
+  const r = permState.rules.find(x => x.id === id);
+  if (!r) return;
+  switchPermSubtab('rules');
+  permState.editingRuleId = id;
+  document.getElementById('ruleFormName').value = r.name || '';
+  document.getElementById('ruleFormKind').value = r.kind || 'any';
+  document.getElementById('ruleFormPath').value = r.path_prefix || '';
+  document.getElementById('ruleFormCmd').value = r.command_pattern || '';
+  document.getElementById('ruleFormAction').value = r.action || 'allow';
+  document.getElementById('ruleFormPriority').value = String(r.priority ?? 100);
+  document.getElementById('ruleFormReason').value = r.reason || '';
+  document.getElementById('ruleFormCancelBtn').style.display = '';
+  document.getElementById('ruleFormSaveBtn').textContent = '更新规则';
+  showRuleFormError('');
+}
+
+async function savePermissionRule() {
+  showRuleFormError('');
+  const payload = {
+    name: document.getElementById('ruleFormName').value.trim() || null,
+    kind: document.getElementById('ruleFormKind').value,
+    path_prefix: document.getElementById('ruleFormPath').value.trim() || null,
+    command_pattern: document.getElementById('ruleFormCmd').value.trim() || null,
+    action: document.getElementById('ruleFormAction').value,
+    priority: Number(document.getElementById('ruleFormPriority').value || 100),
+    reason: document.getElementById('ruleFormReason').value.trim(),
+  };
+  try {
+    const isEdit = Boolean(permState.editingRuleId);
+    const method = isEdit ? 'PUT' : 'POST';
+    const path = isEdit
+      ? `/api/permissions/rules/${encodeURIComponent(permState.editingRuleId)}`
+      : '/api/permissions/rules';
+    const r = await gwFetch(method, path, payload);
+    if (r.ok) {
+      cancelEditPermissionRule();
+      showToast(isEdit ? '规则已更新并原子持久化' : '规则已新增并原子持久化', 'ok');
+      await refreshPermissionsCenter();
+    } else {
+      let msg = r.body;
+      try { msg = JSON.parse(r.body)?.error?.message || msg; } catch (_) {}
+      showRuleFormError(msg);
+    }
+  } catch (e) {
+    showRuleFormError('保存规则异常: ' + e);
+  }
+}
+
+async function togglePermissionRule(id) {
+  const r = permState.rules.find(x => x.id === id);
+  if (!r) return;
+  try {
+    const res = await gwFetch('PUT', `/api/permissions/rules/${encodeURIComponent(id)}`, {
+      name: r.name,
+      enabled: !r.enabled,
+      priority: r.priority,
+      kind: r.kind || 'any',
+      path_prefix: r.path_prefix || null,
+      command_pattern: r.command_pattern || null,
+      exact_command: Boolean(r.exact_command),
+      action: r.action,
+      reason: r.reason || '',
+    });
+    if (res.ok) {
+      showToast(!r.enabled ? '已启用规则' : '已停用规则', 'ok');
+      await refreshPermissionsCenter();
+    }
+  } catch (e) {
+    showToast('切换规则状态异常: ' + e, 'err');
+  }
+}
+
+async function deletePermissionRule(id) {
+  try {
+    const r = await gwFetch('DELETE', `/api/permissions/rules/${encodeURIComponent(id)}`);
+    if (r.ok) {
+      if (permState.editingRuleId === id) cancelEditPermissionRule();
+      showToast('已删除规则并原子持久化', 'ok');
+      await refreshPermissionsCenter();
+    } else {
+      showToast('删除规则失败: ' + r.body, 'err');
+    }
+  } catch (e) {
+    showToast('删除规则异常: ' + e, 'err');
+  }
+}
+
+function startPermCountdownTicker() {
+  if (permCountdownTimer) return;
+  permCountdownTimer = setInterval(() => {
+    if (!permState.pending.length) return;
+    const now = Date.now();
+    for (const p of permState.pending) {
+      const timeoutSecs = Math.max(1, Number(p.timeout_secs || permState.timeoutSecs || 60));
+      const expiresMs = Number(p.expires_at_ms || ((p.expires_at || 0) * 1000) || (now + timeoutSecs * 1000));
+      const remainMs = Math.max(0, expiresMs - now);
+      const remainSec = Math.ceil(remainMs / 1000);
+      const pct = Math.max(0, Math.min(100, (remainMs / (timeoutSecs * 1000)) * 100));
+      const cd = document.querySelector(`[data-perm-countdown="${CSS.escape(p.id)}"]`);
+      if (cd) cd.textContent = `剩余 ${remainSec}s`;
+      const bar = document.querySelector(`[data-perm-bar="${CSS.escape(p.id)}"]`);
+      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+      const fcd = document.querySelector(`[data-perm-float-countdown="${CSS.escape(p.id)}"]`);
+      if (fcd) fcd.textContent = `剩余 ${remainSec}s`;
+    }
+  }, 250);
+}
+
 let statusPollTimer = null;
 
 async function applyMinimizeToTray(enabled) {
@@ -4977,10 +6172,25 @@ async function init() {
     appendGwLog('[init error] ' + e);
   }
 
+  const notifyChk = document.getElementById('permNotifyToggle');
+  if (notifyChk) notifyChk.checked = permNotifyEnabled;
+  bindPermissionDelegatedEvents();
+  startPermCountdownTicker();
+  await listen('gateway-event-status', (ev) => {
+    const p = ev.payload || {};
+    renderPermSseStatus(p.state || 'disconnected', p.detail || '');
+    if (p.state === 'unauthorized') {
+      gwAuthError = true;
+      renderAuthPill(true, true);
+    }
+  });
+  await listen('gateway-event', (ev) => handleGatewayMgmtEvent(ev.payload));
   await listen('gateway-log', (ev) => appendGwLog(ev.payload));
   await listen('tray-navigate', (ev) => {
     if (ev.payload === 'clients') {
       switchTab('clients', document.getElementById('navClientsBtn'));
+    } else if (ev.payload === 'permissions') {
+      switchTab('permissions', document.getElementById('navPermissionsBtn'));
     }
   });
   await listen('tray-action', (ev) => {

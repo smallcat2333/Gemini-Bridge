@@ -38,6 +38,9 @@ struct AppState {
     cli_active: Mutex<Option<ActiveCliHandle>>,
     logs: Mutex<VecDeque<String>>,
     http: reqwest::Client,
+    sse_http: reqwest::Client,
+    events_stream_seq: AtomicU64,
+    events_stream_stop: Mutex<Option<oneshot::Sender<()>>>,
     minimize_to_tray: AtomicBool,
     is_exiting: AtomicBool,
     tray_start_item: Mutex<Option<MenuItem<tauri::Wry>>>,
@@ -50,6 +53,10 @@ impl AppState {
             .timeout(Duration::from_secs(240))
             .build()
             .expect("failed to build reqwest client");
+        let sse_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build reqwest sse client");
         Self {
             gateway_child: Mutex::new(None),
             gateway_pid: Mutex::new(None),
@@ -58,6 +65,9 @@ impl AppState {
             cli_active: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             http,
+            sse_http,
+            events_stream_seq: AtomicU64::new(0),
+            events_stream_stop: Mutex::new(None),
             minimize_to_tray: AtomicBool::new(true),
             is_exiting: AtomicBool::new(false),
             tray_start_item: Mutex::new(None),
@@ -173,6 +183,390 @@ struct RunCliArgs {
 struct CliEventPayload {
     kind: String,
     line: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StartEventsStreamArgs {
+    port: u16,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GatewayMgmtEventPayload {
+    id: Option<String>,
+    event: String,
+    data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GatewayEventStatusPayload {
+    state: String,
+    attempt: u32,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct NotifyPermissionArgs {
+    title: String,
+    body: String,
+    #[serde(default)]
+    pending_count: usize,
+    #[serde(default)]
+    focus_window: bool,
+    #[serde(default = "default_true_flag")]
+    system_notify: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSseFrame {
+    id: Option<String>,
+    event: String,
+    data: String,
+}
+
+#[derive(Default)]
+struct SseFrameParser {
+    buf: Vec<u8>,
+    event_name: Option<String>,
+    event_id: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl SseFrameParser {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<ParsedSseFrame> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if line.is_empty() {
+                if let Some(frame) = self.flush_frame() {
+                    frames.push(frame);
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, val) = match line.split_once(':') {
+                Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+                None => (line.as_str(), ""),
+            };
+            match field {
+                "event" => self.event_name = Some(val.to_string()),
+                "id" => {
+                    if !val.contains('\0') {
+                        self.event_id = Some(val.to_string());
+                    }
+                }
+                "data" => self.data_lines.push(val.to_string()),
+                _ => {}
+            }
+        }
+        frames
+    }
+
+    fn flush_frame(&mut self) -> Option<ParsedSseFrame> {
+        if self.data_lines.is_empty() && self.event_name.is_none() {
+            return None;
+        }
+        let data = self.data_lines.join("\n");
+        let event = self
+            .event_name
+            .take()
+            .unwrap_or_else(|| "message".to_string());
+        let id = self.event_id.clone();
+        self.data_lines.clear();
+        if data.is_empty() && event == "message" {
+            return None;
+        }
+        Some(ParsedSseFrame { id, event, data })
+    }
+}
+
+fn format_tray_tooltip(pending_count: usize) -> String {
+    if pending_count > 0 {
+        format!("Gemini Bridge · {pending_count} 条待人工审批")
+    } else {
+        "Gemini Bridge · Desktop Harness".to_string()
+    }
+}
+
+fn update_tray_tooltip_for_pending(app: &AppHandle, pending_count: usize) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(format_tray_tooltip(pending_count)));
+    }
+}
+
+fn extract_pending_count_from_sse(event_name: &str, data: &str) -> Option<usize> {
+    let val: serde_json::Value = serde_json::from_str(data).ok()?;
+    if event_name == "snapshot" {
+        return val.get("pending").and_then(|v| v.as_array()).map(|a| a.len());
+    }
+    val.get("pending_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+}
+
+#[cfg(windows)]
+fn spawn_windows_toast_nonblocking(title: String, body: String) {
+    if std::env::var("GEMINI_BRIDGE_DISABLE_SYSTEM_NOTIFY")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return;
+    }
+    let script = r#"try {
+  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+  $t = [System.Security.SecurityElement]::Escape($env:GB_NOTIFY_TITLE)
+  $b = [System.Security.SecurityElement]::Escape($env:GB_NOTIFY_BODY)
+  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+  $xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>")
+  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+  $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+} catch {}"#;
+    tokio::spawn(async move {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .env("GB_NOTIFY_TITLE", title)
+        .env("GB_NOTIFY_BODY", body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status().await;
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_windows_toast_nonblocking(_title: String, _body: String) {}
+
+#[tauri::command]
+async fn start_events_stream(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    args: StartEventsStreamArgs,
+) -> Result<(), String> {
+    let seq = state.events_stream_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let prior = {
+        let mut guard = state.events_stream_stop.lock().await;
+        guard.replace(stop_tx)
+    };
+    if let Some(tx) = prior {
+        let _ = tx.send(());
+    }
+
+    let state_arc = Arc::clone(state.inner());
+    let sse_http = state_arc.sse_http.clone();
+    let url = format!("http://127.0.0.1:{}/api/events", args.port);
+    let api_key = args
+        .api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    tokio::spawn(async move {
+        let mut last_event_id: Option<String> = None;
+        let mut attempt: u32 = 0;
+        let mut backoff_secs: u64 = 1;
+        let mut ended_unauthorized = false;
+
+        loop {
+            if state_arc.events_stream_seq.load(Ordering::SeqCst) != seq {
+                break;
+            }
+            attempt = attempt.saturating_add(1);
+            let status_state = if attempt == 1 {
+                "connecting"
+            } else {
+                "reconnecting"
+            };
+            let _ = app.emit(
+                "gateway-event-status",
+                GatewayEventStatusPayload {
+                    state: status_state.to_string(),
+                    attempt,
+                    detail: format!("正在连接 {url}"),
+                },
+            );
+
+            let mut req = sse_http
+                .get(&url)
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache");
+            if let Some(ref key) = api_key {
+                req = req
+                    .header("Authorization", format!("Bearer {key}"))
+                    .header("x-api-key", key.as_str());
+            }
+            if let Some(ref lid) = last_event_id {
+                req = req.header("Last-Event-ID", lid.as_str());
+            }
+
+            let resp_res = tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                res = req.send() => res,
+            };
+
+            match resp_res {
+                Ok(mut resp) => {
+                    let code = resp.status().as_u16();
+                    if code == 401 {
+                        ended_unauthorized = true;
+                        let _ = app.emit(
+                            "gateway-event-status",
+                            GatewayEventStatusPayload {
+                                state: "unauthorized".to_string(),
+                                attempt,
+                                detail: "管理事件流鉴权失败 (401)，请核对顶栏 API Key".to_string(),
+                            },
+                        );
+                        break;
+                    }
+                    if !resp.status().is_success() {
+                        let _ = app.emit(
+                            "gateway-event-status",
+                            GatewayEventStatusPayload {
+                                state: "reconnecting".to_string(),
+                                attempt,
+                                detail: format!("事件流响应异常 (HTTP {code})，{backoff_secs}s 后重连"),
+                            },
+                        );
+                    } else {
+                        backoff_secs = 1;
+                        let _ = app.emit(
+                            "gateway-event-status",
+                            GatewayEventStatusPayload {
+                                state: "connected".to_string(),
+                                attempt,
+                                detail: "事件流已连接".to_string(),
+                            },
+                        );
+
+                        let mut parser = SseFrameParser::default();
+                        loop {
+                            let next_chunk = tokio::select! {
+                                biased;
+                                _ = &mut stop_rx => {
+                                    return;
+                                }
+                                chunk = resp.chunk() => chunk,
+                            };
+                            match next_chunk {
+                                Ok(Some(bytes)) => {
+                                    if state_arc.events_stream_seq.load(Ordering::SeqCst) != seq {
+                                        return;
+                                    }
+                                    for frame in parser.push_chunk(&bytes) {
+                                        if let Some(ref fid) = frame.id {
+                                            if !fid.is_empty() {
+                                                last_event_id = Some(fid.clone());
+                                            }
+                                        }
+                                        if let Some(cnt) =
+                                            extract_pending_count_from_sse(&frame.event, &frame.data)
+                                        {
+                                            update_tray_tooltip_for_pending(&app, cnt);
+                                        }
+                                        let _ = app.emit(
+                                            "gateway-event",
+                                            GatewayMgmtEventPayload {
+                                                id: frame.id,
+                                                event: frame.event,
+                                                data: frame.data,
+                                            },
+                                        );
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = app.emit(
+                        "gateway-event-status",
+                        GatewayEventStatusPayload {
+                            state: "reconnecting".to_string(),
+                            attempt,
+                            detail: format!("事件流连接中断 ({err})，{backoff_secs}s 后重试"),
+                        },
+                    );
+                }
+            }
+
+            let wait = Duration::from_secs(backoff_secs);
+            backoff_secs = (backoff_secs * 2).min(8);
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+
+        if !ended_unauthorized && state_arc.events_stream_seq.load(Ordering::SeqCst) == seq {
+            let _ = app.emit(
+                "gateway-event-status",
+                GatewayEventStatusPayload {
+                    state: "disconnected".to_string(),
+                    attempt,
+                    detail: "事件流已停止".to_string(),
+                },
+            );
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_events_stream(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.events_stream_seq.fetch_add(1, Ordering::SeqCst);
+    let prior = {
+        let mut guard = state.events_stream_stop.lock().await;
+        guard.take()
+    };
+    if let Some(tx) = prior {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn notify_permission_request(
+    app: AppHandle,
+    args: NotifyPermissionArgs,
+) -> Result<(), String> {
+    update_tray_tooltip_for_pending(&app, args.pending_count);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+    if args.focus_window {
+        restore_main_window(&app);
+    }
+    if args.system_notify {
+        spawn_windows_toast_nonblocking(args.title, args.body);
+    }
+    Ok(())
 }
 
 fn detect_default_paths() -> (String, String) {
@@ -1216,6 +1610,15 @@ fn restore_main_window(app: &AppHandle) {
 }
 
 fn kill_managed_children_nonblocking(state: &Arc<AppState>) {
+    state.events_stream_seq.fetch_add(1, Ordering::SeqCst);
+    if let Some(tx) = state
+        .events_stream_stop
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take())
+    {
+        let _ = tx.send(());
+    }
     let gw = state
         .gateway_child
         .try_lock()
@@ -1238,6 +1641,8 @@ fn setup_system_tray(
     state: &Arc<AppState>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let permissions_item =
+        MenuItem::with_id(app, "tray_permissions", "打开权限审批中心", true, None::<&str>)?;
     let clients_item =
         MenuItem::with_id(app, "tray_clients", "打开客户端接入中心", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -1264,6 +1669,7 @@ fn setup_system_tray(
         app,
         &[
             &show_item,
+            &permissions_item,
             &clients_item,
             &sep1,
             &start_gw_item,
@@ -1284,6 +1690,10 @@ fn setup_system_tray(
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => restore_main_window(app),
+            "tray_permissions" => {
+                restore_main_window(app);
+                let _ = app.emit("tray-navigate", "permissions");
+            }
             "tray_clients" => {
                 restore_main_window(app);
                 let _ = app.emit("tray-navigate", "clients");
@@ -1390,6 +1800,9 @@ fn main() {
             stop_gateway,
             gateway_http,
             gateway_http_stream,
+            start_events_stream,
+            stop_events_stream,
+            notify_permission_request,
             run_cli_task,
             stop_cli_task,
             set_tray_gateway_state,
@@ -1713,6 +2126,33 @@ public static class WinSpawn {
         assert!(
             browser_survived_cancel,
             "breakaway browser (PID {browser_pid_b}) MUST survive CLI cancel/quit"
+        );
+    }
+
+    #[test]
+    fn sse_frame_parser_handles_chunked_utf8_comments_and_multiline_data() {
+        let mut parser = SseFrameParser::default();
+        let part1 = b":keepalive\n\nid: 42\nevent: permission_pending\ndata: {\"title\":\"\xE5\x85\xB3";
+        let part2 = b"\xE8\x81\x94\xE6\x96\x87\xE4\xBB\xB6\xE5\xA4\xB9\"}\ndata: line2\n\n";
+        assert!(parser.push_chunk(part1).is_empty());
+        let frames = parser.push_chunk(part2);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id.as_deref(), Some("42"));
+        assert_eq!(frames[0].event, "permission_pending");
+        assert_eq!(frames[0].data, "{\"title\":\"关联文件夹\"}\nline2");
+    }
+
+    #[test]
+    fn tray_tooltip_and_pending_count_extractors_work() {
+        assert_eq!(format_tray_tooltip(0), "Gemini Bridge · Desktop Harness");
+        assert_eq!(format_tray_tooltip(2), "Gemini Bridge · 2 条待人工审批");
+        assert_eq!(
+            extract_pending_count_from_sse("snapshot", r#"{"pending":[{"id":"a"},{"id":"b"}]}"#),
+            Some(2)
+        );
+        assert_eq!(
+            extract_pending_count_from_sse("permission_pending", r#"{"pending_count":3}"#),
+            Some(3)
         );
     }
 }
