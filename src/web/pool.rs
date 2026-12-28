@@ -5845,21 +5845,31 @@ pub(crate) fn compute_stream_delta(emitted: &str, current: &str) -> Option<Strin
     None
 }
 
-const GENERIC_FALLBACK_ERROR_MARKERS: &[&str] = &[
-    // English Gemini Web generic fallback error phrases
+/// Optional leading apology/interjection prefixes that Gemini Web may prepend to a generic
+/// fallback error reply (normalized: lowercase, punctuation stripped, whitespace collapsed).
+const GENERIC_FALLBACK_LEADING_APOLOGIES: &[&str] = &[
+    "im sorry",
+    "i am sorry",
+    "sorry",
+    "oops",
+    "很抱歉",
+    "抱歉",
+    "对不起",
+    "對不起",
+];
+
+/// Anchored core generic fallback error stems (must appear at the start of the normalized reply
+/// after optional leading apology, and any trailing text must consist strictly of allowed fallback
+/// retry/inability/error-code clauses).
+const GENERIC_FALLBACK_ERROR_STEMS: &[&str] = &[
+    // English stems
     "i encountered an error doing what you asked",
     "i encountered an error",
-    "im sorry i encountered an error",
-    "sorry i encountered an error",
-    "im sorry something went wrong",
-    "sorry something went wrong",
-    "oops something went wrong",
-    "something went wrong please try again",
     "something went wrong",
     "there was an error generating a response",
     "there was an error generating",
     "there was an error processing your request",
-    "sorry there was an error",
+    "there was an error",
     "an error occurred while generating",
     "an error occurred while processing your request",
     "an error occurred",
@@ -5867,80 +5877,28 @@ const GENERIC_FALLBACK_ERROR_MARKERS: &[&str] = &[
     "error generating response",
     "unable to generate a response",
     "failed to generate a response",
-    // Simplified & Traditional Chinese: code limitation / refusal fallback phrases
+    // Simplified & Traditional Chinese: code limitation / refusal fallback stems
     "由于程序代码的局限",
     "由於程式碼的侷限",
     "由於程式碼的局限",
     "由於程式碼的限制",
-    "很抱歉由于程序代码的局限",
-    "抱歉由于程序代码的局限",
-    "很抱歉由於程式碼的侷限",
-    "很抱歉由於程式碼的局限",
-    "抱歉由於程式碼的侷限",
-    "抱歉由於程式碼的局限",
     "程序代码的局限",
     "程式碼的侷限",
-    // Simplified & Traditional Chinese: common Gemini Web generic fallback error sentences
-    "出错了请稍后重试",
-    "出错了请稍后再试",
-    "出錯了請稍後重試",
-    "出錯了請稍後再試",
-    "出了点问题请稍后重试",
-    "出了点问题请稍后再试",
-    "出了点问题无法生成内容",
-    "出了点问题无法完成",
-    "出了點問題請稍後重試",
-    "出了點問題請稍後再試",
-    "出了點問題無法生成內容",
-    "出了點問題無法完成",
-    "出了些问题请稍后重试",
-    "出了些问题请稍后再试",
-    "出了些問題請稍後重試",
-    "出了些問題請稍後再試",
-    "出现错误请稍后重试",
-    "出现错误请稍后再试",
-    "出現錯誤請稍後重試",
-    "出現錯誤請稍後再試",
-    "出现了错误请稍后重试",
-    "出现了错误请稍后再试",
-    "出現了錯誤請稍後重試",
-    "出現了錯誤請稍後再試",
-    "发生错误请稍后重试",
-    "发生错误请稍后再试",
-    "發生錯誤請稍後重試",
-    "發生錯誤請稍後再試",
-    "发生了错误请稍后重试",
-    "发生了错误请稍后再试",
-    "發生了錯誤請稍後重試",
-    "發生了錯誤請稍後再試",
-    "抱歉出错了",
-    "很抱歉出错了",
-    "抱歉出錯了",
-    "很抱歉出錯了",
-    "抱歉出了点问题",
-    "很抱歉出了点问题",
-    "抱歉出了點問題",
-    "很抱歉出了點問題",
-    "抱歉出了些问题",
-    "很抱歉出了些问题",
-    "抱歉出了些問題",
-    "很抱歉出了些問題",
-    "抱歉出现错误",
-    "很抱歉出现错误",
-    "抱歉出現錯誤",
-    "很抱歉出現錯誤",
-    "抱歉出现了错误",
-    "很抱歉出现了错误",
-    "抱歉出現了錯誤",
-    "很抱歉出現了錯誤",
-    "抱歉发生错误",
-    "很抱歉发生错误",
-    "抱歉發生錯誤",
-    "很抱歉發生錯誤",
-    "抱歉发生了错误",
-    "很抱歉发生了错误",
-    "抱歉發生了錯誤",
-    "很抱歉發生了錯誤",
+    // Simplified & Traditional Chinese: common Gemini Web generic fallback error stems
+    "出错了",
+    "出錯了",
+    "出了点问题",
+    "出了點問題",
+    "出了些问题",
+    "出了些問題",
+    "出现错误",
+    "出現錯誤",
+    "出现了错误",
+    "出現了錯誤",
+    "发生错误",
+    "發生錯誤",
+    "发生了错误",
+    "發生了錯誤",
     "生成回复时出错",
     "生成回复时发生错误",
     "生成内容时出错",
@@ -5958,62 +5916,87 @@ const GENERIC_FALLBACK_ERROR_MARKERS: &[&str] = &[
     "處理您的請求時發生錯誤",
     "處理你的請求時發生錯誤",
     "系统出错了",
+    "系统出错",
     "系统出现错误",
     "系统发生错误",
     "系統出錯了",
+    "系統出錯",
     "系統出現錯誤",
     "系統發生錯誤",
-    "无法生成回复请稍后重试",
-    "无法生成内容请稍后重试",
-    "無法生成回覆請稍後重試",
-    "無法生成內容請稍後重試",
-];
-
-/// Standalone short Chinese generic fallback error replies that must be intercepted when they
-/// constitute the entire short reply (or lead a short retry/failure notice), without falsely
-/// intercepting normal technical explanations that merely mention "出现错误"/"发生错误" mid-sentence.
-const GENERIC_FALLBACK_SHORT_EXACT_MARKERS: &[&str] = &[
-    "出错了",
-    "出錯了",
-    "出了点问题",
-    "出了點問題",
-    "出了些问题",
-    "出了些問題",
-    "出现错误",
-    "出現錯誤",
-    "出现了错误",
-    "出現了錯誤",
-    "发生错误",
-    "發生錯誤",
-    "发生了错误",
-    "發生了錯誤",
-    "系统出错",
-    "系統出錯",
     "无法生成回复",
     "无法生成内容",
     "無法生成回覆",
     "無法生成內容",
 ];
 
-const GENERIC_FALLBACK_SHORT_TAIL_CUES: &[&str] = &[
-    "请稍后",
-    "請稍後",
-    "重试",
-    "重試",
-    "再试",
-    "再試",
-    "无法",
-    "無法",
-    "抱歉",
-    "请求",
-    "請求",
-    "处理",
-    "處理",
-    "生成",
-    "回复",
-    "回覆",
-    "响应",
-    "回應",
+/// Strictly allowed short trailing clauses after a generic error stem (retry prompt, inability
+/// notice, or short error code). Any other trailing prose (e.g. technical explanations or line
+/// numbers) rejects the match so normal replies are never falsely intercepted.
+const GENERIC_FALLBACK_ALLOWED_TAIL_CLAUSES: &[&str] = &[
+    // English retry / inability / error-code clauses
+    "doing what you asked",
+    "while generating a response",
+    "while generating response",
+    "while generating",
+    "while processing your request",
+    "while processing the request",
+    "generating a response",
+    "generating response",
+    "a response",
+    "please try again later",
+    "please try again",
+    "try again later",
+    "try again",
+    "please refresh",
+    "please reload",
+    "please wait",
+    "error code",
+    "code",
+    "status",
+    // Simplified & Traditional Chinese retry / inability clauses
+    "请稍后重试",
+    "请稍后再试",
+    "请稍等重试",
+    "请重试",
+    "请再试一次",
+    "请再试",
+    "请刷新重试",
+    "请刷新页面",
+    "请刷新",
+    "請稍後重試",
+    "請稍後再試",
+    "請重試",
+    "請再試一次",
+    "請再試",
+    "請刷新頁面",
+    "无法生成内容",
+    "无法生成回复",
+    "无法完成该请求",
+    "无法完成你的请求",
+    "无法完成您的请求",
+    "无法完成请求",
+    "无法完成",
+    "无法继续完成该请求",
+    "无法继续完成",
+    "我无法继续完成该请求",
+    "我无法完成该请求",
+    "我无法完成你的请求",
+    "我无法完成您的请求",
+    "我无法处理该请求",
+    "无法处理该请求",
+    "无法处理你的请求",
+    "无法处理您的请求",
+    "無法生成內容",
+    "無法生成回覆",
+    "無法完成該請求",
+    "無法完成您的請求",
+    "無法完成",
+    "無法繼續完成該請求",
+    "無法繼續完成",
+    "我無法繼續完成該請求",
+    "我無法完成該請求",
+    "暂时无法处理",
+    "暫時無法處理",
 ];
 
 fn normalize_generic_error_probe(text: &str) -> String {
@@ -6035,51 +6018,170 @@ fn normalize_generic_error_probe(text: &str) -> String {
     out.trim().to_string()
 }
 
+fn strip_anchored_phrase<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(phrase)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    let phrase_ends_ascii = phrase.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_starts_ascii = rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    if phrase_ends_ascii && rest_starts_ascii {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+fn strip_leading_apology(norm: &str) -> &str {
+    for apology in GENERIC_FALLBACK_LEADING_APOLOGIES {
+        if let Some(rest) = strip_anchored_phrase(norm, apology) {
+            return rest;
+        }
+    }
+    norm
+}
+
+fn strip_short_error_code_token(text: &str) -> Option<&str> {
+    let token = text.split_whitespace().next()?;
+    let chars = token.chars().count();
+    if chars == 0 || chars > 8 {
+        return None;
+    }
+    let is_digits = token.chars().all(|c| c.is_ascii_digit());
+    let is_err_code = (token.starts_with('e') || token.starts_with("err"))
+        && token
+            .trim_start_matches("err")
+            .trim_start_matches('e')
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        && token.chars().any(|c| c.is_ascii_digit());
+    if is_digits || is_err_code {
+        Some(text[token.len()..].trim_start())
+    } else {
+        None
+    }
+}
+
+fn is_allowed_generic_error_tail(tail: &str) -> bool {
+    let mut rem = tail.trim();
+    if rem.chars().count() > 64 {
+        return false;
+    }
+    for _ in 0..4 {
+        if rem.is_empty() {
+            return true;
+        }
+        let mut matched = false;
+        for clause in GENERIC_FALLBACK_ALLOWED_TAIL_CLAUSES {
+            if let Some(next) = strip_anchored_phrase(rem, clause) {
+                rem = next;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(next) = strip_short_error_code_token(rem) {
+                rem = next;
+                matched = true;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    rem.is_empty()
+}
+
+fn is_allowed_generic_error_tail_prefix(tail: &str) -> bool {
+    let mut rem = tail.trim();
+    if rem.is_empty() {
+        return true;
+    }
+    if rem.chars().count() > 64 {
+        return false;
+    }
+    for _ in 0..4 {
+        if rem.is_empty() {
+            return true;
+        }
+        let mut matched = false;
+        for clause in GENERIC_FALLBACK_ALLOWED_TAIL_CLAUSES {
+            if let Some(next) = strip_anchored_phrase(rem, clause) {
+                rem = next;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(next) = strip_short_error_code_token(rem) {
+                rem = next;
+                matched = true;
+            }
+        }
+        if !matched {
+            return GENERIC_FALLBACK_ALLOWED_TAIL_CLAUSES
+                .iter()
+                .any(|c| c.starts_with(rem));
+        }
+    }
+    rem.is_empty()
+}
+
 /// Detect Gemini Web generic fallback error short replies before they can be streamed to clients.
+/// Uses start-anchored grammar `[apology] + <error stem> + [strict fallback tail]` with a hard
+/// length bound (`<= 100` normalized chars) so normal technical prose mentioning or starting with
+/// error words is never falsely intercepted.
 pub(crate) fn detect_generic_fallback_error(text: &str) -> Option<&'static str> {
     let norm = normalize_generic_error_probe(text);
     let char_len = norm.chars().count();
-    if norm.is_empty() || char_len > 400 {
+    if norm.is_empty() || char_len > 100 {
         return None;
     }
-    if let Some(m) = GENERIC_FALLBACK_ERROR_MARKERS
-        .iter()
-        .copied()
-        .find(|m| norm.contains(m))
-    {
-        return Some(m);
+    let body = strip_leading_apology(&norm);
+    if body.is_empty() {
+        return None;
     }
-    if let Some(m) = GENERIC_FALLBACK_SHORT_EXACT_MARKERS
-        .iter()
-        .copied()
-        .find(|m| {
-            norm == *m
-                || (char_len <= 60
-                    && norm.starts_with(m)
-                    && GENERIC_FALLBACK_SHORT_TAIL_CUES
-                        .iter()
-                        .any(|cue| norm.contains(cue)))
-        })
-    {
-        return Some(m);
+    for &stem in GENERIC_FALLBACK_ERROR_STEMS {
+        if let Some(tail) = strip_anchored_phrase(body, stem) {
+            if is_allowed_generic_error_tail(tail) {
+                return Some(stem);
+            }
+        }
     }
     None
 }
 
-/// True while the current text could still grow into a generic fallback error phrase; such
-/// prefixes are held back from SSE until they either diverge, settle as normal text, or match an
-/// error marker.
+/// True while the current text could still grow into an anchored generic fallback error phrase;
+/// such prefixes are held back from SSE until they diverge into normal prose, settle as normal
+/// short text, or complete into a confirmed generic fallback error.
 pub(crate) fn is_generic_fallback_error_prefix(text: &str) -> bool {
     let norm = normalize_generic_error_probe(text);
     if norm.is_empty() || norm.chars().count() > 80 {
         return false;
     }
-    GENERIC_FALLBACK_ERROR_MARKERS
+    if GENERIC_FALLBACK_LEADING_APOLOGIES
         .iter()
-        .any(|m| m.starts_with(&norm))
-        || GENERIC_FALLBACK_SHORT_EXACT_MARKERS
-            .iter()
-            .any(|m| m.starts_with(&norm))
+        .any(|a| a.starts_with(&norm))
+    {
+        return true;
+    }
+    let body = strip_leading_apology(&norm);
+    if body.is_empty() {
+        return true;
+    }
+    if GENERIC_FALLBACK_ERROR_STEMS
+        .iter()
+        .any(|s| s.starts_with(body))
+    {
+        return true;
+    }
+    for &stem in GENERIC_FALLBACK_ERROR_STEMS {
+        if let Some(tail) = strip_anchored_phrase(body, stem) {
+            if is_allowed_generic_error_tail_prefix(tail) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn preview_fallback_error(text: &str) -> String {
@@ -6555,9 +6657,17 @@ async fn wait_for_reply_stream(
             last_thoughts = thought_text.clone();
         }
 
-        // Intercept Gemini Web generic fallback error short replies BEFORE any SSE delta is sent,
-        // and hold text that could still grow into such an error phrase.
-        if has_new && !text.is_empty() && emitted_text.trim().is_empty() {
+        // Intercept Gemini Web generic fallback error short replies ONLY once generation has
+        // stopped (`!generating && !waiting_input`), BEFORE any SSE delta is sent. While still
+        // generating, suspected generic error prefixes and standalone error stems are held back
+        // from SSE so normal technical prose starting with e.g. "出错了：" or
+        // "Something went wrong in line 12..." can diverge and stream without false interception.
+        if has_new
+            && !text.is_empty()
+            && !generating
+            && !waiting_input
+            && emitted_text.trim().is_empty()
+        {
             if let Some(marker) = detect_generic_fallback_error(&text) {
                 debug!(
                     "Intercepted generic Gemini fallback error ({}) before SSE output on tab {}: {}",
@@ -6574,11 +6684,13 @@ async fn wait_for_reply_stream(
 
         // Stream any prose already emitted BEFORE the permission card so TTFT stays fast.
         // Always keep `last_text` synchronized with DOM text even while holding a suspected generic
-        // error prefix so short legitimate replies (e.g. "Sorry") still reach the settle branch.
+        // error prefix so short legitimate replies (e.g. "Sorry", "出错") still reach the settle branch.
         let mut holding_generic_error_prefix = false;
         if has_new && !text.is_empty() {
             let hold_for_generic_error = emitted_text.trim().is_empty()
-                && is_generic_fallback_error_prefix(&text);
+                && !settled
+                && (is_generic_fallback_error_prefix(&text)
+                    || (generating && detect_generic_fallback_error(&text).is_some()));
             holding_generic_error_prefix = hold_for_generic_error;
             if !hold_for_generic_error {
                 if ttft_ms.is_none() {
@@ -7412,6 +7524,7 @@ mod pool_unit_tests {
         assert!(detect_generic_fallback_error("I encountered an error").is_some());
         assert!(detect_generic_fallback_error("I'm sorry, I encountered an error.").is_some());
         assert!(detect_generic_fallback_error("There was an error generating a response.").is_some());
+        assert!(detect_generic_fallback_error("Something went wrong (5)").is_some());
         assert!(
             detect_generic_fallback_error("由于程序代码的局限，我无法继续完成该请求。").is_some()
         );
@@ -7427,6 +7540,7 @@ mod pool_unit_tests {
             "出了点问题，无法生成内容",
             "出了點問題",
             "出了點問題，請稍後重試。",
+            "出了點問題，請稍後再試。",
             "出了些问题",
             "出现错误",
             "出现错误，请稍后重试。",
@@ -7445,25 +7559,30 @@ mod pool_unit_tests {
                 "expected Chinese generic fallback error to be intercepted: {cn_err}"
             );
         }
-        // Normal technical replies mentioning error terms mid-sentence MUST NOT be falsely intercepted
-        assert!(
-            detect_generic_fallback_error("Here is a normal answer about Rust ownership.")
-                .is_none()
-        );
-        assert!(
-            detect_generic_fallback_error("在 Rust 中当函数出现错误时，通常返回 Result<T, E>。")
-                .is_none()
-        );
-        assert!(
-            detect_generic_fallback_error("如果服务发生错误，请检查日志并确认端口配置。")
-                .is_none()
-        );
-        assert!(
-            detect_generic_fallback_error("出错了怎么办？首先检查网络连接，再确认配置文件。")
-                .is_none()
-        );
+        // Normal technical replies mentioning, quoting, or starting with error terms MUST NOT be falsely intercepted
+        for normal_prose in [
+            "Here is a normal answer about Rust ownership.",
+            "在 Rust 中当函数出现错误时，通常返回 Result<T, E>。",
+            "如果服务发生错误，请检查日志并确认端口配置。",
+            "出错了怎么办？首先检查网络连接，再确认配置文件。",
+            "出现错误的原因是配置文件缺少必填字段 port，请补齐后重启。",
+            "出错了：第 42 行存在未闭合的花括号，请检查函数体末尾。",
+            "发生错误时请检查返回的 Result<T, E> 并打印上下文日志。",
+            "出了点问题，不过我们可以按以下三步排查：1. 查端口 2. 看日志 3. 重启服务。",
+            "There was an error in your unit test mock because the timeout was set to 1ms instead of 5000ms.",
+            "Something went wrong in line 12 of your Rust code because the mutex was poisoned.",
+            "When debugging the gateway, seeing Something went wrong in the browser UI usually means the upstream session dropped.",
+            "如果你在页面看到「出错了，请稍后重试。」提示，通常是因为上游会话临时异常或网络抖动。",
+        ] {
+            assert!(
+                detect_generic_fallback_error(normal_prose).is_none(),
+                "normal technical prose must NOT be falsely intercepted: {normal_prose}"
+            );
+        }
         // Short incomplete prefix alone must NOT be misclassified as a confirmed error so short replies can settle
         assert!(detect_generic_fallback_error("出错").is_none());
+        assert!(detect_generic_fallback_error("抱歉").is_none());
+        assert!(detect_generic_fallback_error("There was an").is_none());
         let long_normal = format!(
             "I encountered an error doing what you asked, but this is a long quoted explanation. {}",
             "x".repeat(420)
@@ -7473,18 +7592,28 @@ mod pool_unit_tests {
         assert!(is_generic_fallback_error_prefix("I encount"));
         assert!(is_generic_fallback_error_prefix("\"I encountered"));
         assert!(is_generic_fallback_error_prefix("There was"));
+        assert!(is_generic_fallback_error_prefix("There was an error"));
+        assert!(is_generic_fallback_error_prefix("Something went"));
+        assert!(is_generic_fallback_error_prefix("Something went wrong"));
         assert!(is_generic_fallback_error_prefix("由于程序"));
         assert!(is_generic_fallback_error_prefix("很抱歉，由于程序"));
-        assert!(is_generic_fallback_error_prefix("Something went"));
         assert!(is_generic_fallback_error_prefix("出错"));
+        assert!(is_generic_fallback_error_prefix("出错了"));
         assert!(is_generic_fallback_error_prefix("出了点"));
+        assert!(is_generic_fallback_error_prefix("出了点问题"));
         assert!(is_generic_fallback_error_prefix("出现"));
+        assert!(is_generic_fallback_error_prefix("出现错误"));
         assert!(is_generic_fallback_error_prefix("发生"));
+        assert!(is_generic_fallback_error_prefix("发生错误"));
         assert!(is_generic_fallback_error_prefix("發生"));
+        assert!(is_generic_fallback_error_prefix("抱歉"));
+        assert!(is_generic_fallback_error_prefix("抱歉，出了"));
         assert!(!is_generic_fallback_error_prefix("I can help you with that"));
         assert!(!is_generic_fallback_error_prefix("Here is the answer"));
         assert!(!is_generic_fallback_error_prefix("很抱歉，我无法完成这个请求"));
         assert!(!is_generic_fallback_error_prefix("在 Rust 中出现错误"));
+        assert!(!is_generic_fallback_error_prefix("出错了：第 42 行存在未闭合的花括号"));
+        assert!(!is_generic_fallback_error_prefix("Something went wrong in line 12"));
     }
 
     #[test]
