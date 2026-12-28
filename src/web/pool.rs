@@ -5846,16 +5846,28 @@ pub(crate) fn compute_stream_delta(emitted: &str, current: &str) -> Option<Strin
 }
 
 const GENERIC_FALLBACK_ERROR_MARKERS: &[&str] = &[
+    // English Gemini Web generic fallback error phrases
     "i encountered an error doing what you asked",
     "i encountered an error",
     "im sorry i encountered an error",
     "sorry i encountered an error",
     "im sorry something went wrong",
+    "sorry something went wrong",
+    "oops something went wrong",
     "something went wrong please try again",
     "something went wrong",
+    "there was an error generating a response",
+    "there was an error generating",
+    "there was an error processing your request",
+    "sorry there was an error",
     "an error occurred while generating",
+    "an error occurred while processing your request",
     "an error occurred",
+    "error generating a response",
     "error generating response",
+    "unable to generate a response",
+    "failed to generate a response",
+    // Simplified & Traditional Chinese: code limitation / refusal fallback phrases
     "由于程序代码的局限",
     "由於程式碼的侷限",
     "由於程式碼的局限",
@@ -5868,6 +5880,140 @@ const GENERIC_FALLBACK_ERROR_MARKERS: &[&str] = &[
     "抱歉由於程式碼的局限",
     "程序代码的局限",
     "程式碼的侷限",
+    // Simplified & Traditional Chinese: common Gemini Web generic fallback error sentences
+    "出错了请稍后重试",
+    "出错了请稍后再试",
+    "出錯了請稍後重試",
+    "出錯了請稍後再試",
+    "出了点问题请稍后重试",
+    "出了点问题请稍后再试",
+    "出了点问题无法生成内容",
+    "出了点问题无法完成",
+    "出了點問題請稍後重試",
+    "出了點問題請稍後再試",
+    "出了點問題無法生成內容",
+    "出了點問題無法完成",
+    "出了些问题请稍后重试",
+    "出了些问题请稍后再试",
+    "出了些問題請稍後重試",
+    "出了些問題請稍後再試",
+    "出现错误请稍后重试",
+    "出现错误请稍后再试",
+    "出現錯誤請稍後重試",
+    "出現錯誤請稍後再試",
+    "出现了错误请稍后重试",
+    "出现了错误请稍后再试",
+    "出現了錯誤請稍後重試",
+    "出現了錯誤請稍後再試",
+    "发生错误请稍后重试",
+    "发生错误请稍后再试",
+    "發生錯誤請稍後重試",
+    "發生錯誤請稍後再試",
+    "发生了错误请稍后重试",
+    "发生了错误请稍后再试",
+    "發生了錯誤請稍後重試",
+    "發生了錯誤請稍後再試",
+    "抱歉出错了",
+    "很抱歉出错了",
+    "抱歉出錯了",
+    "很抱歉出錯了",
+    "抱歉出了点问题",
+    "很抱歉出了点问题",
+    "抱歉出了點問題",
+    "很抱歉出了點問題",
+    "抱歉出了些问题",
+    "很抱歉出了些问题",
+    "抱歉出了些問題",
+    "很抱歉出了些問題",
+    "抱歉出现错误",
+    "很抱歉出现错误",
+    "抱歉出現錯誤",
+    "很抱歉出現錯誤",
+    "抱歉出现了错误",
+    "很抱歉出现了错误",
+    "抱歉出現了錯誤",
+    "很抱歉出現了錯誤",
+    "抱歉发生错误",
+    "很抱歉发生错误",
+    "抱歉發生錯誤",
+    "很抱歉發生錯誤",
+    "抱歉发生了错误",
+    "很抱歉发生了错误",
+    "抱歉發生了錯誤",
+    "很抱歉發生了錯誤",
+    "生成回复时出错",
+    "生成回复时发生错误",
+    "生成内容时出错",
+    "生成内容时发生错误",
+    "生成回覆時出錯",
+    "生成回覆時發生錯誤",
+    "生成內容時出錯",
+    "生成內容時發生錯誤",
+    "处理您的请求时出错",
+    "处理你的请求时出错",
+    "处理您的请求时发生错误",
+    "处理你的请求时发生错误",
+    "處理您的請求時出錯",
+    "處理你的請求時出錯",
+    "處理您的請求時發生錯誤",
+    "處理你的請求時發生錯誤",
+    "系统出错了",
+    "系统出现错误",
+    "系统发生错误",
+    "系統出錯了",
+    "系統出現錯誤",
+    "系統發生錯誤",
+    "无法生成回复请稍后重试",
+    "无法生成内容请稍后重试",
+    "無法生成回覆請稍後重試",
+    "無法生成內容請稍後重試",
+];
+
+/// Standalone short Chinese generic fallback error replies that must be intercepted when they
+/// constitute the entire short reply (or lead a short retry/failure notice), without falsely
+/// intercepting normal technical explanations that merely mention "出现错误"/"发生错误" mid-sentence.
+const GENERIC_FALLBACK_SHORT_EXACT_MARKERS: &[&str] = &[
+    "出错了",
+    "出錯了",
+    "出了点问题",
+    "出了點問題",
+    "出了些问题",
+    "出了些問題",
+    "出现错误",
+    "出現錯誤",
+    "出现了错误",
+    "出現了錯誤",
+    "发生错误",
+    "發生錯誤",
+    "发生了错误",
+    "發生了錯誤",
+    "系统出错",
+    "系統出錯",
+    "无法生成回复",
+    "无法生成内容",
+    "無法生成回覆",
+    "無法生成內容",
+];
+
+const GENERIC_FALLBACK_SHORT_TAIL_CUES: &[&str] = &[
+    "请稍后",
+    "請稍後",
+    "重试",
+    "重試",
+    "再试",
+    "再試",
+    "无法",
+    "無法",
+    "抱歉",
+    "请求",
+    "請求",
+    "处理",
+    "處理",
+    "生成",
+    "回复",
+    "回覆",
+    "响应",
+    "回應",
 ];
 
 fn normalize_generic_error_probe(text: &str) -> String {
@@ -5892,13 +6038,32 @@ fn normalize_generic_error_probe(text: &str) -> String {
 /// Detect Gemini Web generic fallback error short replies before they can be streamed to clients.
 pub(crate) fn detect_generic_fallback_error(text: &str) -> Option<&'static str> {
     let norm = normalize_generic_error_probe(text);
-    if norm.is_empty() || norm.chars().count() > 400 {
+    let char_len = norm.chars().count();
+    if norm.is_empty() || char_len > 400 {
         return None;
     }
-    GENERIC_FALLBACK_ERROR_MARKERS
+    if let Some(m) = GENERIC_FALLBACK_ERROR_MARKERS
         .iter()
         .copied()
         .find(|m| norm.contains(m))
+    {
+        return Some(m);
+    }
+    if let Some(m) = GENERIC_FALLBACK_SHORT_EXACT_MARKERS
+        .iter()
+        .copied()
+        .find(|m| {
+            norm == *m
+                || (char_len <= 60
+                    && norm.starts_with(m)
+                    && GENERIC_FALLBACK_SHORT_TAIL_CUES
+                        .iter()
+                        .any(|cue| norm.contains(cue)))
+        })
+    {
+        return Some(m);
+    }
+    None
 }
 
 /// True while the current text could still grow into a generic fallback error phrase; such
@@ -5912,6 +6077,9 @@ pub(crate) fn is_generic_fallback_error_prefix(text: &str) -> bool {
     GENERIC_FALLBACK_ERROR_MARKERS
         .iter()
         .any(|m| m.starts_with(&norm))
+        || GENERIC_FALLBACK_SHORT_EXACT_MARKERS
+            .iter()
+            .any(|m| m.starts_with(&norm))
 }
 
 fn preview_fallback_error(text: &str) -> String {
@@ -7243,14 +7411,59 @@ mod pool_unit_tests {
         .is_some());
         assert!(detect_generic_fallback_error("I encountered an error").is_some());
         assert!(detect_generic_fallback_error("I'm sorry, I encountered an error.").is_some());
+        assert!(detect_generic_fallback_error("There was an error generating a response.").is_some());
         assert!(
             detect_generic_fallback_error("由于程序代码的局限，我无法继续完成该请求。").is_some()
         );
         assert!(detect_generic_fallback_error("由於程式碼的侷限").is_some());
+        // Common Simplified & Traditional Chinese Gemini Web generic fallback short replies
+        for cn_err in [
+            "出错了",
+            "出错了，请稍后重试。",
+            "出错了，请稍后再试",
+            "出錯了，請稍後重試。",
+            "出了点问题",
+            "出了点问题，请稍后重试。",
+            "出了点问题，无法生成内容",
+            "出了點問題",
+            "出了點問題，請稍後重試。",
+            "出了些问题",
+            "出现错误",
+            "出现错误，请稍后重试。",
+            "出现了错误",
+            "发生错误",
+            "发生了错误",
+            "发生了错误，请稍后再试。",
+            "發生錯誤，請稍後再試。",
+            "抱歉，出了点问题",
+            "抱歉，出错了。",
+            "处理您的请求时出错，请稍后再试。",
+            "生成回复时出错",
+        ] {
+            assert!(
+                detect_generic_fallback_error(cn_err).is_some(),
+                "expected Chinese generic fallback error to be intercepted: {cn_err}"
+            );
+        }
+        // Normal technical replies mentioning error terms mid-sentence MUST NOT be falsely intercepted
         assert!(
             detect_generic_fallback_error("Here is a normal answer about Rust ownership.")
                 .is_none()
         );
+        assert!(
+            detect_generic_fallback_error("在 Rust 中当函数出现错误时，通常返回 Result<T, E>。")
+                .is_none()
+        );
+        assert!(
+            detect_generic_fallback_error("如果服务发生错误，请检查日志并确认端口配置。")
+                .is_none()
+        );
+        assert!(
+            detect_generic_fallback_error("出错了怎么办？首先检查网络连接，再确认配置文件。")
+                .is_none()
+        );
+        // Short incomplete prefix alone must NOT be misclassified as a confirmed error so short replies can settle
+        assert!(detect_generic_fallback_error("出错").is_none());
         let long_normal = format!(
             "I encountered an error doing what you asked, but this is a long quoted explanation. {}",
             "x".repeat(420)
@@ -7259,12 +7472,19 @@ mod pool_unit_tests {
 
         assert!(is_generic_fallback_error_prefix("I encount"));
         assert!(is_generic_fallback_error_prefix("\"I encountered"));
+        assert!(is_generic_fallback_error_prefix("There was"));
         assert!(is_generic_fallback_error_prefix("由于程序"));
         assert!(is_generic_fallback_error_prefix("很抱歉，由于程序"));
         assert!(is_generic_fallback_error_prefix("Something went"));
+        assert!(is_generic_fallback_error_prefix("出错"));
+        assert!(is_generic_fallback_error_prefix("出了点"));
+        assert!(is_generic_fallback_error_prefix("出现"));
+        assert!(is_generic_fallback_error_prefix("发生"));
+        assert!(is_generic_fallback_error_prefix("發生"));
         assert!(!is_generic_fallback_error_prefix("I can help you with that"));
         assert!(!is_generic_fallback_error_prefix("Here is the answer"));
         assert!(!is_generic_fallback_error_prefix("很抱歉，我无法完成这个请求"));
+        assert!(!is_generic_fallback_error_prefix("在 Rust 中出现错误"));
     }
 
     #[test]
