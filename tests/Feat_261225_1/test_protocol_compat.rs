@@ -75,6 +75,8 @@ struct MockCdpState {
     closed_targets: usize,
     poll_count: usize,
     current_response_count: usize,
+    composer_has_text: bool,
+    submitted_user_turns: usize,
 }
 
 impl MockCdpState {
@@ -136,6 +138,8 @@ async fn spawn_mock_cdp(state: Arc<Mutex<MockCdpState>>) -> (u16, tokio::task::J
                                     g.navigated_urls.push(u.to_string());
                                     g.current_page_url = u.to_string();
                                     g.current_response_count = 0;
+                                    g.composer_has_text = false;
+                                    g.submitted_user_turns = 0;
                                 }
                                 json!({ "frameId": "frame-1" })
                             }
@@ -163,6 +167,7 @@ async fn spawn_mock_cdp(state: Arc<Mutex<MockCdpState>>) -> (u16, tokio::task::J
                                         let page_url = g.current_page_url.clone();
                                         g.captured_prompts.push(t.to_string());
                                         g.captured_submissions.push((page_url, t.to_string()));
+                                        g.composer_has_text = !t.trim().is_empty();
                                         g.poll_count = 0;
                                     }
                                     g.slow_submit_delay_ms
@@ -252,6 +257,42 @@ async fn spawn_mock_cdp(state: Arc<Mutex<MockCdpState>>) -> (u16, tokio::task::J
 fn handle_mock_eval(expr: &str, state: &Arc<Mutex<MockCdpState>>) -> Value {
     if expr.contains("loginRequired") {
         return json!({ "ready": true, "captcha": false, "loginRequired": false, "reason": "" });
+    }
+    if expr.contains("editorPresent") && expr.contains("userQueryCount") {
+        let g = state.lock().unwrap();
+        return json!({
+            "editorPresent": true,
+            "editorEmpty": !g.composer_has_text,
+            "hasText": g.composer_has_text,
+            "pendingAttachmentChips": 0,
+            "stopVisible": false,
+            "thinkingOrBusy": false,
+            "userQueryCount": g.submitted_user_turns,
+            "latestUserQueryText": "",
+            "modelResponseCount": g.current_response_count,
+            "sendButtonAvailable": g.composer_has_text,
+            "sendX": 120.0,
+            "sendY": 120.0,
+            "sendW": 32.0,
+            "sendH": 32.0
+        });
+    }
+    if expr.contains("findSendButton(editor)") && expr.contains("editorEmpty: false") {
+        let mut g = state.lock().unwrap();
+        if !g.composer_has_text {
+            return json!({ "clicked": false, "stopVisible": false, "editorEmpty": true });
+        }
+        g.composer_has_text = false;
+        g.submitted_user_turns += 1;
+        return json!({
+            "clicked": true,
+            "stopVisible": false,
+            "editorEmpty": false,
+            "x": 120.0,
+            "y": 120.0,
+            "w": 32.0,
+            "h": 32.0
+        });
     }
     if expr.contains("nodes.length") && expr.contains("model-response") && !expr.contains("const lastThoughtLen") {
         let g = state.lock().unwrap();

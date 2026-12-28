@@ -13,9 +13,12 @@ use crate::web::permissions::{
     PermissionMode, FINGERPRINT_COOLDOWN_MS, MAX_AUTO_APPROVALS_PER_TURN,
 };
 use crate::web::stall::{
-    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs, stop_generation_for_cancel,
-    stop_generation_reliable, try_click_continue_button, try_click_regenerate_button,
-    DomProgressSnapshot, DomProgressTracker, WaitStreamOutcome,
+    clear_stalled_turn_via_new_chat, effective_stall_timeout_secs,
+    evaluate_triple_dom_verification, normalize_dom_probe_text, should_fire_temp_chat_cdp_fallback,
+    stop_generation_for_cancel, stop_generation_reliable, try_click_continue_button,
+    try_click_regenerate_button, DomProgressSnapshot, DomProgressTracker, MaybeSentVerdict,
+    SendConfirmEvidence, SendDispatchMethod, SendDomBaseline, SendDomVerificationSnapshot,
+    SendState, SendStateMachine, WaitStreamOutcome,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -38,6 +41,10 @@ const PATROL_INTERVAL_SECS: u64 = 15;
 const CAPTCHA_COOLDOWN_SECS: u64 = 60;
 const SESSION_IDLE_TTL_SECS: u64 = 30 * 60;
 const MAX_TRACKED_SESSIONS: usize = 64;
+const TEMP_CHAT_CDP_FALLBACK_DEBOUNCE_MS: u64 = 950;
+const SUBMIT_COMPOSER_CLEAR_WINDOW_MS: u64 = 1250;
+const TRIPLE_DOM_VERIFY_SAMPLES: usize = 3;
+const TRIPLE_DOM_VERIFY_INTERVAL_MS: u64 = 160;
 
 pub const SUPPORTED_MODELS: &[(&str, &str)] = &[
     ("gemini-web-auto", "Keep current Gemini Web model selection"),
@@ -1995,6 +2002,7 @@ impl WebPool {
 
             let _in_flight_guard = self.accounts.begin_in_flight(&account.id);
             let mut emitted_any = false;
+            let mut send_state = SendState::Preparing;
             let attempt_res = self
                 .run_single_attempt(
                     req,
@@ -2007,6 +2015,7 @@ impl WebPool {
                     channels.meta_tx.as_ref(),
                     &mut channels.cancel,
                     &mut emitted_any,
+                    &mut send_state,
                 )
                 .await;
             drop(_in_flight_guard);
@@ -2041,43 +2050,68 @@ impl WebPool {
                         reset_hint.clone(),
                         cooldown_secs,
                     );
-                    if !emitted_any && next.is_some() {
-                        if relayed_from.is_none() {
-                            relayed_from = Some(account.display_name.clone());
-                        }
-                        self.drain_standby_tabs().await;
-                        warn!(
-                            "Account '{}' hit quota limit before streaming started; automatically relaying to next account",
-                            account.display_name
-                        );
-                        continue;
-                    }
-                    return Err(BridgeError::QuotaExhausted {
-                        account_id: account.id,
+                    let quota_err = BridgeError::QuotaExhausted {
+                        account_id: account.id.clone(),
                         model,
                         reason,
                         reset_hint,
                         cooldown_secs,
-                    });
-                }
-                Err(BridgeError::LoginRequired(reason)) => {
-                    self.accounts.record_usage(&account.id, false, 0, 0);
-                    let next = self.accounts.mark_login_required(&account.id, &reason);
-                    if !emitted_any && next.is_some() {
+                    };
+                    if send_state.allows_account_relay(&quota_err, emitted_any) && next.is_some() {
                         if relayed_from.is_none() {
                             relayed_from = Some(account.display_name.clone());
                         }
                         self.drain_standby_tabs().await;
                         warn!(
-                            "Account '{}' requires login; automatically relaying to next account",
-                            account.display_name
+                            "Account '{}' hit quota limit before streaming started (SendState={:?}); automatically relaying to next account",
+                            account.display_name, send_state
                         );
                         continue;
                     }
-                    return Err(BridgeError::LoginRequired(reason));
+                    if next.is_some() && !send_state.allows_account_relay(&quota_err, emitted_any) {
+                        warn!(
+                            "Account '{}' hit quota error while SendState={:?} (emitted_any={}); suppressing automatic account relay",
+                            account.display_name, send_state, emitted_any
+                        );
+                    }
+                    return Err(quota_err);
+                }
+                Err(BridgeError::LoginRequired(reason)) => {
+                    self.accounts.record_usage(&account.id, false, 0, 0);
+                    let next = self.accounts.mark_login_required(&account.id, &reason);
+                    let login_err = BridgeError::LoginRequired(reason);
+                    if send_state.allows_account_relay(&login_err, emitted_any) && next.is_some() {
+                        if relayed_from.is_none() {
+                            relayed_from = Some(account.display_name.clone());
+                        }
+                        self.drain_standby_tabs().await;
+                        warn!(
+                            "Account '{}' requires login before send (SendState={:?}); automatically relaying to next account",
+                            account.display_name, send_state
+                        );
+                        continue;
+                    }
+                    if next.is_some() && !send_state.allows_account_relay(&login_err, emitted_any) {
+                        warn!(
+                            "Account '{}' reported LoginRequired while SendState={:?} (emitted_any={}); suppressing automatic account relay",
+                            account.display_name, send_state, emitted_any
+                        );
+                    }
+                    return Err(login_err);
                 }
                 Err(other) => {
                     self.accounts.record_usage(&account.id, false, 0, 0);
+                    if send_state.is_maybe_sent() {
+                        warn!(
+                            "Account '{}' failed in ambiguous SendState={:?}; blind resend and account relay suppressed",
+                            account.display_name, send_state
+                        );
+                    } else if send_state.is_pre_send_failed() {
+                        debug!(
+                            "Account '{}' failed pre-send ({:?}): {}",
+                            account.display_name, send_state, other
+                        );
+                    }
                     return Err(other);
                 }
             }
@@ -2097,7 +2131,9 @@ impl WebPool {
         meta_tx: Option<&mpsc::UnboundedSender<(String, Option<String>)>>,
         cancel: &mut Option<TurnCancelToken>,
         emitted_any: &mut bool,
+        send_state: &mut SendState,
     ) -> Result<TurnResponse, BridgeError> {
+        *send_state = SendState::Preparing;
         // Layer 3: Checkout a reusable tab slot (max 3 tabs total), preferring in-page「新对话」SPA click.
         let task_mode = req.task_mode.unwrap_or(self.config.default_task_mode);
         let saved_chat_url: Option<String> = if let Some(b) = binding.as_deref_mut() {
@@ -2217,10 +2253,15 @@ impl WebPool {
             let default_thinking = self.default_thinking_level();
             let effective_thinking = normalize_thinking_level(req.thinking_level.as_deref())
                 .or(default_thinking);
-            if req.model != "gemini-web-auto" {
-                let _ = select_model_and_thinking(&tab, &req.model, None).await;
-            }
-            let _ = apply_thinking_protocol_override(&tab, effective_thinking.as_deref()).await;
+            let native_thinking =
+                thinking_native_level_for_mode(task_mode_active, effective_thinking.as_deref());
+            let _ = select_model_and_thinking(&tab, &req.model, native_thinking).await;
+            let _ = apply_thinking_protocol_override(
+                &tab,
+                effective_thinking.as_deref(),
+                thinking_protocol_write_allowed(task_mode_active),
+            )
+            .await;
             let pre_served_model = detect_active_web_model(&tab, &req.model).await;
 
             let (prompt_to_send, attachments_to_send, used_incremental) = if !is_new_chat {
@@ -2265,18 +2306,28 @@ impl WebPool {
                 effective_thinking.as_deref(),
             );
 
-            slot_guard.mark_submitted();
             let sub_outcome = {
                 tokio::select! {
                     biased;
                     _ = wait_turn_cancelled(cancel) => None,
-                    sub_res = submit_prompt(&tab, prompt_to_send, &attachment_paths, self.config.txt_upload_threshold) => {
+                    sub_res = submit_prompt(
+                        &tab,
+                        prompt_to_send,
+                        &attachment_paths,
+                        self.config.txt_upload_threshold,
+                        send_state,
+                        Some(&slot_guard),
+                    ) => {
                         Some(sub_res)
                     }
                 }
             };
             match sub_outcome {
                 None => {
+                    // Client disconnected while `submit_prompt` was in-flight (file upload,
+                    // text insertion, or dispatch confirmation). Mark submitted so checkin/drop
+                    // enforces the <=2s Stop-or-close SLA and never leaves dirty composer state.
+                    slot_guard.mark_submitted();
                     info!(
                         "SSE client disconnected during prompt submission; stopping tab {}",
                         tab.target_id
@@ -2355,6 +2406,106 @@ impl WebPool {
                     audits,
                     ..
                 } => (content, thoughts, ttft_ms, audits),
+                WaitStreamOutcome::GenericError {
+                    text,
+                    mut audits,
+                } => {
+                    warn!(
+                        "Gemini Web returned generic fallback error ({} chars) on tab {}; clean-retrying once in-tab without streaming error text...",
+                        text.chars().count(),
+                        tab.target_id
+                    );
+                    stop_generation(&tab).await;
+                    if is_turn_cancelled(cancel) {
+                        return Err(BridgeError::Cancelled(
+                            "Client disconnected during generic-error recovery".into(),
+                        ));
+                    }
+                    if *emitted_any {
+                        return Err(BridgeError::CaptureFailed(format!(
+                            "Gemini Web returned generic error after partial stream output: {}",
+                            preview_fallback_error(&text)
+                        )));
+                    }
+                    if Instant::now() + Duration::from_secs(3) >= deadline {
+                        return Err(BridgeError::CaptureFailed(format!(
+                            "Gemini Web returned generic error: {}",
+                            preview_fallback_error(&text)
+                        )));
+                    }
+                    let full_attachment_paths = req.full_attachments.paths();
+                    let retry_prev_count = reset_clean_chat_and_submit_prompt(
+                        &tab,
+                        &account.app_url,
+                        host.kind.is_gemini_desktop(),
+                        self.temporary_chat_enabled(),
+                        task_mode_active,
+                        &req.model,
+                        effective_thinking.as_deref(),
+                        req.full_prompt.as_str(),
+                        &full_attachment_paths,
+                        self.config.txt_upload_threshold,
+                        deadline,
+                        cancel,
+                        send_state,
+                        Some(&slot_guard),
+                    )
+                    .await?;
+                    info!(
+                        "Generic-error self-heal: reset clean chat in-tab and re-submitted prompt on tab {}",
+                        tab.target_id
+                    );
+                    match wait_for_reply_stream(
+                        &tab,
+                        retry_prev_count,
+                        started,
+                        deadline,
+                        delta_tx,
+                        thought_tx,
+                        req.include_thoughts,
+                        cancel,
+                        &mut stop_confirmed,
+                        emitted_any,
+                        &account.id,
+                        &req.model,
+                        &self.permissions,
+                        effective_perm_mode,
+                        req.session_key.as_deref(),
+                        effective_stall_secs,
+                        false,
+                        None,
+                    )
+                    .await?
+                    {
+                        WaitStreamOutcome::Completed {
+                            content,
+                            thoughts,
+                            ttft_ms,
+                            audits: retry_audits,
+                            ..
+                        } => {
+                            audits.extend(retry_audits);
+                            (content, thoughts, ttft_ms, audits)
+                        }
+                        WaitStreamOutcome::GenericError {
+                            text: retry_text,
+                            ..
+                        } => {
+                            stop_generation(&tab).await;
+                            return Err(BridgeError::CaptureFailed(format!(
+                                "Gemini Web returned generic error again after clean retry: {}",
+                                preview_fallback_error(&retry_text)
+                            )));
+                        }
+                        _ => {
+                            stop_generation(&tab).await;
+                            return Err(BridgeError::CaptureFailed(
+                                "Gemini Web clean retry after generic error did not complete"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
                 WaitStreamOutcome::StalledPreOutput {
                     elapsed_secs,
                     mut audits,
@@ -2386,32 +2537,21 @@ impl WebPool {
                         );
                         regen_base
                     } else if is_new_chat {
-                        let spa_cleared =
-                            clear_stalled_turn_via_new_chat(&tab, &account.app_url, deadline)
-                                .await?;
-                        if !spa_cleared {
-                            wait_for_composer(&tab, deadline).await?;
-                        }
-                        if self.temporary_chat_enabled() {
-                            let _ = ensure_temporary_chat(&tab, deadline, cancel).await?;
-                        }
-                        if task_mode_active {
-                            let _ = ensure_task_mode(&tab, host.kind.is_gemini_desktop()).await;
-                        }
-                        if req.model != "gemini-web-auto" {
-                            let _ = select_model_and_thinking(&tab, &req.model, None).await;
-                        }
-                        let _ = apply_thinking_protocol_override(
+                        let fresh_count = reset_clean_chat_and_submit_prompt(
                             &tab,
+                            &account.app_url,
+                            host.kind.is_gemini_desktop(),
+                            self.temporary_chat_enabled(),
+                            task_mode_active,
+                            &req.model,
                             effective_thinking.as_deref(),
-                        )
-                        .await;
-                        let fresh_count = count_model_responses(&tab).await.unwrap_or(0);
-                        submit_prompt(
-                            &tab,
                             prompt_to_send,
                             &attachment_paths,
                             self.config.txt_upload_threshold,
+                            deadline,
+                            cancel,
+                            send_state,
+                            Some(&slot_guard),
                         )
                         .await?;
                         info!(
@@ -2427,6 +2567,8 @@ impl WebPool {
                             prompt_to_send,
                             &attachment_paths,
                             self.config.txt_upload_threshold,
+                            send_state,
+                            Some(&slot_guard),
                         )
                         .await?;
                         info!(
@@ -2467,6 +2609,13 @@ impl WebPool {
                         } => {
                             audits.extend(retry_audits);
                             (content, thoughts, ttft_ms, audits)
+                        }
+                        WaitStreamOutcome::GenericError { text, .. } => {
+                            stop_generation(&tab).await;
+                            return Err(BridgeError::CaptureFailed(format!(
+                                "Gemini Web returned generic error after stall retry: {}",
+                                preview_fallback_error(&text)
+                            )));
                         }
                         _ => {
                             stop_generation(&tab).await;
@@ -2517,6 +2666,8 @@ impl WebPool {
                             "请紧接着刚才中断的位置继续输出剩余内容，不要重复已输出的部分。",
                             &[],
                             self.config.txt_upload_threshold,
+                            send_state,
+                            Some(&slot_guard),
                         )
                         .await?;
                         info!(
@@ -2572,6 +2723,13 @@ impl WebPool {
                             };
                             (merged, merged_thoughts, first_ttft.or(cont_ttft), audits)
                         }
+                        WaitStreamOutcome::GenericError { text, .. } => {
+                            stop_generation(&tab).await;
+                            return Err(BridgeError::CaptureFailed(format!(
+                                "Gemini Web returned generic error after mid-stream continuation: {}",
+                                preview_fallback_error(&text)
+                            )));
+                        }
                         _ => {
                             stop_generation(&tab).await;
                             return Err(BridgeError::Timeout(
@@ -2622,7 +2780,7 @@ impl WebPool {
         }
         .await;
 
-        let submitted_prompt = slot_guard.was_submitted();
+        let submitted_prompt = slot_guard.was_submitted() || send_state.may_have_reached_server();
         let detached_session = slot_guard.was_detached();
         slot_guard.disarm();
         self.checkin_tab_slot(
@@ -3827,17 +3985,35 @@ async fn ensure_temporary_chat(
         return Ok(false);
     }
 
-    let wait_until = (Instant::now() + Duration::from_secs(3)).min(deadline);
+    let clicked_at = Instant::now();
+    let wait_until = (clicked_at + Duration::from_secs(3)).min(deadline);
     let mut tried_cdp_click = false;
     while Instant::now() < wait_until {
-        sleep_cancellable(Duration::from_millis(160), cancel).await?;
-        let replies = count_model_responses(tab).await.unwrap_or(1);
-        if replies == 0 && composer_is_ready(tab).await && is_temporary_chat_active(tab).await {
-            sleep_cancellable(Duration::from_millis(180), cancel).await?;
-            debug!("Temporary Chat (临时对话) activated on tab {}", tab.target_id);
-            return Ok(true);
+        sleep_cancellable(Duration::from_millis(120), cancel).await?;
+        let active = is_temporary_chat_active(tab).await;
+        if active {
+            let replies = count_model_responses(tab).await.unwrap_or(1);
+            if replies == 0 && composer_is_ready(tab).await {
+                sleep_cancellable(Duration::from_millis(180), cancel).await?;
+                if is_temporary_chat_active(tab).await {
+                    debug!("Temporary Chat (临时对话) activated on tab {}", tab.target_id);
+                    return Ok(true);
+                }
+            }
+            // State already confirms activation: never fire a same-coordinate fallback click
+            // that could toggle Temporary Chat back off.
+            continue;
         }
-        if !tried_cdp_click {
+        if should_fire_temp_chat_cdp_fallback(
+            tried_cdp_click,
+            active,
+            clicked_at.elapsed().as_millis() as u64,
+            TEMP_CHAT_CDP_FALLBACK_DEBOUNCE_MS,
+        ) {
+            // Re-verify immediately before the single trusted CDP fallback click.
+            if is_temporary_chat_active(tab).await {
+                continue;
+            }
             tried_cdp_click = true;
             let x = res.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = res.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -3848,7 +4024,10 @@ async fn ensure_temporary_chat(
             }
         }
     }
-    Ok(count_model_responses(tab).await.unwrap_or(1) == 0 && composer_is_ready(tab).await)
+    // State is authoritative: only report success when Temporary Chat is actually active.
+    Ok(count_model_responses(tab).await.unwrap_or(1) == 0
+        && composer_is_ready(tab).await
+        && is_temporary_chat_active(tab).await)
 }
 
 /// Switch an existing Gemini Web tab to a fresh blank conversation by clicking the in-page
@@ -4285,15 +4464,42 @@ async fn resolve_wire_thinking_level(
     task_mode_active: bool,
     served_model: &str,
 ) -> Option<String> {
-    if let Ok(val) = tab
-        .eval_json("Number(window.__gbLastSentThinkingEnum || 0)")
-        .await
-    {
-        if let Some(n) = val.as_u64() {
-            if let Some(mapped) = proto_enum_to_thinking_level(n as u8) {
-                return Some(mapped.to_string());
+    let read_observed = || async {
+        tab.eval_json("Number(window.__gbLastSentThinkingEnum || 0)")
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u8)
+            .unwrap_or(0)
+    };
+    let mut observed = read_observed().await;
+    // If a thinking level was requested but the request hook has not yet observed the
+    // outgoing payload, poll briefly so Chat mode can report the real wire enum.
+    if observed == 0 && effective_thinking.is_some() {
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            observed = read_observed().await;
+            if observed > 0 {
+                break;
             }
         }
+    }
+    resolve_effort_from_observation(
+        observed,
+        effective_thinking,
+        task_mode_active,
+        served_model,
+    )
+}
+
+fn resolve_effort_from_observation(
+    observed_enum: u8,
+    effective_thinking: Option<&str>,
+    task_mode_active: bool,
+    served_model: &str,
+) -> Option<String> {
+    if let Some(mapped) = proto_enum_to_thinking_level(observed_enum) {
+        return Some(mapped.to_string());
     }
     if let Some(eff) = effective_thinking.and_then(|s| normalize_thinking_level(Some(s))) {
         return Some(eff);
@@ -4304,18 +4510,28 @@ async fn resolve_wire_thinking_level(
     None
 }
 
-/// Install or update an idempotent in-page XHR/fetch Protobuf hook that both:
-/// - Observes the actual outgoing thinking level (`window.__gbLastSentThinkingEnum`, even in `Auto` mode)
-/// - Forces `target_enum` (`1=low`, `4=medium`, `2=high`) across BOTH Chat (`对话`) and Task (`任务`, `f50=40`) modes when `target_enum > 0`.
-async fn apply_thinking_protocol_override(
-    tab: &CdpTab,
-    thinking_level: Option<&str>,
-) -> Result<(), BridgeError> {
-    let target_enum = thinking_level_to_proto_enum(thinking_level);
-    let script = format!(
+fn thinking_native_level_for_mode(
+    task_mode_active: bool,
+    effective_thinking: Option<&str>,
+) -> Option<&str> {
+    if task_mode_active {
+        None
+    } else {
+        effective_thinking
+    }
+}
+
+fn thinking_protocol_write_allowed(task_mode_active: bool) -> bool {
+    task_mode_active
+}
+
+fn build_thinking_protocol_hook_script(target_enum: u8, allow_write: bool) -> String {
+    let allow_write_js = if allow_write { "true" } else { "false" };
+    format!(
         r#"(() => {{
+            window.__gbAllowThinkingWrite = {allow_write_js};
             window.__gbTargetThinkingEnum = {target_enum};
-            window.__gbLastSentThinkingEnum = {target_enum};
+            window.__gbLastSentThinkingEnum = 0;
             if (window.__gbThinkingHookInstalled) {{
                 return window.__gbTargetThinkingEnum;
             }}
@@ -4389,31 +4605,37 @@ async fn apply_thinking_protocol_override(
             const origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url, ...rest) {{
                 let finalUrl = String(url);
+                const allowWrite = Boolean(window.__gbAllowThinkingWrite);
                 const lvl = Number(window.__gbTargetThinkingEnum || 0);
-                if (finalUrl.includes('processSession') && finalUrl.includes('httpHeaders=')) {{
+                const isProcHeaders = finalUrl.includes('processSession') && finalUrl.includes('httpHeaders=');
+                if (isProcHeaders) {{
                     try {{
-                        finalUrl = finalUrl.replace(/(\$httpHeaders|httpHeaders)=([^&]+)/, (full, key, enc) => {{
-                            let dec = decodeURIComponent(enc);
-                            dec = dec.replace(/(x-goog-ext-525001261-bin:)([^\r\n]+)/i, (_, prefix, b64) => {{
-                                const bytes = b64ToBytes(b64.trim());
-                                const res = visitVarintAtPath(bytes, 0, bytes.length, [16], 0, lvl);
-                                if (res.lastRead > 0) window.__gbLastSentThinkingEnum = res.lastRead;
-                                if (lvl > 0) {{
-                                    window.__gbLastSentThinkingEnum = lvl;
-                                    if (res.count > 0) {{
-                                        return prefix + bytesToB64(bytes);
-                                    }}
-                                    const ext = new Uint8Array(bytes.length + 3);
-                                    ext.set(bytes, 0);
-                                    ext[bytes.length] = 0x80;
-                                    ext[bytes.length + 1] = 0x01;
-                                    ext[bytes.length + 2] = lvl & 0x7f;
-                                    return prefix + bytesToB64(ext);
-                                }}
-                                return prefix + b64;
-                            }});
-                            return key + '=' + encodeURIComponent(dec);
+                        const inspectHeaders = (dec, mutate) => dec.replace(/(x-goog-ext-525001261-bin:)([^\r\n]+)/i, (full, prefix, b64) => {{
+                            const bytes = b64ToBytes(b64.trim());
+                            const newVal = (mutate && allowWrite && lvl > 0) ? lvl : 0;
+                            const res = visitVarintAtPath(bytes, 0, bytes.length, [16], 0, newVal);
+                            if (res.lastRead > 0) window.__gbLastSentThinkingEnum = res.lastRead;
+                            if (mutate && allowWrite && lvl > 0 && res.count > 0) {{
+                                window.__gbLastSentThinkingEnum = lvl;
+                                return prefix + bytesToB64(bytes);
+                            }}
+                            return full;
                         }});
+                        if (allowWrite && lvl > 0) {{
+                            finalUrl = finalUrl.replace(/(\$httpHeaders|httpHeaders)=([^&]+)/, (full, key, enc) => {{
+                                try {{
+                                    const dec = decodeURIComponent(enc);
+                                    const updated = inspectHeaders(dec, true);
+                                    return key + '=' + encodeURIComponent(updated);
+                                }} catch (_) {{ return full; }}
+                            }});
+                        }} else {{
+                            // Chat / read-only: inspect a decoded copy without mutating the URL.
+                            const m = finalUrl.match(/(?:\$httpHeaders|httpHeaders)=([^&]+)/);
+                            if (m) {{
+                                try {{ inspectHeaders(decodeURIComponent(m[1]), false); }} catch (_) {{}}
+                            }}
+                        }}
                     }} catch (_) {{}}
                 }}
                 this.__gbProcSession = finalUrl.includes('processSession');
@@ -4421,15 +4643,17 @@ async fn apply_thinking_protocol_override(
             }};
             XMLHttpRequest.prototype.send = function(body) {{
                 let finalBody = body;
+                const allowWrite = Boolean(window.__gbAllowThinkingWrite);
                 const lvl = Number(window.__gbTargetThinkingEnum || 0);
                 if (this.__gbProcSession && typeof body === 'string' && body.includes('___data__=')) {{
                     try {{
                         finalBody = body.replace(/(req\d+___data__)=([^&]+)/g, (full, key, enc) => {{
                             const bytes = b64ToBytes(decodeURIComponent(enc));
                             if (bytes.length > 200) {{
-                                const res = visitVarintAtPath(bytes, 0, bytes.length, [1, 8, 5, 1, 81], 0, lvl);
+                                const newVal = (allowWrite && lvl > 0) ? lvl : 0;
+                                const res = visitVarintAtPath(bytes, 0, bytes.length, [1, 8, 5, 1, 81], 0, newVal);
                                 if (res.lastRead > 0) window.__gbLastSentThinkingEnum = res.lastRead;
-                                if (lvl > 0 && res.count > 0) {{
+                                if (allowWrite && lvl > 0 && res.count > 0) {{
                                     window.__gbLastSentThinkingEnum = lvl;
                                     return key + '=' + encodeURIComponent(bytesToB64(bytes));
                                 }}
@@ -4443,13 +4667,14 @@ async fn apply_thinking_protocol_override(
 
             const origFetch = window.fetch;
             window.fetch = function(input, init) {{
+                const allowWrite = Boolean(window.__gbAllowThinkingWrite);
                 const lvl = Number(window.__gbTargetThinkingEnum || 0);
                 if (init && init.headers) {{
                     try {{
                         const inspectOrPatchJspb = (raw) => {{
                             const arr = JSON.parse(raw);
                             if (Array.isArray(arr) && arr.length > 15) {{
-                                if (lvl > 0) {{
+                                if (allowWrite && lvl > 0) {{
                                     arr[15] = lvl;
                                     window.__gbLastSentThinkingEnum = lvl;
                                     return JSON.stringify(arr);
@@ -4472,9 +4697,26 @@ async fn apply_thinking_protocol_override(
                 }}
                 return origFetch.apply(this, arguments);
             }};
-            return lvl;
+            return Number(window.__gbTargetThinkingEnum || 0);
         }})()"#
-    );
+    )
+}
+
+/// Install or update an idempotent in-page XHR/fetch Protobuf hook that:
+/// - Observes the actual outgoing thinking level (`window.__gbLastSentThinkingEnum`, even in `Auto` mode)
+/// - Only in Task (`任务`) mode allows in-place rewrite of existing f16/f81/arr[15] when `allow_write` is true
+/// - In Chat (`对话`) mode is strictly read-only observation (never appends f16 or rewrites f81/URL/body/jspb).
+async fn apply_thinking_protocol_override(
+    tab: &CdpTab,
+    thinking_level: Option<&str>,
+    allow_write: bool,
+) -> Result<(), BridgeError> {
+    let target_enum = if allow_write {
+        thinking_level_to_proto_enum(thinking_level)
+    } else {
+        0
+    };
+    let script = build_thinking_protocol_hook_script(target_enum, allow_write);
     let _ = tab.eval_json(&script).await;
     Ok(())
 }
@@ -4516,6 +4758,21 @@ async fn select_model_and_thinking(
                     await sleep(25);
                 }}
             }};
+            const isVis = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+            const menuItems = () => Array.from(document.querySelectorAll(
+                '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], ' +
+                '.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="radio"], ' +
+                '.cdk-overlay-container button'
+            )).filter(isVis);
+            const waitMenuItems = async () => {{
+                let items = [];
+                for (let i = 0; i < 10; i++) {{
+                    await sleep(30);
+                    items = menuItems();
+                    if (items.length > 0) return items;
+                }}
+                return items;
+            }};
             const picker = document.querySelector('[data-test-id="bard-mode-menu-button"], .pill-ui-logo-container button.input-area-switch, .trailing-actions-wrapper.with-model-picker button.input-area-switch, button.input-area-switch[aria-label*="模式"], button.input-area-switch[aria-label*="mode" i], bard-mode-switcher button, button[aria-label*="模式选择器"], button[aria-label*="mode picker" i]');
             if (!picker) return false;
 
@@ -4525,36 +4782,61 @@ async fn select_model_and_thinking(
                 return true;
             }}
 
+            await closeOverlays();
             picker.click();
-            let items = [];
-            for (let i = 0; i < 8; i++) {{
-                await sleep(30);
-                items = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitemradio"]'));
-                if (items.length > 0) break;
-            }}
+            let items = await waitMenuItems();
 
             if (!modelAlreadySelected && kws.length > 0) {{
                 for (const item of items) {{
                     const txt = (item.innerText || item.getAttribute('aria-label') || '').trim();
                     if (kws.some(k => txt.toLowerCase().includes(k.toLowerCase()))) {{
                         item.click();
-                        await sleep(50);
+                        await sleep(80);
                         break;
                     }}
                 }}
             }}
 
             if (thinking) {{
-                const map = {{ low: ['低', 'Low'], medium: ['中', 'Medium'], high: ['高', 'High'] }};
+                const map = {{ low: ['低', 'low'], medium: ['中', 'medium'], high: ['高', 'high'] }};
                 const tKws = map[thinking.toLowerCase()] || [];
-                const tItems = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="radio"], .cdk-overlay-container button'));
-                for (const item of tItems) {{
-                    const txt = (item.innerText || '').trim();
-                    if (tKws.some(k => txt === k || txt.includes(k))) {{
-                        item.click();
-                        await sleep(35);
-                        break;
+                const cleanItemText = (item) => {{
+                    const clone = item.cloneNode(true);
+                    clone.querySelectorAll('mat-icon, .mat-icon, svg').forEach(n => n.remove());
+                    return (clone.textContent || item.innerText || item.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                }};
+                const findThinking = (list) => {{
+                    for (const item of list) {{
+                        const raw = cleanItemText(item);
+                        if (!raw || raw.length > 40) continue;
+                        const low = raw.toLowerCase();
+                        for (const k of tKws) {{
+                            const kl = k.toLowerCase();
+                            const cjk = /[\u4e00-\u9fff]/.test(kl);
+                            if (low === kl
+                                || (cjk && low.startsWith(kl))
+                                || low.startsWith(kl + ' ')
+                                || low.startsWith(kl + '(')
+                                || low.startsWith(kl + '（')
+                                || low.startsWith(kl + '-')) {{
+                                return item;
+                            }}
+                        }}
                     }}
+                    return null;
+                }};
+                let tItems = menuItems();
+                let tTarget = findThinking(tItems);
+                if (!tTarget) {{
+                    if (tItems.length === 0) {{
+                        picker.click();
+                        tItems = await waitMenuItems();
+                    }}
+                    tTarget = findThinking(tItems);
+                }}
+                if (tTarget) {{
+                    tTarget.click();
+                    await sleep(35);
                 }}
             }}
             await closeOverlays();
@@ -4727,12 +5009,328 @@ async fn upload_files_to_composer(tab: &CdpTab, files: &[PathBuf]) -> Result<(),
     Ok(())
 }
 
+const SUBMIT_JS_HELPERS: &str = r#"
+        const editorSel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
+        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
+        const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+        const isEnabled = (btn) => Boolean(btn && isVisible(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true');
+        const getEditor = () => document.querySelector(editorSel);
+        const readEditorText = (el) => {
+            if (!el || !isVisible(el)) return '';
+            return (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
+        };
+        const countPendingAttachmentChips = () => {
+            let n = 0;
+            document.querySelectorAll(attChipSel).forEach((el) => {
+                if (isVisible(el)) n++;
+            });
+            return n;
+        };
+        const isStopControl = (el) => {
+            if (!el) return false;
+            const btn = (el.closest && el.closest('button, [role="button"], a')) || el;
+            if (btn.classList && (btn.classList.contains('stop-button') || (btn.classList.contains('send-button') && btn.classList.contains('stop')))) return true;
+            const attrs = [
+                btn.getAttribute && btn.getAttribute('aria-label'),
+                btn.getAttribute && btn.getAttribute('mattooltip'),
+                btn.getAttribute && btn.getAttribute('title'),
+                btn.getAttribute && btn.getAttribute('data-test-id'),
+                btn.getAttribute && btn.getAttribute('fonticon'),
+                btn.getAttribute && btn.getAttribute('data-mat-icon-name')
+            ].filter(Boolean).join(' ').toLowerCase();
+            if (/\bstop\b/.test(attrs) || attrs.includes('停止') || attrs.includes('中止')) return true;
+            const txt = ((btn.innerText || btn.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (txt === 'stop' || txt === '停止' || txt === '中止' || /\bstop\b/.test(txt) || txt.includes('停止')) return true;
+            const icon = btn.querySelector && btn.querySelector('mat-icon, .mat-icon, svg');
+            if (icon) {
+                const iconAttrs = [icon.getAttribute('fonticon'), icon.getAttribute('data-mat-icon-name'), icon.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+                const iconTxt = (icon.textContent || '').trim().toLowerCase();
+                if (/\bstop\b/.test(iconAttrs) || iconAttrs.includes('停止') || iconTxt === 'stop' || iconTxt.includes('停止')) return true;
+            }
+            return false;
+        };
+        const hasVisibleStop = () => {
+            const direct = document.querySelectorAll('button[aria-label*="stop" i], button[aria-label*="停止"], button.stop-button, button.send-button.stop, button[data-test-id*="stop" i], button[mattooltip*="stop" i], button[mattooltip*="停止"], mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]');
+            for (const el of direct) {
+                if (isVisible(el)) return true;
+            }
+            const btns = document.querySelectorAll('button, [role="button"]');
+            for (const btn of btns) {
+                if (isVisible(btn) && isStopControl(btn)) return true;
+            }
+            return false;
+        };
+        const hasThinkingOrBusy = () => {
+            const nodes = document.querySelectorAll(
+                'model-response mat-progress-spinner, model-response [aria-busy="true"], .thinking-indicator, .processing-state-agent-working-header, .state-header.status-container'
+            );
+            for (const n of nodes) {
+                if (isVisible(n)) return true;
+            }
+            return false;
+        };
+        const readUserQueries = () => {
+            let nodes = Array.from(document.querySelectorAll('user-query'));
+            if (nodes.length === 0) {
+                nodes = Array.from(document.querySelectorAll('[data-message-author-role="user"]'));
+            }
+            if (nodes.length === 0) {
+                nodes = Array.from(document.querySelectorAll('user-query-content'));
+            }
+            let latestText = '';
+            if (nodes.length > 0) {
+                const last = nodes[nodes.length - 1];
+                latestText = ((last.innerText || last.textContent || '') + '').replace(/\s+/g, ' ').trim().slice(0, 160);
+            }
+            return { count: nodes.length, latestText };
+        };
+        const countModelResponses = () => {
+            return document.querySelectorAll('model-response, [data-message-author-role="model"]').length;
+        };
+        const findSendButton = (editor) => {
+            const selectors = [
+                'button.send-button',
+                'button[data-test-id*="send"]',
+                'button[aria-label*="Send"]',
+                'button[aria-label*="发送"]',
+                'button[aria-label*="提交"]',
+                'button[mattooltip*="Send"]',
+                'button[mattooltip*="发送"]',
+                'button:has(mat-icon[fonticon="send"])',
+                'button:has(mat-icon[fonticon="arrow_upward"])'
+            ];
+            for (const s of selectors) {
+                try {
+                    const btn = document.querySelector(s);
+                    if (isEnabled(btn) && !isStopControl(btn)) return btn;
+                } catch (_) {}
+            }
+            const box = editor && (editor.closest('input-container, .input-area-container, form, .text-input-field') || editor.parentElement?.parentElement?.parentElement);
+            if (box) {
+                const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(b => isEnabled(b) && !isStopControl(b));
+                if (btns.length > 0) {
+                    btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+                    return btns[0];
+                }
+            }
+            return null;
+        };
+"#;
+
+const SUBMIT_CLICK_JS_TEMPLATE: &str = r#"(() => {
+/*__SUBMIT_HELPERS__*/
+    if (hasVisibleStop()) return { clicked: false, stopVisible: true, editorEmpty: false };
+    const editor = getEditor();
+    if (editor && isVisible(editor) && readEditorText(editor).length === 0) {
+        return { clicked: false, stopVisible: false, editorEmpty: true };
+    }
+    const target = findSendButton(editor);
+    if (!target) return { clicked: false, stopVisible: hasVisibleStop(), editorEmpty: false };
+    if (isStopControl(target)) return { clicked: false, stopVisible: true, editorEmpty: false };
+    const rect = target.getBoundingClientRect();
+    target.click();
+    return {
+        clicked: true,
+        stopVisible: false,
+        editorEmpty: false,
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+        w: rect.width,
+        h: rect.height
+    };
+})()"#;
+
+const SUBMIT_STATE_JS_TEMPLATE: &str = r#"(() => {
+/*__SUBMIT_HELPERS__*/
+    const editor = getEditor();
+    const present = Boolean(editor && isVisible(editor));
+    const txt = present ? readEditorText(editor) : '';
+    const stopVisible = hasVisibleStop();
+    const thinkingOrBusy = hasThinkingOrBusy();
+    const pendingAttachmentChips = countPendingAttachmentChips();
+    const userQueries = readUserQueries();
+    const modelResponseCount = countModelResponses();
+    let sx = 0, sy = 0, sw = 0, sh = 0;
+    let sendButtonAvailable = false;
+    if (!stopVisible) {
+        const target = findSendButton(editor);
+        if (target) {
+            const r = target.getBoundingClientRect();
+            sx = r.left + r.width / 2;
+            sy = r.top + r.height / 2;
+            sw = r.width;
+            sh = r.height;
+            sendButtonAvailable = sw > 2 && sh > 2;
+        }
+    }
+    return {
+        editorPresent: present,
+        editorEmpty: present && txt.length === 0,
+        hasText: txt.length > 0,
+        pendingAttachmentChips,
+        stopVisible,
+        thinkingOrBusy,
+        userQueryCount: userQueries.count,
+        latestUserQueryText: userQueries.latestText,
+        modelResponseCount,
+        sendButtonAvailable,
+        sendX: sx,
+        sendY: sy,
+        sendW: sw,
+        sendH: sh
+    };
+})()"#;
+
+fn build_submit_click_script() -> String {
+    SUBMIT_CLICK_JS_TEMPLATE.replace("/*__SUBMIT_HELPERS__*/", SUBMIT_JS_HELPERS)
+}
+
+fn build_submit_state_script() -> String {
+    SUBMIT_STATE_JS_TEMPLATE.replace("/*__SUBMIT_HELPERS__*/", SUBMIT_JS_HELPERS)
+}
+
+#[derive(Debug, Default)]
+struct SubmitUiProbe {
+    snapshot: SendDomVerificationSnapshot,
+    send_x: f64,
+    send_y: f64,
+    send_w: f64,
+    send_h: f64,
+}
+
+async fn probe_submit_ui(tab: &CdpTab, state_script: &str) -> Option<SubmitUiProbe> {
+    let v = tab.eval_json(state_script).await.ok()?;
+    let send_w = v.get("sendW").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let send_h = v.get("sendH").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    Some(SubmitUiProbe {
+        snapshot: SendDomVerificationSnapshot {
+            editor_present: v
+                .get("editorPresent")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            editor_empty: v
+                .get("editorEmpty")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            has_text: v.get("hasText").and_then(|x| x.as_bool()).unwrap_or(false),
+            pending_attachment_chips: v
+                .get("pendingAttachmentChips")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize,
+            stop_visible: v
+                .get("stopVisible")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            thinking_or_busy: v
+                .get("thinkingOrBusy")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            user_query_count: v
+                .get("userQueryCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize,
+            model_response_count: v
+                .get("modelResponseCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize,
+            latest_user_query_text: v
+                .get("latestUserQueryText")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            send_button_available: v
+                .get("sendButtonAvailable")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(send_w > 2.0 && send_h > 2.0),
+        },
+        send_x: v.get("sendX").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        send_y: v.get("sendY").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        send_w,
+        send_h,
+    })
+}
+
+async fn wait_for_send_confirmation(
+    tab: &CdpTab,
+    state_script: &str,
+    sm: &mut SendStateMachine,
+    window_ms: u64,
+) -> Option<SendConfirmEvidence> {
+    let started = Instant::now();
+    loop {
+        if let Some(probe) = probe_submit_ui(tab, state_script).await {
+            if let Some(evidence) = sm.observe_confirmation_probe(&probe.snapshot) {
+                return Some(evidence);
+            }
+        }
+        if started.elapsed() >= Duration::from_millis(window_ms) {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+/// Perform mandatory multi-sample triple DOM verification when `SendState` enters `MaybeSent`:
+/// 1. New user message appeared (`user_query_count` / `latest_user_query_text`)
+/// 2. Active generation state (`stop_visible` / `thinking_or_busy` / `model_response_count`)
+/// 3. Composer & attachment clear state (`editor_present` / `editor_empty` / `pending_attachment_chips`)
+/// Immediately locks `ConfirmedSent` if ANY sample observes positive evidence; only unlocks
+/// `ConfirmedNotSent` when ALL consecutive samples prove the unsent text is still sitting in an
+/// idle composer with zero signs of user message or generation.
+async fn run_triple_dom_verification(
+    tab: &CdpTab,
+    state_script: &str,
+    sm: &mut SendStateMachine,
+) -> (MaybeSentVerdict, Option<SubmitUiProbe>) {
+    let mut consecutive_not_sent = 0usize;
+    let mut saw_ambiguous = false;
+    let mut last_probe: Option<SubmitUiProbe> = None;
+
+    for sample_idx in 0..TRIPLE_DOM_VERIFY_SAMPLES {
+        let probe = probe_submit_ui(tab, state_script).await;
+        let verdict =
+            evaluate_triple_dom_verification(sm.baseline(), probe.as_ref().map(|p| &p.snapshot));
+        match verdict {
+            MaybeSentVerdict::ConfirmedSent(_) => {
+                let applied =
+                    sm.apply_triple_dom_verification(probe.as_ref().map(|p| &p.snapshot));
+                return (applied, probe);
+            }
+            MaybeSentVerdict::ConfirmedNotSent => {
+                consecutive_not_sent += 1;
+                last_probe = probe;
+            }
+            MaybeSentVerdict::StillAmbiguous { .. } => {
+                saw_ambiguous = true;
+                consecutive_not_sent = 0;
+                last_probe = probe;
+            }
+        }
+        if sample_idx + 1 < TRIPLE_DOM_VERIFY_SAMPLES {
+            tokio::time::sleep(Duration::from_millis(TRIPLE_DOM_VERIFY_INTERVAL_MS)).await;
+        }
+    }
+
+    if !saw_ambiguous && consecutive_not_sent == TRIPLE_DOM_VERIFY_SAMPLES {
+        let applied = sm.apply_triple_dom_verification(last_probe.as_ref().map(|p| &p.snapshot));
+        (applied, last_probe)
+    } else {
+        let applied = sm.apply_triple_dom_verification(None);
+        (applied, last_probe)
+    }
+}
+
 async fn submit_prompt(
     tab: &CdpTab,
     prompt: &str,
     attachments: &[PathBuf],
     txt_upload_threshold: usize,
-) -> Result<(), BridgeError> {
+    out_send_state: &mut SendState,
+    slot_guard: Option<&TabSlotCheckoutGuard>,
+) -> Result<SendConfirmEvidence, BridgeError> {
+    let mut sm = SendStateMachine::new(SendDomBaseline::default());
+    *out_send_state = sm.state().clone();
+
     let mut _temp_file_guard: Option<TempPromptFileGuard> = None;
     let mut text_to_type = prompt.to_string();
     let mut files_to_upload: Vec<PathBuf> = attachments.to_vec();
@@ -4763,13 +5361,14 @@ async fn submit_prompt(
             }
             Err(err) => {
                 if !files_to_upload.is_empty() {
-                    upload_files_to_composer(tab, &files_to_upload)
-                        .await
-                        .map_err(|e| {
-                            BridgeError::CaptureFailed(format!(
-                                "上传多模态附件到 Gemini Web 失败：{e}（合传失败原因：{err}）"
-                            ))
-                        })?;
+                    if let Err(e) = upload_files_to_composer(tab, &files_to_upload).await {
+                        let msg = format!(
+                            "上传多模态附件到 Gemini Web 失败：{e}（合传失败原因：{err}）"
+                        );
+                        sm.mark_pre_send_failed(msg.clone());
+                        *out_send_state = sm.into_state();
+                        return Err(BridgeError::CaptureFailed(msg));
+                    }
                     files_to_upload.clear();
                 }
             }
@@ -4777,11 +5376,12 @@ async fn submit_prompt(
     }
 
     if !files_to_upload.is_empty() {
-        upload_files_to_composer(tab, &files_to_upload)
-            .await
-            .map_err(|e| {
-                BridgeError::CaptureFailed(format!("上传多模态附件到 Gemini Web 失败：{e}"))
-            })?;
+        if let Err(e) = upload_files_to_composer(tab, &files_to_upload).await {
+            let msg = format!("上传多模态附件到 Gemini Web 失败：{e}");
+            sm.mark_pre_send_failed(msg.clone());
+            *out_send_state = sm.into_state();
+            return Err(BridgeError::CaptureFailed(msg));
+        }
         debug!(
             "Uploaded {} multimodal attachment(s) to Gemini Web composer",
             files_to_upload.len()
@@ -4816,14 +5416,26 @@ async fn submit_prompt(
         return false;
     })()"#;
 
-    let focused = tab.eval_json(focus_script).await?.as_bool().unwrap_or(false);
+    let focused = match tab.eval_json(focus_script).await {
+        Ok(val) => val.as_bool().unwrap_or(false),
+        Err(err) => {
+            sm.mark_pre_send_failed(format!("Composer focus eval failed: {err}"));
+            *out_send_state = sm.into_state();
+            return Err(err);
+        }
+    };
     if !focused {
-        return Err(BridgeError::CaptureFailed(
-            "Could not focus Gemini Web composer input".into(),
-        ));
+        let msg = "Could not focus Gemini Web composer input".to_string();
+        sm.mark_pre_send_failed(msg.clone());
+        *out_send_state = sm.into_state();
+        return Err(BridgeError::CaptureFailed(msg));
     }
 
-    tab.insert_text(&text_to_type).await?;
+    if let Err(err) = tab.insert_text(&text_to_type).await {
+        sm.mark_pre_send_failed(format!("Composer insert_text failed: {err}"));
+        *out_send_state = sm.into_state();
+        return Err(err);
+    }
 
     let inject_fallback_script = format!(
         r#"(() => {{
@@ -4848,154 +5460,301 @@ async fn submit_prompt(
     let _ = tab.eval_json(&inject_fallback_script).await;
 
     let had_uploaded_files = !attachments.is_empty() || large_txt_path.is_some();
+    let click_script = build_submit_click_script();
+    let state_script = build_submit_state_script();
 
-    // Fast micro-polled click & composer-clear check inside a single in-page Promise (~35-70ms happy path).
-    let fast_submit_script = format!(
-        r#"(async () => {{
-        const sleep = ms => new Promise(r => setTimeout(r, ms));
-        const hadAttachments = {had_uploaded_files};
-        const editorSel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
-        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
-        const getEditorText = () => {{
-            const el = document.querySelector(editorSel);
-            if (!el || el.offsetParent === null) return '';
-            return (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
-        }};
-        const isComposerCleared = () => {{
-            if (getEditorText().length !== 0) return false;
-            if (hadAttachments && document.querySelectorAll(attChipSel).length > 0) return false;
-            return true;
-        }};
-        const isEnabled = (btn) =>
-            btn &&
-            btn.offsetParent !== null &&
-            !btn.disabled &&
-            btn.getAttribute('aria-disabled') !== 'true';
+    // Capture pre-send DOM baseline and refuse empty composer or already-generating tabs before
+    // any send trigger is ever fired (`PreSendFailed`).
+    if let Some(st) = probe_submit_ui(tab, &state_script).await {
+        if st.snapshot.editor_empty {
+            let msg = "Gemini Web composer is empty before submit_prompt".to_string();
+            sm.mark_pre_send_failed(msg.clone());
+            *out_send_state = sm.into_state();
+            return Err(BridgeError::CaptureFailed(msg));
+        }
+        if st.snapshot.stop_visible {
+            let msg =
+                "Gemini Web tab is already generating (Stop button visible) before submit_prompt"
+                    .to_string();
+            sm.mark_pre_send_failed(msg.clone());
+            *out_send_state = sm.into_state();
+            return Err(BridgeError::CaptureFailed(msg));
+        }
+        sm.set_baseline(SendDomBaseline {
+            user_query_count: st.snapshot.user_query_count,
+            model_response_count: st.snapshot.model_response_count,
+            had_attachments: had_uploaded_files,
+            last_user_query_text: st.snapshot.latest_user_query_text,
+            prompt_snippet: normalize_dom_probe_text(&text_to_type, 48),
+        });
+    } else {
+        sm.set_baseline(SendDomBaseline {
+            had_attachments: had_uploaded_files,
+            prompt_snippet: normalize_dom_probe_text(&text_to_type, 48),
+            ..SendDomBaseline::default()
+        });
+    }
+    let _ = sm.mark_ready();
+    *out_send_state = sm.state().clone();
 
-        const selectors = [
-            'button.send-button',
-            'button[data-test-id*="send"]',
-            'button[aria-label*="Send"]',
-            'button[aria-label*="发送"]',
-            'button[aria-label*="提交"]',
-            'button[mattooltip*="Send"]',
-            'button[mattooltip*="发送"]',
-            'button:has(mat-icon[fonticon="send"])',
-            'button:has(mat-icon[fonticon="arrow_upward"])'
-        ];
-
-        const findBtn = () => {{
-            for (const s of selectors) {{
-                try {{
-                    const btn = document.querySelector(s);
-                    if (isEnabled(btn)) return btn;
-                }} catch (_) {{}}
-            }}
-            const ed = document.querySelector(editorSel);
-            const box = ed && (ed.closest('input-container, .input-area-container, form, .text-input-field') || ed.parentElement?.parentElement?.parentElement);
-            if (box) {{
-                const btns = Array.from(box.querySelectorAll('button')).filter(isEnabled);
-                if (btns.length > 0) {{
-                    btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-                    return btns[0];
-                }}
-            }}
-            return null;
-        }};
-
-        let target = null;
-        for (let i = 0; i < 10; i++) {{
-            target = findBtn();
-            if (target) break;
-            await sleep(20);
-        }}
-        if (!target) return {{ submitted: false, clicked: false }};
-
-        const rect = target.getBoundingClientRect();
-        target.click();
-
-        for (let i = 0; i < 8; i++) {{
-            await sleep(22);
-            if (isComposerCleared()) {{
-                return {{ submitted: true, clicked: true }};
-            }}
-        }}
-        return {{
-            submitted: false,
-            clicked: true,
-            x: rect.left + rect.width / 2,
-            y: rect.top + rect.height / 2
-        }};
-    }})()"#
-    );
-
-    let wait_composer_clear = format!(
-        r#"(async () => {{
-        const sleep = ms => new Promise(r => setTimeout(r, ms));
-        const hadAttachments = {had_uploaded_files};
-        const sel = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], textarea';
-        const attChipSel = 'button[aria-label*="Remove"], button[aria-label*="移除"], button[aria-label*="删除"], uploader-file-preview, .file-preview, [data-test-id*="image-preview"]';
-        for (let i = 0; i < 8; i++) {{
-            const el = document.querySelector(sel);
-            const txt = el && el.offsetParent !== null
-                ? (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim()
-                : '';
-            const pendingChips = hadAttachments ? document.querySelectorAll(attChipSel).length : 0;
-            if (txt.length === 0 && pendingChips === 0) return true;
-            await sleep(30);
-        }}
-        return false;
-    }})()"#
-    );
-
-    let mut submitted = false;
-    for attempt in 0..4 {
-        let info = tab.eval_json(&fast_submit_script).await.unwrap_or(Value::Null);
-        if info.get("submitted").and_then(|v| v.as_bool()).unwrap_or(false) {
-            submitted = true;
+    // Step 1: Primary DOM send button click (strictly excluding Stop/停止 controls), polled in
+    // Rust so background-tab JS timer throttling cannot shorten the 1.25s confirmation window.
+    let mut click_info = Value::Null;
+    for _ in 0..8 {
+        click_info = tab.eval_json(&click_script).await.unwrap_or(Value::Null);
+        if click_info
+            .get("clicked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || click_info
+                .get("editorEmpty")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || click_info
+                .get("stopVisible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
             break;
         }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 
-        // Fallback 1: Trusted native CDP mouse click if Angular ignored synthetic `.click()`.
-        if let (Some(x), Some(y)) = (
-            info.get("x").and_then(|v| v.as_f64()),
-            info.get("y").and_then(|v| v.as_f64()),
-        ) {
-            let _ = tab.click_point(x, y).await;
-            let cleared = tab
-                .eval_json(&wait_composer_clear)
+    let dom_clicked = click_info
+        .get("clicked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let stop_visible_before_click = click_info
+        .get("stopVisible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let editor_empty_before_click = click_info
+        .get("editorEmpty")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if dom_clicked {
+        if let Some(g) = slot_guard {
+            g.mark_submitted();
+        }
+        let _ = sm.begin_dispatch(SendDispatchMethod::DomClick);
+        *out_send_state = sm.state().clone();
+
+        if let Some(evidence) =
+            wait_for_send_confirmation(tab, &state_script, &mut sm, SUBMIT_COMPOSER_CLEAR_WINDOW_MS)
                 .await
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if cleared {
-                submitted = true;
-                break;
+        {
+            *out_send_state = sm.into_state();
+            return Ok(evidence);
+        }
+
+        sm.mark_confirmation_failed("Send confirmation window expired after DOM click");
+        *out_send_state = sm.state().clone();
+        warn!(
+            "submit_prompt: DOM click on tab {} entered SendState::MaybeSent; running triple DOM verification before any fallback",
+            tab.target_id
+        );
+
+        let (verdict, _) = run_triple_dom_verification(tab, &state_script, &mut sm).await;
+        match verdict {
+            MaybeSentVerdict::ConfirmedSent(evidence) => {
+                info!(
+                    "submit_prompt: triple DOM verification resolved MaybeSent -> ConfirmedSent({:?}) on tab {} (attempts={}, checks={}); skipping resend",
+                    evidence,
+                    tab.target_id,
+                    sm.dispatch_attempts(),
+                    sm.triple_dom_checks()
+                );
+                *out_send_state = sm.into_state();
+                return Ok(evidence);
+            }
+            MaybeSentVerdict::StillAmbiguous { reason } => {
+                let attempts = sm.dispatch_attempts();
+                let checks = sm.triple_dom_checks();
+                *out_send_state = sm.into_state();
+                return Err(BridgeError::CaptureFailed(format!(
+                    "Gemini Web prompt submission uncertain (MaybeSent after DOM click: {reason}; attempts={attempts}, checks={checks}); blind resend suppressed"
+                )));
+            }
+            MaybeSentVerdict::ConfirmedNotSent => {
+                debug!(
+                    "submit_prompt: triple DOM verification confirmed DOM click did not submit on tab {}; permitting guarded fallback",
+                    tab.target_id
+                );
             }
         }
+    } else if stop_visible_before_click {
+        let msg = "Stop control became visible before send button click on Gemini Web".to_string();
+        sm.mark_pre_send_failed(msg.clone());
+        *out_send_state = sm.into_state();
+        return Err(BridgeError::CaptureFailed(msg));
+    } else if editor_empty_before_click {
+        let msg = "Composer became empty before send button click on Gemini Web".to_string();
+        sm.mark_pre_send_failed(msg.clone());
+        *out_send_state = sm.into_state();
+        return Err(BridgeError::CaptureFailed(msg));
+    }
 
-        // Fallback 2: Trusted native CDP Enter key directly to focused composer.
-        let _ = tab.eval_json(focus_script_keep_text()).await;
-        let _ = tab.press_enter().await;
-        let cleared = tab
-            .eval_json(&wait_composer_clear)
-            .await
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if cleared {
-            submitted = true;
-            break;
+    // Step 2: Guarded Fallback 1 — trusted native CDP mouse click ONLY when SendState is
+    // `ReadyToSend` (either send button was not clicked yet or triple DOM verification proved
+    // `ConfirmedNotSent`) and a fresh probe shows unsent text, no Stop/busy state, and an enabled
+    // non-Stop send button.
+    if sm.state().allows_guarded_dispatch() {
+        if let Some(st) = probe_submit_ui(tab, &state_script).await {
+            if sm.has_dispatched() {
+                if let MaybeSentVerdict::ConfirmedSent(evidence) =
+                    evaluate_triple_dom_verification(sm.baseline(), Some(&st.snapshot))
+                {
+                    let _ = sm.apply_triple_dom_verification(Some(&st.snapshot));
+                    *out_send_state = sm.into_state();
+                    return Ok(evidence);
+                }
+            }
+            if !st.snapshot.stop_visible
+                && !st.snapshot.thinking_or_busy
+                && st.snapshot.has_text
+                && st.snapshot.send_button_available
+                && st.send_w > 2.0
+                && st.send_h > 2.0
+            {
+                if let Some(g) = slot_guard {
+                    g.mark_submitted();
+                }
+                let _ = sm.begin_dispatch(SendDispatchMethod::CdpClick);
+                *out_send_state = sm.state().clone();
+
+                let click_err = tab.click_point(st.send_x, st.send_y).await.err();
+                if let Some(evidence) = wait_for_send_confirmation(
+                    tab,
+                    &state_script,
+                    &mut sm,
+                    SUBMIT_COMPOSER_CLEAR_WINDOW_MS,
+                )
+                .await
+                {
+                    *out_send_state = sm.into_state();
+                    return Ok(evidence);
+                }
+
+                let fail_reason = match click_err {
+                    Some(e) => format!("CDP click error ({e}) and no confirmation"),
+                    None => "Send confirmation window expired after CDP click".to_string(),
+                };
+                sm.mark_confirmation_failed(fail_reason);
+                *out_send_state = sm.state().clone();
+                warn!(
+                    "submit_prompt: CDP click on tab {} entered SendState::MaybeSent; running triple DOM verification",
+                    tab.target_id
+                );
+
+                let (verdict, _) = run_triple_dom_verification(tab, &state_script, &mut sm).await;
+                match verdict {
+                    MaybeSentVerdict::ConfirmedSent(evidence) => {
+                        info!(
+                            "submit_prompt: triple DOM verification resolved MaybeSent -> ConfirmedSent({:?}) after CDP click on tab {}",
+                            evidence, tab.target_id
+                        );
+                        *out_send_state = sm.into_state();
+                        return Ok(evidence);
+                    }
+                    MaybeSentVerdict::StillAmbiguous { reason } => {
+                        *out_send_state = sm.into_state();
+                        return Err(BridgeError::CaptureFailed(format!(
+                            "Gemini Web prompt submission uncertain (MaybeSent after CDP click: {reason}); blind resend suppressed"
+                        )));
+                    }
+                    MaybeSentVerdict::ConfirmedNotSent => {
+                        debug!(
+                            "submit_prompt: triple DOM verification confirmed CDP click did not submit on tab {}",
+                            tab.target_id
+                        );
+                    }
+                }
+            }
         }
-        debug!("submit_prompt retry {}/4: composer still holds text", attempt + 1);
     }
 
-    if !submitted {
-        return Err(BridgeError::CaptureFailed(
-            "Could not submit prompt on Gemini Web (send button and Enter did not clear composer)".into(),
-        ));
+    // Step 3: Guarded Fallback 2 — trusted native CDP Enter ONLY when SendState is `ReadyToSend`,
+    // composer is mounted with unsent text, and fresh pre-Enter re-probe confirms no Stop/busy
+    // control and no new user/model turn appeared.
+    if sm.state().allows_guarded_dispatch() {
+        if let Some(st) = probe_submit_ui(tab, &state_script).await {
+            if st.snapshot.editor_present
+                && st.snapshot.has_text
+                && !st.snapshot.stop_visible
+                && !st.snapshot.thinking_or_busy
+            {
+                let _ = tab.eval_json(focus_script_keep_text()).await;
+                let still_safe = probe_submit_ui(tab, &state_script)
+                    .await
+                    .map(|fresh| {
+                        matches!(
+                            evaluate_triple_dom_verification(sm.baseline(), Some(&fresh.snapshot)),
+                            MaybeSentVerdict::ConfirmedNotSent
+                        )
+                    })
+                    .unwrap_or(false);
+                if still_safe {
+                    if let Some(g) = slot_guard {
+                        g.mark_submitted();
+                    }
+                    let _ = sm.begin_dispatch(SendDispatchMethod::EnterKey);
+                    *out_send_state = sm.state().clone();
+
+                    let enter_err = tab.press_enter().await.err();
+                    if let Some(evidence) = wait_for_send_confirmation(
+                        tab,
+                        &state_script,
+                        &mut sm,
+                        SUBMIT_COMPOSER_CLEAR_WINDOW_MS,
+                    )
+                    .await
+                    {
+                        *out_send_state = sm.into_state();
+                        return Ok(evidence);
+                    }
+
+                    let fail_reason = match enter_err {
+                        Some(e) => format!("CDP Enter error ({e}) and no confirmation"),
+                        None => "Send confirmation window expired after Enter fallback".to_string(),
+                    };
+                    sm.mark_confirmation_failed(fail_reason);
+                    *out_send_state = sm.state().clone();
+
+                    let (verdict, _) =
+                        run_triple_dom_verification(tab, &state_script, &mut sm).await;
+                    if let MaybeSentVerdict::ConfirmedSent(evidence) = verdict {
+                        info!(
+                            "submit_prompt: triple DOM verification resolved MaybeSent -> ConfirmedSent({:?}) after Enter fallback on tab {}",
+                            evidence, tab.target_id
+                        );
+                        *out_send_state = sm.into_state();
+                        return Ok(evidence);
+                    }
+                }
+            }
+        }
     }
-    Ok(())
+
+    let final_msg = if sm.has_dispatched() {
+        let reason =
+            "Prompt send triggers did not confirm submission after triple DOM verification"
+                .to_string();
+        // Because `dispatch_attempts > 0`, `mark_pre_send_failed` structurally locks `MaybeSent`
+        // and refuses to downgrade to `PreSendFailed`.
+        sm.mark_pre_send_failed(reason.clone());
+        format!(
+            "Could not confirm prompt submission on Gemini Web (SendState=MaybeSent: {reason})"
+        )
+    } else {
+        let reason =
+            "Could not trigger prompt submission on Gemini Web before dispatch (send button unavailable)"
+                .to_string();
+        sm.mark_pre_send_failed(reason.clone());
+        reason
+    };
+    *out_send_state = sm.into_state();
+    Err(BridgeError::CaptureFailed(final_msg))
 }
 
 fn focus_script_keep_text() -> &'static str {
@@ -5084,6 +5843,132 @@ pub(crate) fn compute_stream_delta(emitted: &str, current: &str) -> Option<Strin
         }
     }
     None
+}
+
+const GENERIC_FALLBACK_ERROR_MARKERS: &[&str] = &[
+    "i encountered an error doing what you asked",
+    "i encountered an error",
+    "im sorry i encountered an error",
+    "sorry i encountered an error",
+    "im sorry something went wrong",
+    "something went wrong please try again",
+    "something went wrong",
+    "an error occurred while generating",
+    "an error occurred",
+    "error generating response",
+    "由于程序代码的局限",
+    "由於程式碼的侷限",
+    "由於程式碼的局限",
+    "由於程式碼的限制",
+    "很抱歉由于程序代码的局限",
+    "抱歉由于程序代码的局限",
+    "很抱歉由於程式碼的侷限",
+    "很抱歉由於程式碼的局限",
+    "抱歉由於程式碼的侷限",
+    "抱歉由於程式碼的局限",
+    "程序代码的局限",
+    "程式碼的侷限",
+];
+
+fn normalize_generic_error_probe(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Detect Gemini Web generic fallback error short replies before they can be streamed to clients.
+pub(crate) fn detect_generic_fallback_error(text: &str) -> Option<&'static str> {
+    let norm = normalize_generic_error_probe(text);
+    if norm.is_empty() || norm.chars().count() > 400 {
+        return None;
+    }
+    GENERIC_FALLBACK_ERROR_MARKERS
+        .iter()
+        .copied()
+        .find(|m| norm.contains(m))
+}
+
+/// True while the current text could still grow into a generic fallback error phrase; such
+/// prefixes are held back from SSE until they either diverge, settle as normal text, or match an
+/// error marker.
+pub(crate) fn is_generic_fallback_error_prefix(text: &str) -> bool {
+    let norm = normalize_generic_error_probe(text);
+    if norm.is_empty() || norm.chars().count() > 80 {
+        return false;
+    }
+    GENERIC_FALLBACK_ERROR_MARKERS
+        .iter()
+        .any(|m| m.starts_with(&norm))
+}
+
+fn preview_fallback_error(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(160).collect();
+    if trimmed.chars().count() > 160 {
+        out.push_str("...");
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reset_clean_chat_and_submit_prompt(
+    tab: &CdpTab,
+    app_url: &str,
+    is_gemini_desktop: bool,
+    temporary_chat_enabled: bool,
+    task_mode_active: bool,
+    model: &str,
+    effective_thinking: Option<&str>,
+    prompt: &str,
+    attachments: &[PathBuf],
+    txt_upload_threshold: usize,
+    deadline: Instant,
+    cancel: &mut Option<TurnCancelToken>,
+    send_state: &mut SendState,
+    slot_guard: Option<&TabSlotCheckoutGuard>,
+) -> Result<usize, BridgeError> {
+    let spa_cleared = clear_stalled_turn_via_new_chat(tab, app_url, deadline).await?;
+    if !spa_cleared {
+        wait_for_composer(tab, deadline).await?;
+    }
+    if temporary_chat_enabled {
+        let _ = ensure_temporary_chat(tab, deadline, cancel).await?;
+    }
+    if task_mode_active {
+        let _ = ensure_task_mode(tab, is_gemini_desktop).await;
+    }
+    let native_thinking = thinking_native_level_for_mode(task_mode_active, effective_thinking);
+    let _ = select_model_and_thinking(tab, model, native_thinking).await;
+    let _ = apply_thinking_protocol_override(
+        tab,
+        effective_thinking,
+        thinking_protocol_write_allowed(task_mode_active),
+    )
+    .await;
+    let fresh_count = count_model_responses(tab).await.unwrap_or(0);
+    submit_prompt(
+        tab,
+        prompt,
+        attachments,
+        txt_upload_threshold,
+        send_state,
+        slot_guard,
+    )
+    .await?;
+    Ok(fresh_count)
 }
 
 /// Event-driven DOM MutationObserver streamer & fast-settle completion detector.
@@ -5502,16 +6387,41 @@ async fn wait_for_reply_stream(
             last_thoughts = thought_text.clone();
         }
 
-        // Stream any prose already emitted BEFORE the permission card so TTFT stays fast.
-        if has_new && !text.is_empty() {
-            if ttft_ms.is_none() {
-                ttft_ms = Some(turn_started.elapsed().as_millis() as u64);
+        // Intercept Gemini Web generic fallback error short replies BEFORE any SSE delta is sent,
+        // and hold text that could still grow into such an error phrase.
+        if has_new && !text.is_empty() && emitted_text.trim().is_empty() {
+            if let Some(marker) = detect_generic_fallback_error(&text) {
+                debug!(
+                    "Intercepted generic Gemini fallback error ({}) before SSE output on tab {}: {}",
+                    marker,
+                    tab.target_id,
+                    preview_fallback_error(&text)
+                );
+                return Ok(WaitStreamOutcome::GenericError {
+                    text,
+                    audits: turn_audits,
+                });
             }
-            if let Some(tx) = delta_tx {
-                if let Some(delta) = compute_stream_delta(&emitted_text, &text) {
-                    let _ = tx.send(delta);
-                    *emitted_any = true;
-                    emitted_text = text.clone();
+        }
+
+        // Stream any prose already emitted BEFORE the permission card so TTFT stays fast.
+        // Always keep `last_text` synchronized with DOM text even while holding a suspected generic
+        // error prefix so short legitimate replies (e.g. "Sorry") still reach the settle branch.
+        let mut holding_generic_error_prefix = false;
+        if has_new && !text.is_empty() {
+            let hold_for_generic_error = emitted_text.trim().is_empty()
+                && is_generic_fallback_error_prefix(&text);
+            holding_generic_error_prefix = hold_for_generic_error;
+            if !hold_for_generic_error {
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(turn_started.elapsed().as_millis() as u64);
+                }
+                if let Some(tx) = delta_tx {
+                    if let Some(delta) = compute_stream_delta(&emitted_text, &text) {
+                        let _ = tx.send(delta);
+                        *emitted_any = true;
+                        emitted_text = text.clone();
+                    }
                 }
             }
             last_text = text.clone();
@@ -5628,12 +6538,6 @@ async fn wait_for_reply_stream(
             continue;
         }
 
-        if text.contains("I encountered an error doing what you asked") {
-            return Err(BridgeError::CaptureFailed(
-                "Gemini Web returned generic error ('I encountered an error doing what you asked')".into(),
-            ));
-        }
-
         // Check short model reply error messages for quota exhaustion before streaming them out.
         if has_new && !generating && !waiting_input && text.len() < 320 {
             if let Some((reason, reset_hint, cooldown_secs)) = detect_quota_exhaustion(&text) {
@@ -5672,7 +6576,7 @@ async fn wait_for_reply_stream(
             });
         }
 
-        let has_output = *emitted_any || !last_text.is_empty();
+        let has_output = *emitted_any || (!last_text.is_empty() && !holding_generic_error_prefix);
         let visible_utf16 = if has_new { text.encode_utf16().count() } else { 0 };
         if let Some(stalled_dur) = progress_tracker.observe(
             DomProgressSnapshot {
@@ -6329,5 +7233,115 @@ mod pool_unit_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_generic_fallback_errors_and_holds_prefixes_before_streaming() {
+        assert!(detect_generic_fallback_error(
+            "I encountered an error doing what you asked. Please try again."
+        )
+        .is_some());
+        assert!(detect_generic_fallback_error("I encountered an error").is_some());
+        assert!(detect_generic_fallback_error("I'm sorry, I encountered an error.").is_some());
+        assert!(
+            detect_generic_fallback_error("由于程序代码的局限，我无法继续完成该请求。").is_some()
+        );
+        assert!(detect_generic_fallback_error("由於程式碼的侷限").is_some());
+        assert!(
+            detect_generic_fallback_error("Here is a normal answer about Rust ownership.")
+                .is_none()
+        );
+        let long_normal = format!(
+            "I encountered an error doing what you asked, but this is a long quoted explanation. {}",
+            "x".repeat(420)
+        );
+        assert!(detect_generic_fallback_error(&long_normal).is_none());
+
+        assert!(is_generic_fallback_error_prefix("I encount"));
+        assert!(is_generic_fallback_error_prefix("\"I encountered"));
+        assert!(is_generic_fallback_error_prefix("由于程序"));
+        assert!(is_generic_fallback_error_prefix("很抱歉，由于程序"));
+        assert!(is_generic_fallback_error_prefix("Something went"));
+        assert!(!is_generic_fallback_error_prefix("I can help you with that"));
+        assert!(!is_generic_fallback_error_prefix("Here is the answer"));
+        assert!(!is_generic_fallback_error_prefix("很抱歉，我无法完成这个请求"));
+    }
+
+    #[test]
+    fn thinking_mode_policy_keeps_chat_hook_read_only_and_only_rewrites_in_task() {
+        assert_eq!(
+            thinking_native_level_for_mode(false, Some("medium")),
+            Some("medium")
+        );
+        assert_eq!(thinking_native_level_for_mode(true, Some("medium")), None);
+        assert!(thinking_protocol_write_allowed(true));
+        assert!(!thinking_protocol_write_allowed(false));
+
+        assert_eq!(
+            resolve_effort_from_observation(4, Some("low"), false, "gemini-4-neon").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort_from_observation(1, Some("high"), false, "gemini-4-neon").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_effort_from_observation(0, Some("medium"), false, "gemini-4-neon").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort_from_observation(0, None, true, "gemini-4-neon").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_effort_from_observation(0, None, true, "gemini-4-helium"),
+            None
+        );
+
+        let chat_hook = build_thinking_protocol_hook_script(0, false);
+        let task_hook = build_thinking_protocol_hook_script(4, true);
+        assert!(chat_hook.contains("window.__gbAllowThinkingWrite = false;"));
+        assert!(task_hook.contains("window.__gbAllowThinkingWrite = true;"));
+        for hook in [&chat_hook, &task_hook] {
+            assert!(hook.contains("window.__gbLastSentThinkingEnum = 0;"));
+            assert!(hook.contains("const allowWrite = Boolean(window.__gbAllowThinkingWrite);"));
+            // Must never append f16 tail bytes (`ext[bytes.length] = 0x80`) to processSession headers.
+            assert!(!hook.contains("ext[bytes.length]"));
+            assert!(!hook.contains("new Uint8Array(bytes.length + 3)"));
+        }
+    }
+
+    #[test]
+    fn submit_and_temp_chat_guards_keep_expected_windows_stop_exclusion_and_triple_dom_fields() {
+        assert_eq!(TEMP_CHAT_CDP_FALLBACK_DEBOUNCE_MS, 950);
+        assert_eq!(SUBMIT_COMPOSER_CLEAR_WINDOW_MS, 1250);
+        assert_eq!(TRIPLE_DOM_VERIFY_SAMPLES, 3);
+        let click = build_submit_click_script();
+        let state = build_submit_state_script();
+        for script in [&click, &state] {
+            assert!(!script.contains("/*__SUBMIT_HELPERS__*/"));
+            assert!(script.contains("isStopControl"));
+            assert!(script.contains("hasVisibleStop"));
+            assert!(script.contains("!isStopControl(btn)"));
+            assert!(script.contains("!isStopControl(b)"));
+        }
+        assert!(click.contains("if (hasVisibleStop())"));
+        for field in [
+            "editorPresent",
+            "editorEmpty",
+            "hasText",
+            "pendingAttachmentChips",
+            "stopVisible",
+            "thinkingOrBusy",
+            "userQueryCount",
+            "latestUserQueryText",
+            "modelResponseCount",
+            "sendButtonAvailable",
+        ] {
+            assert!(
+                state.contains(field),
+                "submit state script must expose triple-DOM field '{field}'"
+            );
+        }
     }
 }
