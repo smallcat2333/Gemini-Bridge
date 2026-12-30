@@ -276,3 +276,115 @@ test('TT6-R4 [AC3]: Normal technical prose containing or starting with error wor
     await gw.close();
   }
 });
+
+test('TT8-R5 [AC3]: Anchored grammar boundaries (apology prefix hold/diverge, error-code punctuation, short apology settle)', async (t) => {
+  const gw = await startMockGateway();
+  try {
+    await t.test('sorry-en-stream-intercept', async () => {
+      gw.setScenario({
+        onReplyPoll(st, poll) {
+          if (st.sendAttemptCount <= 1) {
+            if (poll === 1) {
+              return okReply('Sorry, something went wrong', {
+                streaming: true, generating: true, settled: false, done: false, stopped: false, hasCopyBtn: false,
+              });
+            }
+            return okReply('Sorry, something went wrong. Please try again later.');
+          }
+          return okReply('RETRY_SORRY_EN_OK');
+        },
+      });
+      const r = await postOpenAiSse(gw.gwUrl, 'tt8-r5-sorry-en-err', [{ role: 'user', content: 'sorry en err' }]);
+      assert.equal(r.status, 200, r.raw);
+      assert.ok(!r.content.includes('Sorry'), `leaked apology error prefix: ${r.content}`);
+      assert.equal(r.content, 'RETRY_SORRY_EN_OK');
+      assert.equal(gw.events.domSendClicks.length, 2);
+    });
+
+    await t.test('sorry-en-stream-diverge', async () => {
+      const full = 'Sorry, something went wrong in your config parser because the YAML indentation was off.';
+      gw.setScenario({
+        onReplyPoll(_st, poll) {
+          if (poll === 1) {
+            return okReply('Sorry, something went wrong', {
+              streaming: true, generating: true, settled: false, done: false, stopped: false, hasCopyBtn: false,
+            });
+          }
+          if (poll === 2) {
+            return okReply(full, {
+              streaming: true, generating: true, settled: false, done: false, stopped: false, hasCopyBtn: false,
+            });
+          }
+          return okReply(full);
+        },
+      });
+      const r = await postOpenAiSse(gw.gwUrl, 'tt8-r5-sorry-en-diverge', [{ role: 'user', content: 'sorry en diverge' }]);
+      assert.equal(r.status, 200, r.raw);
+      assert.equal(r.content, full);
+      assert.equal(gw.events.domSendClicks.length, 1);
+    });
+
+    await t.test('cn-sorry-full-intercept', async () => {
+      gw.setScenario({
+        onReplyPoll(st, poll) {
+          if (st.sendAttemptCount <= 1) {
+            if (poll === 1) {
+              return okReply('抱歉，出错了', {
+                streaming: true, generating: true, settled: false, done: false, stopped: false, hasCopyBtn: false,
+              });
+            }
+            return okReply('抱歉，出错了，请稍后重试。');
+          }
+          return okReply('RETRY_SORRY_CN_OK');
+        },
+      });
+      const r = await postOpenAiSse(gw.gwUrl, 'tt8-r5-sorry-cn-err', [{ role: 'user', content: 'sorry cn err' }]);
+      assert.equal(r.status, 200, r.raw);
+      assert.ok(!r.content.includes('抱歉'), `leaked CN apology error: ${r.content}`);
+      assert.equal(r.content, 'RETRY_SORRY_CN_OK');
+      assert.equal(gw.events.domSendClicks.length, 2);
+    });
+
+    await t.test('en-code-suffix-dot', async () => {
+      gw.setScenario({
+        onReplyPoll(st, poll) {
+          if (st.sendAttemptCount <= 1) {
+            if (poll === 1) {
+              return okReply('Something went wrong', {
+                streaming: true, generating: true, settled: false, done: false, stopped: false, hasCopyBtn: false,
+              });
+            }
+            return okReply('Something went wrong (5).');
+          }
+          return okReply('RETRY_CODE_DOT_OK');
+        },
+      });
+      const r = await postOpenAiSse(gw.gwUrl, 'tt8-r5-code-dot', [{ role: 'user', content: 'code dot err' }]);
+      assert.equal(r.status, 200, r.raw);
+      assert.ok(!r.content.includes('Something'), `leaked error code variant: ${r.content}`);
+      assert.equal(r.content, 'RETRY_CODE_DOT_OK');
+      assert.equal(gw.events.domSendClicks.length, 2);
+    });
+
+    for (const [id, text] of [['short-apology-en', 'Sorry,'], ['short-apology-cn', '抱歉，']]) {
+      await t.test(id, async () => {
+        gw.setScenario({
+          onReplyPoll(_st, poll) {
+            if (poll === 1) {
+              return okReply(text, {
+                streaming: true, generating: true, settled: false, done: false, stopped: false, hasCopyBtn: false,
+              });
+            }
+            return okReply(text);
+          },
+        });
+        const r = await postOpenAiSse(gw.gwUrl, `tt8-r5-${id}`, [{ role: 'user', content: `echo ${text}` }]);
+        assert.equal(r.status, 200, r.raw);
+        assert.equal(r.content, text);
+        assert.equal(gw.events.domSendClicks.length, 1);
+      });
+    }
+  } finally {
+    await gw.close();
+  }
+});
